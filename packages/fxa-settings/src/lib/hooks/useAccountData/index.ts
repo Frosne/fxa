@@ -73,12 +73,6 @@ interface AccountResponse {
     authAt: number;
     enabled: boolean;
   }>;
-  subscriptions?: Array<{
-    created?: number;
-    createdAt?: number;
-    productName?: string;
-    product_name?: string;
-  }>;
   totp?: { exists?: boolean; verified?: boolean };
   backupCodes?: { hasBackupCodes?: boolean; count?: number };
   recoveryKey?: { exists?: boolean; estimatedSyncDeviceCount?: number };
@@ -118,11 +112,6 @@ function transformAccountResponse(
     })
   );
 
-  const subscriptions = (response.subscriptions || []).map((s) => ({
-    created: s.created ?? s.createdAt ?? 0,
-    productName: s.productName || s.product_name || '',
-  }));
-
   const totp: AccountTotp = {
     exists: response.totp?.exists ?? false,
     verified: response.totp?.verified ?? false,
@@ -158,7 +147,6 @@ function transformAccountResponse(
   return {
     emails,
     linkedAccounts,
-    subscriptions,
     metricsEnabled: !response.metricsOptOutAt,
     accountCreated: response.createdAt ?? null,
     passwordCreated: response.passwordCreatedAt ?? null,
@@ -263,18 +251,13 @@ export function useAccountData({
         throw new InvalidTokenError();
       }
 
-      let accountData: Partial<AccountState> = {};
-
-      if (accountResult.status === 'fulfilled') {
-        accountData = {
-          ...accountData,
-          ...transformAccountResponse(accountResult.value),
-        };
-      } else {
-        Sentry.captureMessage(
-          `Failed to fetch account: ${accountResult.reason}`
-        );
+      // Without account data, Settings would render defaults that look like lost account state.
+      // SettingsError reports the thrown error to Sentry.
+      if (accountResult.status === 'rejected') {
+        throw accountResult.reason;
       }
+
+      const accountData = transformAccountResponse(accountResult.value);
 
       if (profileResult.status === 'fulfilled') {
         const { displayName, avatar } = profileResult.value;

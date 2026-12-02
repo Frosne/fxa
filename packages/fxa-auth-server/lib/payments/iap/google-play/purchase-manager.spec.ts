@@ -4,6 +4,7 @@
 
 import { createMock } from '@golevelup/ts-jest';
 import { Container } from 'typedi';
+import { StatsD } from 'hot-shots';
 
 import { AuthLogger } from '../../../types';
 import {
@@ -25,14 +26,17 @@ jest.mock('./subscription-purchase', () => ({
   },
 }));
 
-jest.mock('fxa-shared/payments/iap/google-play/subscription-purchase', () => ({
-  get PlayStoreSubscriptionPurchase() {
-    return mockSubscriptionPurchase;
-  },
-  get mergePurchaseWithFirestorePurchaseRecord() {
-    return mockMergePurchase;
-  },
-}));
+jest.mock(
+  '@fxa/accounts/subscriptions-legacy/payments/iap/google-play/subscription-purchase',
+  () => ({
+    get PlayStoreSubscriptionPurchase() {
+      return mockSubscriptionPurchase;
+    },
+    get mergePurchaseWithFirestorePurchaseRecord() {
+      return mockMergePurchase;
+    },
+  })
+);
 
 // Must require after jest.mock
 const { PurchaseManager } = require('./purchase-manager');
@@ -41,12 +45,15 @@ describe('PurchaseManager', () => {
   let log: any;
   let mockPurchaseDbRef: any;
   let mockApiClient: any;
+  let mockStatsd: jest.Mocked<Pick<StatsD, 'increment' | 'timing'>>;
 
   beforeEach(() => {
     log = createMock<AuthLogger>();
     mockPurchaseDbRef = {};
     mockApiClient = {};
+    mockStatsd = { increment: jest.fn(), timing: jest.fn() };
     Container.set(AuthLogger, log);
+    Container.set(StatsD, mockStatsd);
   });
 
   afterEach(() => {
@@ -168,6 +175,52 @@ describe('PurchaseManager', () => {
         )
       ).rejects.toMatchObject({ name: PurchaseQueryError.OTHER_ERROR });
     });
+
+    it('counts a successful Play Developer API call', async () => {
+      mockPurchaseDoc.data = jest.fn().mockReturnValue({});
+      mockPurchaseDoc.exists = true;
+      await purchaseManager.querySubscriptionPurchase(
+        'testPackage',
+        'testSku',
+        'testToken'
+      );
+      expect(mockStatsd.increment).toHaveBeenCalledTimes(1);
+      expect(mockStatsd.increment).toHaveBeenCalledWith('google_iap_call', {
+        error: 'false',
+        reason: 'success',
+      });
+      expect(mockStatsd.timing).toHaveBeenCalledTimes(1);
+      expect(mockStatsd.timing).toHaveBeenCalledWith(
+        'google_iap_request',
+        expect.any(Number),
+        { error: 'false' }
+      );
+    });
+
+    it('counts a 410 from the Play Developer API as invalid_token, not an error', async () => {
+      mockApiClient.purchases.subscriptions.get = (
+        object: any,
+        callback: any
+      ) => callback(Object.assign(new Error('gone'), { code: 410 }));
+      await expect(
+        purchaseManager.querySubscriptionPurchase(
+          'testPackage',
+          'testSku',
+          'testToken'
+        )
+      ).rejects.toMatchObject({ name: PurchaseQueryError.INVALID_TOKEN });
+      expect(mockStatsd.increment).toHaveBeenCalledTimes(1);
+      expect(mockStatsd.increment).toHaveBeenCalledWith('google_iap_call', {
+        error: 'false',
+        reason: 'invalid_token',
+      });
+      expect(mockStatsd.timing).toHaveBeenCalledTimes(1);
+      expect(mockStatsd.timing).toHaveBeenCalledWith(
+        'google_iap_request',
+        expect.any(Number),
+        { error: 'false' }
+      );
+    });
   });
 
   describe('disableReplacedSubscription', () => {
@@ -269,6 +322,30 @@ describe('PurchaseManager', () => {
       expect(mockSubscriptionPurchase.fromApiResponse).toHaveBeenCalledTimes(1);
       expect(callFuncTwo).toHaveBeenCalledTimes(1);
       expect(mockPurchaseDoc.ref.set).toHaveBeenCalledWith(firestoreObject);
+    });
+
+    it('counts a failed backfill fetch as a Play Developer API error', async () => {
+      mockPurchaseDoc.exists = false;
+      mockApiClient.purchases.subscriptions.get = (
+        object: any,
+        callback: any
+      ) => callback(Object.assign(new Error('backend'), { code: 503 }));
+      await purchaseManager.disableReplacedSubscription(
+        'testPackage',
+        'testSku',
+        'testToken'
+      );
+      expect(mockStatsd.increment).toHaveBeenCalledTimes(1);
+      expect(mockStatsd.increment).toHaveBeenCalledWith('google_iap_call', {
+        error: 'true',
+        reason: 'unavailable',
+      });
+      expect(mockStatsd.timing).toHaveBeenCalledTimes(1);
+      expect(mockStatsd.timing).toHaveBeenCalledWith(
+        'google_iap_request',
+        expect.any(Number),
+        { error: 'true' }
+      );
     });
   });
 
@@ -521,14 +598,50 @@ describe('PurchaseManager', () => {
     it('returns a subscription for other valid subscription notifications', async () => {
       mockNotification.subscriptionNotification = mockSubscription;
       mockSubscription.notificationType = NotificationType.SUBSCRIPTION_RENEWED;
+      mockSubscription.subscriptionId = 'notificationSku';
+      mockSubscription.purchaseToken = 'testToken';
       const result = await purchaseManager.processDeveloperNotification(
         'testPackage',
-        mockNotification
+        mockNotification,
+        'storedSku'
       );
       expect(result).toEqual(mockSubscription);
-      expect(purchaseManager.querySubscriptionPurchase).toHaveBeenCalledTimes(
-        1
+      expect(purchaseManager.querySubscriptionPurchase).toHaveBeenCalledWith(
+        'testPackage',
+        'notificationSku',
+        'testToken',
+        NotificationType.SUBSCRIPTION_RENEWED
       );
+    });
+
+    it('queries with the fallback sku when the notification has no subscriptionId', async () => {
+      mockNotification.subscriptionNotification = mockSubscription;
+      mockSubscription.notificationType = NotificationType.SUBSCRIPTION_RENEWED;
+      mockSubscription.purchaseToken = 'testToken';
+      const result = await purchaseManager.processDeveloperNotification(
+        'testPackage',
+        mockNotification,
+        'storedSku'
+      );
+      expect(result).toEqual(mockSubscription);
+      expect(purchaseManager.querySubscriptionPurchase).toHaveBeenCalledWith(
+        'testPackage',
+        'storedSku',
+        'testToken',
+        NotificationType.SUBSCRIPTION_RENEWED
+      );
+    });
+
+    it('throws MISSING_SKU when no subscriptionId or fallback sku is available', async () => {
+      mockNotification.subscriptionNotification = mockSubscription;
+      mockSubscription.notificationType = NotificationType.SUBSCRIPTION_RENEWED;
+      await expect(
+        purchaseManager.processDeveloperNotification(
+          'testPackage',
+          mockNotification
+        )
+      ).rejects.toMatchObject({ name: PurchaseQueryError.MISSING_SKU });
+      expect(purchaseManager.querySubscriptionPurchase).not.toHaveBeenCalled();
     });
   });
 });

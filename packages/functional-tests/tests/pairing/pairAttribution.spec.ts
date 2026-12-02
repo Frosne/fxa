@@ -12,17 +12,14 @@
  * approval page restores them.
  *
  * Playwright only — no Marionette needed. `syncOAuthBrowserPages` is a real
- * Firefox, so it does act on `fxaccounts:pair_preferences` and starts a
- * navigation of its own; the Continue click therefore opts out of Playwright's
- * post-click navigation wait. The existing two-device flow lives in
+ * Firefox, so it would act on `fxaccounts:pair_preferences` and start a
+ * navigation of its own; the test drops that message before the Continue
+ * click. The existing two-device flow lives in
  * `pairingFlow.spec.ts` and is deliberately left alone.
  */
 
 import { GleanEventsHelper } from '../../lib/glean';
-import {
-  buildAuthorityOAuthUrl,
-  isPairRoutesReact,
-} from '../../lib/pairing-helpers';
+import { buildAuthorityOAuthUrl } from '../../lib/pairing-helpers';
 import { gotoSyncSession } from '../../lib/sync-helpers';
 import { test, expect } from '../../lib/fixtures/standard';
 
@@ -36,75 +33,84 @@ test.setTimeout(120_000);
 
 test.describe('severity-2 #smoke', () => {
   test.describe('Pair authority attribution', () => {
-    // isPairRoutesReact spins up its own browser context and takes a
-    // WAF-challenged page load, so resolve it once per worker.
-    let pairRoutesReact: boolean;
-    test.beforeAll(async ({ browser, target }) => {
-      pairRoutesReact = await isPairRoutesReact(browser, target);
-    });
+    // A /pair visit with no query at all is a user who typed the URL.
+    for (const { query, entrypoint } of [
+      { query: 'entrypoint=fxa_app_menu', entrypoint: 'fxa_app_menu' },
+      { query: undefined, entrypoint: 'user' },
+    ]) {
+      test(`carries the ${entrypoint} entrypoint into the approval URL and the cad_approve_device.view ping`, async ({
+        target,
+        syncOAuthBrowserPages: { page, signin, signinTokenCode },
+        testAccountTracker,
+      }) => {
+        // syncOAuthBrowserPages runs in a separate Firefox instance, so attach a
+        // helper to this page before any navigation.
+        const gleanEventsHelper = new GleanEventsHelper(page);
+        await gleanEventsHelper.start();
 
-    test.beforeEach(() => {
-      test.skip(
-        !pairRoutesReact,
-        'the attribution hand-off is implemented in fxa-settings (React) only'
-      );
-    });
+        // /pair only reveals the choice screen to a signed-in browser. The page
+        // bounces through the sync OAuth flow first, carrying the entrypoint.
+        const credentials = await testAccountTracker.signUpSync();
+        await gotoSyncSession(page, target, query);
+        await signin.fillOutEmailFirstForm(credentials.email);
+        await signin.fillOutPasswordForm(credentials.password);
+        await page.waitForURL(/signin_token_code/);
+        const code = await target.emailClient.getVerifyLoginCode(
+          credentials.email
+        );
+        await signinTokenCode.fillOutCodeForm(code);
 
-    test('carries the /pair entrypoint into the approval URL and the cad_approve_device.view ping', async ({
-      target,
-      syncOAuthBrowserPages: { page, signin, signinTokenCode },
-      testAccountTracker,
-    }) => {
-      // syncOAuthBrowserPages runs in a separate Firefox instance, so attach a
-      // helper to this page before any navigation.
-      const gleanEventsHelper = new GleanEventsHelper(page);
-      await gleanEventsHelper.start();
+        // Hand off to the browser — this is what stashes the attribution params.
+        // Click the label, not the input: the radio is visually hidden behind its
+        // label, so clicking the input fails actionability (same as
+        // `pairChoice.spec.ts`).
+        await page.locator('label[for="has-mobile"]').click();
+        await expect(page.getByTestId('pair-continue-btn')).toBeEnabled();
+        // Firefox answers pair_preferences by loading about:preferences in this
+        // tab, which races the goto below. Drop the message and record it instead.
+        await page.evaluate(() => {
+          const dispatch = window.dispatchEvent.bind(window);
+          window.dispatchEvent = (event: Event) => {
+            if (event.type === 'WebChannelMessageToChrome') {
+              const detail = (event as CustomEvent).detail;
+              const { message } =
+                typeof detail === 'string' ? JSON.parse(detail) : detail;
+              if (message?.command === 'fxaccounts:pair_preferences') {
+                (window as any).pairPreferencesSent = true;
+                return true;
+              }
+            }
+            return dispatch(event);
+          };
+        });
+        await page.getByTestId('pair-continue-btn').click();
+        await page.waitForFunction(() => (window as any).pairPreferencesSent);
 
-      // /pair only reveals the choice screen to a signed-in browser. The page
-      // bounces through the sync OAuth flow first, carrying the entrypoint.
-      const credentials = await testAccountTracker.signUpSync();
-      await gotoSyncSession(page, target, 'entrypoint=fxa_app_menu');
-      await signin.fillOutEmailFirstForm(credentials.email);
-      await signin.fillOutPasswordForm(credentials.password);
-      await page.waitForURL(/signin_token_code/);
-      const code = await target.emailClient.getVerifyLoginCode(
-        credentials.email
-      );
-      await signinTokenCode.fillOutCodeForm(code);
+        // Stand in for the navigation real Firefox makes once the supplicant
+        // connects.
+        await page.goto(
+          buildAuthorityOAuthUrl(target.contentServerUrl, {
+            email: credentials.email,
+            uid: credentials.uid,
+            channelId: MOCK_CHANNEL_ID,
+          })
+        );
 
-      // Hand off to the browser — this is what stashes the attribution params.
-      // Click the label, not the input: the radio is visually hidden behind its
-      // label, so clicking the input fails actionability (same as
-      // `pairChoice.spec.ts`).
-      await page.locator('label[for="has-mobile"]').click();
-      await expect(page.getByTestId('pair-continue-btn')).toBeEnabled();
-      // Firefox schedules a navigation in response to the hand-off, and click's
-      // default wait for it never returns. Same opt-out as `totp.ts`'s AAL2
-      // Continue.
-      await page.getByTestId('pair-continue-btn').click({ noWaitAfter: true });
+        await expect(
+          page.getByRole('heading', { name: /Did you just sign in to/ })
+        ).toBeVisible();
+        await expect(page).toHaveURL(
+          new RegExp(`entrypoint=${entrypoint}(&|$)`)
+        );
 
-      // Stand in for the navigation real Firefox makes once the supplicant
-      // connects.
-      await page.goto(
-        buildAuthorityOAuthUrl(target.contentServerUrl, {
-          email: credentials.email,
-          uid: credentials.uid,
-          channelId: MOCK_CHANNEL_ID,
-        })
-      );
-
-      await expect(
-        page.getByRole('heading', { name: /Did you just sign in to/ })
-      ).toBeVisible();
-      await expect(page).toHaveURL(/entrypoint=fxa_app_menu/);
-
-      const ping = await gleanEventsHelper.waitForEvent(
-        'cad_approve_device_view'
-      );
-      expect(ping.payload.metrics.string['session.entrypoint']).toBe(
-        'fxa_app_menu'
-      );
-    });
+        const ping = await gleanEventsHelper.waitForEvent(
+          'cad_approve_device_view'
+        );
+        expect(ping.payload.metrics.string['session.entrypoint']).toBe(
+          entrypoint
+        );
+      });
+    }
 
     test('falls back to the preferences entrypoint when /pair was never visited', async ({
       target,
@@ -122,10 +128,11 @@ test.describe('severity-2 #smoke', () => {
         })
       );
 
-      await expect(
-        page.getByRole('heading', { name: /Did you just sign in to/ })
-      ).toBeVisible();
-      await expect(page).toHaveURL(/entrypoint=preferences/);
+      // This browser holds no session, so the 2FA gate fails closed and sends
+      // the user to the code prompt. The query, entrypoint included, goes along.
+      await expect(page).toHaveURL(
+        /\/pair\/auth\/totp\?.*entrypoint=preferences/
+      );
     });
   });
 });

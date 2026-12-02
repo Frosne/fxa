@@ -16,7 +16,7 @@ If a category is clean, say so briefly. Do not skip categories.
 
 Run:
 ```
-git diff main...HEAD
+git diff origin/main...HEAD
 ```
 
 Focus on `.tsx`, `.ts`, `.jsx`, `.js` files. Read additional context from related files as needed.
@@ -121,12 +121,6 @@ Focus on `.tsx`, `.ts`, `.jsx`, `.js` files. Read additional context from relate
 - Shared cross-component state managed locally, causing sync bugs
 - Recommendation: keep UI state local; lift or globalize only when multiple disconnected components need it
 
-**Apollo / GraphQL cache**
-- Queries that bypass the cache with `fetchPolicy: 'network-only'` without clear justification
-- Manual cache writes (`writeQuery`, `writeFragment`) that could cause stale data
-- Missing `optimisticResponse` on mutations where latency would hurt UX
-- Over-fetching: queries selecting more fields than the component uses
-
 **Stale or redundant state after data fetches**
 - Local state that mirrors remote data and can get out of sync
 - Recommendation: derive from the query result directly; avoid duplicating server state locally
@@ -135,7 +129,7 @@ Focus on `.tsx`, `.ts`, `.jsx`, `.js` files. Read additional context from relate
 
 ### 5. Testing Patterns (React/TSX)
 
-When reviewing `*.test.tsx` changes, apply the React testing rules in `.claude/rules/testing/react.md` in addition to the general FXA rules in `.claude/rules/testing/base.md`. Both rules auto-load when Claude reads a matching test file; this skill's pre-flight should explicitly `Read` them too so reviews cover test changes consistently. Headline triggers to flag: implementation-detail queries (className/CSS/data-testid where semantic queries fit), `fireEvent` where `userEvent` belongs, asserting on instances/refs/private state, missing or misused `act()`, whole-tree snapshots for non-trivial components, and duplicated provider boilerplate.
+When reviewing `*.test.tsx` changes, apply the React testing rules in `.claude/rules/testing/react.md` in addition to the general FXA rules in `.claude/rules/testing/base.md`. Both rules auto-load when Claude reads a matching test file; `Read` them before you review so reviews cover test changes consistently. Headline triggers to flag: implementation-detail queries (className/CSS/data-testid where semantic queries fit), `fireEvent` where `userEvent` belongs, asserting on instances/refs/private state, missing or misused `act()`, whole-tree snapshots for non-trivial components, and duplicated provider boilerplate.
 
 ---
 

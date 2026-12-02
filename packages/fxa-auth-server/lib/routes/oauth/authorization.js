@@ -8,21 +8,23 @@ const Joi = require('joi');
 const { OauthError } = require('@fxa/accounts/errors');
 const { AppError: AuthError } = require('@fxa/accounts/errors');
 const {
+  MOBILE_OAUTH_NATIVE_CLIENT_IDS,
   OAUTH_NATIVE_CLIENT_IDS,
   OAuthNativeClients,
 } = require('@fxa/accounts/oauth');
-const ScopeSet = require('fxa-shared').oauth.scopes;
+const ScopeSet = require('@fxa/accounts/oauth').scopeSetHelpers;
 const validators = require('../../oauth/validators');
 const { validateRequestedGrant, generateTokens } = require('../../oauth/grant');
 const { recordStepUpMetrics } = require('../../metrics/step-up');
 const { makeAssertionJWT } = require('../../oauth/util');
 const verifyAssertion = require('../../oauth/assertion');
 const { isFirstAuthorization } = require('../../oauth/first-authorization');
-const encrypt = require('fxa-shared/auth/encrypt');
+const encrypt = require('@fxa/shared/crypto');
 const {
   dropUnconsentedSyncScope,
   excludeDauCacheKey,
 } = require('../../oauth/desktop-sync-dau-authorization-bandaid');
+const { pairingCodeCacheKey } = require('../../oauth/pairing-code');
 const OAUTH_DOCS = require('../../../docs/swagger/oauth-api').default;
 const OAUTH_SERVER_DOCS =
   require('../../../docs/swagger/oauth-server-api').default;
@@ -47,6 +49,33 @@ function isLocalHost(url) {
   // trailing-dot FQDN form (e.g. `localhost.`) needs normalizing.
   const host = new URL(url).hostname.replace(/\.$/, '');
   return LOOPBACK_HOSTS.has(host);
+}
+
+/**
+ * Whether this authorization is a device pairing, inferred rather than declared:
+ * Firefox sends an identical payload either way, so there is no marker to read.
+ *
+ * A mobile client's code is normally requested by that same app, from the FxA
+ * page inside its own webview. Pairing is the one flow where desktop Firefox
+ * asks for it on the phone's behalf, and that is what this identifies. Pairing
+ * from a phone to a desktop is not supported, so there is no mirror case.
+ *
+ * Deliberately a positive test for desktop Firefox rather than "not a mobile
+ * device". Current iPad Firefox sends a Mac UA with no FxiOS token, leaving it
+ * indistinguishable from MacBook Safari (FXA-10427), so it parses as neither
+ * mobile nor tablet — a negative test would count an ordinary iPad sign-in as a
+ * pairing. Only real desktop Firefox carries Gecko's `Firefox/<version>`, which
+ * `browser` is parsed from; iPad Firefox is WebKit and reports Safari. That also
+ * means this does not depend on iPad detection ever being fixed.
+ */
+function isPairingAuthorization(request, clientId) {
+  if (!MOBILE_OAUTH_NATIVE_CLIENT_IDS.has(clientId.toLowerCase())) {
+    return false;
+  }
+  const ua = request.app.ua;
+  // deviceType is null only for a desktop; Firefox on an Android tablet would
+  // otherwise slip through on `browser` alone.
+  return ua?.browser === 'Firefox' && !ua?.deviceType;
 }
 
 module.exports = ({
@@ -106,6 +135,26 @@ module.exports = ({
       log.warn('accountAuthorization.exclude_dau_write_failed', {
         err: err?.message,
       });
+    }
+  }
+
+  // Hand the pairing verdict to /oauth/token, which sees neither the session
+  // nor the user agent that identify one. Same carry as rememberExcludeDau.
+  async function rememberPairing(code) {
+    if (!authServerCacheRedis) {
+      return;
+    }
+    try {
+      const codeId = encrypt.hash(code).toString('hex');
+      await authServerCacheRedis.set(
+        pairingCodeCacheKey(codeId),
+        '1',
+        'EX',
+        CODE_EXPIRATION_S
+      );
+    } catch (err) {
+      statsd?.increment('oauth.pairing.write_failed');
+      log.warn('oauth.pairing.write_failed', { err: err?.message });
     }
   }
 
@@ -232,7 +281,7 @@ module.exports = ({
   // Resolve the browser service this authorization is for. Falls back
   // to inferring from a canonical scope when the URL omits service=,
   // but only when exactly one is present — ambiguous requests resolve to ''.
-  function resolveServiceValue(req, requestedScopes) {
+  function resolveServiceValue(req, requestedScopes, clientIdHex) {
     const serviceParam = (req.payload.service || '').toLowerCase();
     if (oauthDB.isKnownService(serviceParam)) {
       return serviceParam;
@@ -240,7 +289,17 @@ module.exports = ({
     const inferred = requestedScopes
       .map((s) => oauthDB.getServiceForCanonicalScope(s))
       .filter(Boolean);
-    return inferred.length === 1 ? inferred[0] : '';
+    if (inferred.length === 1) {
+      return inferred[0];
+    }
+    if (inferred.length > 1) {
+      return '';
+    }
+    // Bandaid (FXA-14724): Monitor web and the VPN app sign in without their
+    // canonical scope, so attribute the sign-in by client_id and let the
+    // canonical row be written below. Config-driven; see
+    // oauthServer.exchange.serviceForClient.
+    return oauthDB.getFallbackServiceForClient(clientIdHex) || '';
   }
 
   // Whether this sign-in should be kept out of the Sync DAU signal. Computed
@@ -260,7 +319,7 @@ module.exports = ({
     }
     return dropUnconsentedSyncScope({
       scopes: requestedScopes,
-      serviceValue: resolveServiceValue(req, requestedScopes),
+      serviceValue: resolveServiceValue(req, requestedScopes, clientIdHex),
       clientIdHex,
     }).droppedSyncScope;
   }
@@ -277,7 +336,7 @@ module.exports = ({
       return;
     }
     const clientIdHex = hex(grant.clientId);
-    const serviceValue = resolveServiceValue(req, requestedScopes);
+    const serviceValue = resolveServiceValue(req, requestedScopes, clientIdHex);
     // Expose the resolved service for native clients so the `login` event can
     // report the browser service (matching the grain of `firstAuthorization`,
     // incl. scope-only flows like VPN cached sign-in) instead of the shared
@@ -710,6 +769,48 @@ module.exports = ({
         req.payload.assertion = await makeAssertionJWT(config, sessionToken);
         const result = await authorizationHandler(req, payloadOverride);
 
+        // In pair2 the browser only reaches this endpoint after both devices
+        // have confirmed, so a successful code here is a completed pairing.
+        // Not awaited, matching the access_token.created call in token.js: a
+        // metrics failure must not fail the authorization.
+        if (isPairingAuthorization(req, clientId)) {
+          glean.pairing.success(req);
+          statsd?.increment('oauth.pairing.code_issued', {
+            clientId: clientId.toLowerCase(),
+          });
+          // Awaited: the phone redeems the code as soon as it crosses the
+          // pairing channel, and the read side must find the flag by then.
+          await rememberPairing(result.code);
+        }
+
+        // A keys-required mobile Sync passkey sign-in stashes account.login at
+        // passkey finish and completes here, the first request every path makes
+        // once the browser has keys.
+        if (
+          req.payload.keys_jwe != null &&
+          sessionToken.verificationMethodValue === 'passkey'
+        ) {
+          try {
+            const stashed = await req.getStashedMetricsContext(sessionToken);
+            // `missing` is a completed, expired or never-stashed flow.
+            statsd?.increment('passkeys.signin.authorization_stash', {
+              stash: stashed.flowCompleteSignal || 'missing',
+            });
+            if (stashed.flowCompleteSignal === 'account.login') {
+              await req.emitMetricsEvent('account.login', {
+                uid: sessionToken.uid,
+              });
+            }
+          } catch (err) {
+            statsd?.increment('passkeys.signin.authorization_stash', {
+              stash: 'error',
+            });
+            log.warn('oauth.authorization.passkeyLoginComplete.error', {
+              err: err.message,
+            });
+          }
+        }
+
         const geoData = req.app.geo;
         const country = geoData.location && geoData.location.country;
         const countryCode = geoData.location && geoData.location.countryCode;
@@ -737,3 +838,4 @@ module.exports = ({
 };
 
 module.exports.isLocalHost = isLocalHost;
+module.exports.isPairingAuthorization = isPairingAuthorization;

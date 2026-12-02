@@ -10,9 +10,8 @@ import Nav from '.';
 
 const account = {
   primaryEmail: {
-    email: 'stomlinson@mozilla.com',
+    email: 'user@example.com',
   },
-  subscriptions: [],
   linkedAccounts: [],
 } as unknown as Account;
 
@@ -56,16 +55,18 @@ describe('Nav', () => {
     );
 
     expect(screen.getByTestId('nav-link-newsletters')).toHaveTextContent(
-      'Email Communications'
+      'Email Preferences'
     );
     expect(screen.getByTestId('nav-link-newsletters')).toHaveAttribute(
       'href',
       `https://basket.mozilla.org/fxa/?email=${encodeURIComponent(
-        'stomlinson@mozilla.com'
+        'user@example.com'
       )}`
     );
 
-    expect(screen.queryByTestId('nav-link-subscriptions')).toBeNull();
+    expect(
+      screen.getByRole('link', { name: /^Paid Subscriptions/ })
+    ).toHaveAttribute('href', '/subscriptions');
 
     expect(screen.getByTestId('nav-link-data-collection')).toHaveTextContent(
       'Data Collection and Use'
@@ -73,29 +74,6 @@ describe('Nav', () => {
     expect(screen.getByTestId('nav-link-data-collection')).toHaveAttribute(
       'href',
       '#data-collection'
-    );
-  });
-
-  it('renders as expected with subscriptions link', () => {
-    const account = {
-      primaryEmail: {
-        email: 'stomlinson@mozilla.com',
-      },
-      subscriptions: [{ created: 1, productName: 'x' }],
-      linkedAccounts: [],
-    } as unknown as Account;
-    renderWithLocalizationProvider(
-      <AppContext.Provider value={{ account }}>
-        <Nav />
-      </AppContext.Provider>
-    );
-
-    expect(screen.getByTestId('nav-link-subscriptions')).toHaveTextContent(
-      'Paid Subscriptions'
-    );
-    expect(screen.getByTestId('nav-link-subscriptions')).toHaveAttribute(
-      'href',
-      '/subscriptions'
     );
   });
 
@@ -116,9 +94,8 @@ describe('Nav', () => {
   it('renders as expected with linkedAccounts link', () => {
     const account = {
       primaryEmail: {
-        email: 'stomlinson@mozilla.com',
+        email: 'user@example.com',
       },
-      subscriptions: [{ created: 1, productName: 'x' }],
       linkedAccounts: [
         {
           providerId: 1,

@@ -6,7 +6,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router';
 import { FtlMsg, hardNavigate } from 'fxa-react/lib/utils';
 import LinkExternal from 'fxa-react/components/LinkExternal';
-import { ReactComponent as IconClose } from '@fxa/shared/assets/images/close.svg';
+import { ReactComponent as IconCloseLegacy } from '@fxa/shared/assets/images/close.svg';
 import { isProbablyFirefox, useAccount } from '../../models';
 import { Constants } from '../../lib/constants';
 import { isMobileDevice, isMobileOrTabletDevice } from '../../lib/utilities';
@@ -14,9 +14,16 @@ import GleanMetrics from '../../lib/glean';
 import { BannerState, getBannerState } from './bannerState';
 import kitMirror from './kit-mirror.svg';
 import heartFoxes from './heart-foxes.svg';
+import { ReactComponent as Close } from '../Icons/nova/close.min.svg';
+import { withNova } from '../../lib/nova';
+
+const IconClose = withNova(IconCloseLegacy, Close);
 
 type VisibleBannerState = Exclude<BannerState, 'hidden'>;
 type PromoAction = 'view' | 'submit' | 'dismiss';
+
+// Upper bound on the wait for the lazy Glean chunk before the pair navigation.
+export const GLEAN_FLUSH_TIMEOUT_MS = 500;
 
 // Each variant maps its actions to the Glean events it emits.
 const VARIANTS = {
@@ -120,7 +127,14 @@ export const FirefoxPromoBannerView = ({
             emitMetric('submit');
             // Full page load so the app re-bootstraps and rebuilds the
             // integration from the /pair URL, as if the user had just arrived.
-            hardNavigate(pairHref);
+            Promise.race([
+              GleanMetrics.isDone(),
+              new Promise((resolve) =>
+                setTimeout(resolve, GLEAN_FLUSH_TIMEOUT_MS)
+              ),
+            ])
+              .catch(() => {})
+              .then(() => hardNavigate(pairHref));
           }}
         >
           {variant.cta}
@@ -136,7 +150,7 @@ export const FirefoxPromoBannerView = ({
   return (
     // transparent border is for Windows high-contrast mode
     <div
-      className={`relative flex flex-col mobileLandscape:flex-row mobileLandscape:items-center gap-4 p-5 rounded-lg bg-gradient-to-tr from-blue-600/10 to-purple-500/10
+      className={`relative flex flex-col mobileLandscape:flex-row mobileLandscape:items-center gap-4 p-5 rounded-lg nova:rounded-2xl nova:shadow bg-gradient-to-tr from-blue-600/10 to-purple-500/10 nova:bg-none nova:bg-box nova:mx-4 nova:tablet:mx-0
          transition-transform border border-transparent duration-300 ease-in-out ${
            isClosing ? 'translate-x-full' : 'translate-x-0'
          }`}
@@ -147,10 +161,10 @@ export const FirefoxPromoBannerView = ({
           aria-label="Dismiss banner"
           data-testid="firefox-promo-dismiss"
           onClick={onDismiss}
-          className="absolute top-3 end-1 p-2"
+          className="absolute top-3 end-1 nova:end-3 p-2 nova:rounded-full nova:transition-colors nova:hover:bg-hover-tint nova:active:bg-hover-tint nova:focus-visible:focus-ring"
         >
           <IconClose
-            className="text-black dark:text-grey-100 w-4 h-4"
+            className="text-black dark:text-grey-100 nova:text-default w-4 h-4"
             role="img"
           />
         </button>

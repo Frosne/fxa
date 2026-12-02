@@ -9,24 +9,30 @@ import { HeartsVerifiedImage } from '../../../components/images';
 import { REACT_ENTRYPOINT } from '../../../constants';
 import Banner from '../../../components/Banner';
 import AppLayout from '../../../components/AppLayout';
+import { useFtlMsgResolver } from '../../../models';
 
 type PairSuccessProps = { error?: string };
 export const viewName = 'pair-success';
 const PairSuccess = ({ error }: PairSuccessProps) => {
+  const ftlMsgResolver = useFtlMsgResolver();
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'pair-success-page-title',
+    'Device connected'
+  );
   usePageViewEvent(viewName, REACT_ENTRYPOINT);
   return (
-    <AppLayout>
+    <AppLayout title={localizedPageTitle}>
       {error && <Banner type="error" content={{ localizedHeading: error }} />}
       <CardHeader
         headingTextFtlId="pair-success-header-2"
         headingText="Device connected"
       />
-      <HeartsVerifiedImage className="w-3/5 mx-auto" />
+      <HeartsVerifiedImage className="w-3/5 mx-auto nova:mt-6 nova:mb-9" />
       <FtlMsg id="pair-success-message-2">
         <p className="text-sm">Pairing was successful.</p>
       </FtlMsg>
       <FtlMsg id="pair-success-tab-close-message">
-        <p className="text-grey-400 text-xs mt-4">
+        <p className="text-grey-400 nova:text-deemphasized text-xs mt-4">
           This tab will be closed automatically by Firefox.
         </p>
       </FtlMsg>

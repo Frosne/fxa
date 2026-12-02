@@ -14,6 +14,7 @@ passwordCheckFailed                   : ip                : 50          : 24 hou
 unblockCodeFailed                     : ip                : 50          : 24 hours        : 15 minutes    : ban
 accountDestroyFailed                  : ip                : 50          : 24 hours        : 15 minutes    : ban
 verifyTotpCodeFailed                  : ip                : 50          : 24 hours        : 15 minutes    : ban
+verifyTotpCodeFailed                  : uid               : 20          : 24 hours        : 4 hours       : block
 verifySessionCodeFailed               : ip                : 50          : 24 hours        : 15 minutes    : ban
 statusCheckFailed                     : ip                : 50          : 24 hours        : 15 minutes    : ban
 accountStatusCheckFailed              : ip                : 50          : 24 hours        : 4 hours       : ban
@@ -26,6 +27,9 @@ loadAccountFailed                     : ip                : 50          : 24 hou
 #
 accountCreate                         : ip                : 100         : 24 hours        : 24 hours    : block
 accountStatusCheck                    : ip                : 100         : 15 minute       : 15 minute   : block
+# Report-only, to measure tighter limits before they block.
+accountStatusCheck                    : ip                : 20          : 15 minutes      : 15 minutes  : report
+accountStatusCheck                    : email             : 5           : 15 minutes      : 15 minutes  : report
 emailBounceStatusCheck                : ip                : 100         : 15 minute       : 15 minute   : block
 recoveryKeyExists                     : ip                : 100         : 15 minute       : 15 minute   : block
 getCredentialsStatus                  : ip                : 100         : 15 minute       : 15 minute   : block
@@ -126,6 +130,7 @@ verifyRecoveryPhoneTotpCode           : ip                : 100         : 24 hou
 #
 verifyTotpCode                        : ip_uid            : 10          : 30 seconds      : 15 minutes  : block
 verifyTotpCode                        : ip                : 100         : 24 hours        : 15 minutes  : ban
+verifyTotpCode                        : uid               : 10          : 10 minutes      : 30 minutes  : block
 totpCreate                            : ip_uid            : 10          : 10 minutes      : 15 minutes  : block
 totpCreate                            : ip                : 100         : 24 hours        : 15 minutes  : ban
 
@@ -135,6 +140,8 @@ totpCreate                            : ip                : 100         : 24 hou
 #
 recoveryPhoneSendSetupCode            : ip_uid            : 9           : 24 hours        : 24 hours    : block
 recoveryPhoneSendSetupCode            : ip                : 100         : 24 hours        : 15 minutes  : ban
+recoveryPhoneSendSetupCode            : phone             : 5           : 24 hours        : 24 hours    : block
+recoveryPhoneSendSetupCode            : uid               : 10          : 24 hours        : 24 hours    : block
 
 #
 # Recovery Phone Signin Code
@@ -143,6 +150,16 @@ recoveryPhoneSendSetupCode            : ip                : 100         : 24 hou
 #
 recoveryPhoneSendSigninCode           : ip_uid            : 6           : 24 hours        : 24 hours    : block
 recoveryPhoneSendSigninCode           : ip                : 100         : 24 hours        : 15 minutes  : ban
+recoveryPhoneSendSigninCode           : phone             : 10          : 24 hours        : 24 hours    : block
+recoveryPhoneSendSigninCode           : uid               : 10          : 24 hours        : 24 hours    : block
+
+#
+# Recovery Phone Reset Password Code
+# This happens when a user resets their password and confirms with their recovery phone.
+#
+recoveryPhoneSendResetPasswordCode    : ip_uid            : 6           : 24 hours        : 24 hours    : block
+recoveryPhoneSendResetPasswordCode    : ip                : 100         : 24 hours        : 15 minutes  : ban
+recoveryPhoneSendResetPasswordCode    : phone             : 10          : 24 hours        : 24 hours    : block
 
 #
 # MFA Dialogs
@@ -155,12 +172,14 @@ mfaOtpCodeRequestFor2fa                : uid              : 10          : 5 minu
 mfaOtpCodeRequestForPassword           : uid              : 10          : 5 minutes       : 15 minutes   : block
 mfaOtpCodeRequestForRecoveryKey        : uid              : 10          : 5 minutes       : 15 minutes   : block
 mfaOtpCodeRequestForPasskey            : uid              : 10          : 5 minutes       : 15 minutes   : block
+mfaOtpCodeRequestForSyncData           : uid              : 10          : 5 minutes       : 15 minutes   : block
 # Verify Code rate limits
 mfaOtpCodeVerifyForEmail               : uid              : 5           : 5 minutes       : 15 minutes   : block
 mfaOtpCodeVerifyFor2fa                 : uid              : 5           : 5 minutes       : 15 minutes   : block
 mfaOtpCodeVerifyForPassword            : uid              : 5           : 5 minutes       : 15 minutes   : block
 mfaOtpCodeVerifyForRecoveryKey         : uid              : 5           : 5 minutes       : 15 minutes   : block
 mfaOtpCodeVerifyForPasskey             : uid              : 5           : 5 minutes       : 15 minutes   : block
+mfaOtpCodeVerifyForSyncData            : uid              : 5           : 5 minutes       : 15 minutes   : block
 
 #
 # Passkey Authentication
@@ -201,7 +220,7 @@ passkeyDelete                          : ip_uid            : 100         : 15 mi
 
 #
 # Passkey Wraps
-# The envelopes that let a passkey unseal kB. Every endpoint requires an mfa:passkey JWT, so a caller
+# The envelopes that let a passkey unseal kB. Every endpoint requires an mfa:passkey:wraps JWT, so a caller
 # has already completed a WebAuthn assertion. That token is not single-use and lives for
 # mfa.jwt.expiresInSec, so one assertion can drive many wrap calls — these rules, not
 # passkeyAuthFinish, are what bound the volume.
@@ -220,6 +239,10 @@ passkeyWrapsGet                        : ip_uid            : 15          : 15 mi
 passkeyWrapsGet                        : uid               : 30          : 15 minutes      : 15 minutes  : block
 passkeyWrapsDelete                     : ip_uid            : 15          : 15 minutes      : 15 minutes  : block
 passkeyWrapsDelete                     : uid               : 30          : 24 hours        : 24 hours    : block
+
+# Sync data deletion from Settings. Destructive and MFA-gated; a handful per window is plenty.
+syncDataDestroy                        : ip_uid            : 5           : 15 minutes      : 15 minutes  : block
+syncDataDestroy                        : uid               : 10          : 24 hours        : 24 hours    : block
 
 #
 # Passwordless Authentication OTP Limits

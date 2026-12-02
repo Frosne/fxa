@@ -72,10 +72,6 @@ to run with. After installing `xvfb-run` the functional tests can be run with:
 xvfb-run -s "-screen 0 1920x1200x16" yarn test-functional
 ```
 
-### Unit Tests
-
-If you'd like to run only unit tests you can do so in your browser by navigating to <http://localhost:3030/tests/index.html>. You can also grep for specific tests by specifying the `grep` URL parameter (e.g. <http://localhost:3030/tests/index.html?grep=fxa-client>).
-
 ---
 
 ## Grunt Commands
@@ -86,7 +82,6 @@ If you'd like to run only unit tests you can do so in your browser by navigating
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `grunt build`         | build production resources. See [task source](grunttasks/build.js) for more documentation                                  |
 | `grunt clean`         | remove any built production resources.                                                                                     |
-| `grunt lint`          | run ESLint, Sass-lint, amdcheck and JSONLint on client side and testing JavaScript.                                        |
 | `grunt server`        | run a local server running on port 3030 with development resources.                                                        |
 | `grunt server:dist`   | run a local server running on port 3030 with production resources. Production resources will be built as part of the task. |
 | `grunt test`          | run local Intern tests.                                                                                                    |

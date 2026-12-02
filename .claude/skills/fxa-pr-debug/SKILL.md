@@ -2,7 +2,7 @@
 name: fxa-pr-debug
 description: Boots a branch's FxA stack in CircleCI with `yarn pr-debug`, tunnels it to localhost with `yarn pr-debug --tunnel`, and reports when it is up. Given a description of what to check, also writes and runs a throwaway Playwright test against it in a headed local Firefox. Requires CIRCLECI_TOKEN. Use to try a branch or PR without checking it out.
 allowed-tools: Bash, Read, Write, Edit, Grep, Glob, TaskOutput, TaskStop, AskUserQuestion
-argument-hint: [pr-number] [what to test]
+argument-hint: "[pr-number] [what to test]"
 user-invocable: true
 context: inherit
 ---
@@ -15,7 +15,7 @@ service port to `localhost`, so `http://localhost:3030` *is* the CI stack and
 `yarn playwright test --project=local` runs against it unchanged. The stack
 stays up 30 minutes after boot whether or not a tunnel is open, so several
 can run side by side and `--tunnel` hops between them. How the script gets
-there is documented in `.circleci/README.md` (Interactive stack); this skill
+there is documented in `.circleci/README.md` (Interactive PR stack); this skill
 only drives it.
 
 Arguments: a leading integer is a PR number; everything else is the test

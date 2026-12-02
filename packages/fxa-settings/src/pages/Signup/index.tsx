@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { FtlMsg } from 'fxa-react/lib/utils';
-import { isEmailMask } from 'fxa-shared/email/helpers';
+import { isEmailMask } from '@fxa/shared/email';
 import { useCallback, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import AppLayout from '../../components/AppLayout';
@@ -192,8 +192,6 @@ export const Signup = ({
             selectedNewsletterSlugs,
             // Sync desktop v3 sends a web channel message up on Signup
             // while OAuth Sync does on confirm signup.
-            // Once mobile clients read this from fxaLogin to match
-            // oauth desktop, we can stop sending this on confirm signup code.
             ...(isSyncOAuth && {
               offeredSyncEngines,
               declinedSyncEngines,
@@ -229,13 +227,20 @@ export const Signup = ({
   );
 
   const cmsInfo = integration.getCmsInfo();
-  const title = cmsInfo?.SignupSetPasswordPage?.pageTitle;
+  const cmsPageTitle = cmsInfo?.SignupSetPasswordPage?.pageTitle;
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'signup-page-title',
+    'Create your account'
+  );
   const splitLayout = cmsInfo?.SignupSetPasswordPage?.splitLayout;
 
   return (
     // TODO: FXA-8268, if force_auth && AuthErrors.is(error, 'DELETED_ACCOUNT'):
     //       - forceMessage('Account no longer exists. Recreate it?')
-    <AppLayout {...{ cmsInfo, title, splitLayout, setCurrentSplitLayout }}>
+    <AppLayout
+      {...{ cmsInfo, cmsPageTitle, splitLayout, setCurrentSplitLayout }}
+      title={localizedPageTitle}
+    >
       {cmsInfo ? (
         <>
           <CmsLogo

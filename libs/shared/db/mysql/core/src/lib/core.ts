@@ -80,18 +80,26 @@ export function createKnex(
   log: Logger = logger,
   metrics: StatsD = localStatsD()
 ): Knex {
+  // mysql2 logs an error for each unknown connection option.
+  const {
+    connectionLimitMin,
+    connectionLimitMax,
+    acquireTimeoutMillis,
+    ...connection
+  } = opts;
+  delete connection.idleLimitMs;
   const db = knex({
     connection: {
       typeCast: typeCasting,
       charset: 'UTF8MB4_BIN',
-      ...opts,
+      ...connection,
     },
-    client: 'mysql',
+    client: 'mysql2',
     pool: {
       afterCreate: setupConnection,
-      min: opts.connectionLimitMin,
-      max: opts.connectionLimitMax,
-      acquireTimeoutMillis: opts.acquireTimeoutMillis,
+      min: connectionLimitMin,
+      max: connectionLimitMax,
+      acquireTimeoutMillis,
     },
   });
 
@@ -171,14 +179,16 @@ export async function createDialect(
     await pool.promise().query("SET SESSION sql_mode = '" + mode + "'");
   }
 
+  // TS 5.5 lacks AsyncIteratorObject, so @types/node 26 stream types do not match kysely's.
+  const kyselyPool = pool as unknown as MysqlPool;
   const dialect = new MysqlDialect({
-    pool,
+    pool: kyselyPool,
   });
 
   // Important! Exposing the underlying pool, because
   // Kysely is not automatically disposing it.
   return {
     dialect,
-    pool,
+    pool: kyselyPool,
   };
 }

@@ -7,11 +7,15 @@ import { useClickOutsideEffect } from 'fxa-react/lib/hooks';
 import { useChangeFocusEffect, useEscKeydownEffect } from '../../../lib/hooks';
 import classNames from 'classnames';
 import Portal from 'fxa-react/components/Portal';
-import { ReactComponent as CloseIcon } from '@fxa/shared/assets/images/close.svg';
+import { ReactComponent as CloseIconLegacy } from '@fxa/shared/assets/images/close.svg';
 import { Link, useLocation } from 'react-router';
 import { useFtlMsgResolver } from '../../../models';
 import { FtlMsg } from 'fxa-react/lib/utils';
 import { GleanClickEventDataAttrs } from '../../../lib/types';
+import { ReactComponent as Close } from '../../Icons/nova/close.min.svg';
+import { withNova } from '../../../lib/nova';
+
+const CloseIcon = withNova(CloseIconLegacy, Close);
 
 type ModalProps = {
   className?: string;
@@ -61,12 +65,12 @@ export const Modal = ({
     <Portal id="modal">
       <div
         data-testid={testid}
-        className="flex fixed inset-0 z-50 w-full p-2 bg-black/75 h-dvh overflow-y-auto overscroll-contain"
+        className="flex fixed inset-0 z-50 w-full p-2 bg-black/75 nova:bg-overlay h-dvh overflow-y-auto overscroll-contain"
       >
         <div
           data-testid="modal-content-container"
           className={classNames(
-            'max-w-120 bg-white dark:bg-grey-700 m-auto rounded-xl border border-transparent',
+            'max-w-120 bg-box m-auto rounded-xl border border-transparent',
             className
           )}
           ref={modalInsideRef}
@@ -82,7 +86,7 @@ export const Modal = ({
                 data-testid="modal-dismiss"
                 onClick={(event) => onDismiss()}
                 title={ftlMsgResolver.getMsg('modal-close-title', 'Close')}
-                className="rounded focus-visible-default"
+                className="rounded focus-visible-default nova:rounded-full nova:transition-colors nova:hover:bg-button-hover nova:active:bg-button-active"
               >
                 <CloseIcon className="w-4 h-4 m-3 fill-current" />
               </button>

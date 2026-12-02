@@ -50,6 +50,20 @@ export const globalTypes = {
       ],
     },
   },
+  nova: {
+    name: 'Nova',
+    description: 'Nova design-system refresh (sets data-theme="nova")',
+    defaultValue: 'off',
+    toolbar: {
+      icon: 'star',
+      title: 'Nova',
+      items: [
+        { value: 'off', title: 'Off' },
+        { value: 'on', title: 'Nova' },
+      ],
+      dynamicTitle: true,
+    },
+  },
 };
 
 export const decorators: Decorator[] = [
@@ -65,6 +79,13 @@ export const decorators: Decorator[] = [
     useEffect(() => {
       document.documentElement.setAttribute('dir', direction);
     }, [direction]);
+    return <Story />;
+  },
+  (Story, context) => {
+    // Set during render, before the story renders, so components that read
+    // the theme at render time (withNova) pick up a toolbar toggle at once.
+    document.documentElement.dataset.theme =
+      context.globals['nova'] === 'on' ? 'nova' : '';
     return <Story />;
   },
 ];

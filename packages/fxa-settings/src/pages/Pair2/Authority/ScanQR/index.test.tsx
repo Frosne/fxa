@@ -19,16 +19,19 @@ jest.mock('../../../../components/QRCode', () => ({
     value,
     localizedLabel,
     loading,
+    logoSrc,
   }: {
     value: string;
     localizedLabel: string;
     loading?: boolean;
+    logoSrc?: string;
   }) => (
     <img
       alt={localizedLabel}
       data-testid="scan-qr-code"
       data-value={value}
       data-loading={String(!!loading)}
+      data-logo={logoSrc}
     />
   ),
 }));
@@ -107,6 +110,15 @@ describe('Pair2/Authority/ScanQR page', () => {
     );
   });
 
+  it('centers the Firefox logo in the QR code', () => {
+    renderWithLocalizationProvider(<Subject />);
+
+    expect(screen.getByTestId('scan-qr-code')).toHaveAttribute(
+      'data-logo',
+      'firefox-logo-bw.svg'
+    );
+  });
+
   // Until the channel exists there is nothing to encode, and a QR built from an
   // empty string would scan to the bare origin.
   it('marks the QR as loading while there is no value to encode', () => {
@@ -118,11 +130,13 @@ describe('Pair2/Authority/ScanQR page', () => {
     );
   });
 
-  it('links out to the scanning support article', () => {
+  it('links out to the support article for signing in without the QR code', () => {
     renderWithLocalizationProvider(<Subject />);
 
-    const link = screen.getByRole('link', { name: /Get help scanning/ });
-    expect(link).toHaveAttribute('href', Constants.SYNC_SUMO_URL);
+    const link = screen.getByRole('link', {
+      name: /Other ways to sign in/,
+    });
+    expect(link).toHaveAttribute('href', Constants.PAIR_WITHOUT_QR_SUMO_URL);
     expect(link).toHaveAttribute('target', '_blank');
   });
 

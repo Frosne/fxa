@@ -12,6 +12,10 @@ import { isOAuthNativeIntegration } from '../../models';
 import { resolveServiceOrClientId } from '../../models/integrations/utils';
 import type { PasskeySignInGleanReason } from './webauthn-errors';
 import { PASSKEY_SUPPORT_URL, PASSKEY_TROUBLESHOOT_URL } from './constants';
+import {
+  passwordlessSyncEnabled,
+  type PasskeySigninFlags,
+} from './should-show-passkey-signin';
 
 /**
  * Sign-in surface the user clicked the passkey button on. Drives Glean event
@@ -95,7 +99,10 @@ export const toPasskeyMetricsSurface = (
 export type PasskeyAuthSuccessOutcome =
   | 'nopassword'
   | 'withpassword'
-  | 'createdpassword';
+  | 'createdpassword'
+  // Distinct from `nopassword`: the account has a password, but a passkey
+  // wrap supplied `kB` so it was never asked for.
+  | 'passkeywrap';
 
 // `otplogin` and `alternative_auth` are no-password surfaces: they never reach
 // the existing-password fallback, so `*_withpassword` is emitted by no caller.
@@ -147,33 +154,41 @@ export function resolvePasskeyService(
 }
 
 /**
- * Whether the assertion should ask for the material a passkey wrap needs: the
- * `mfa:passkey` scope and the PRF output.
+ * Whether the assertion should keep the PRF output a passkey wrap needs.
  *
- * Desktop Sync sign-ins need encryption keys and so end in a password step,
- * which is the only flow where `kB` is derived client-side. Mobile clients
- * close the web view at handoff, so the page that makes the offer would never
- * be seen there. Other Firefox services that want keys keep their own landing
- * pages and are not offered.
+ * Only OAuth-native Sync can take a recovered `kB` straight into the flow;
+ * desktop v3 sends keyFetchToken/unwrapBKey over WebChannel. Other Firefox
+ * services that want keys keep their own landing pages.
  */
 export function shouldRequestWrapMaterial(
   integration: PasskeySignInIntegration,
-  featureFlags: { passkeyPasswordlessSyncEnabled?: boolean } | undefined,
+  featureFlags: PasskeySigninFlags['featureFlags'],
   keysRequired: boolean
 ): boolean {
   return (
-    !!featureFlags?.passkeyPasswordlessSyncEnabled &&
+    passwordlessSyncEnabled({ featureFlags }) &&
     keysRequired &&
     isOAuthNativeIntegration(integration) &&
-    integration.isSync() &&
-    !integration.isFirefoxMobileClient()
+    integration.isSync()
   );
 }
+
+/**
+ * Why a Sync passkey sign-in fell back to the password page. `no_prf` and
+ * `unwrap_failed` mean the passkey has a wrap that couldn't be used here;
+ * `fetch_failed` means the wrap couldn't be checked at all.
+ */
+export type PasskeyFallbackCause =
+  | 'no_wrap'
+  | 'stale'
+  | 'no_prf'
+  | 'unwrap_failed'
+  | 'fetch_failed';
 
 /** Banner state the hook returns; the page renders it with `<Banner {...banner} />`. */
 export type PasskeySignInBanner = Pick<
   BannerProps,
-  'type' | 'content' | 'link'
+  'type' | 'content' | 'link' | 'gleanId'
 >;
 
 export function passkeyErrorBanner(
@@ -184,6 +199,7 @@ export function passkeyErrorBanner(
   return {
     type: 'error',
     content: { localizedHeading: ftl.getMsg(ftlId, fallback) },
+    gleanId: 'passkey_signin_error',
   };
 }
 
@@ -235,6 +251,7 @@ export function passkeyTroubleBanner(
         }
       },
     },
+    gleanId: 'passkey_signin_trouble',
   };
 }
 
@@ -248,5 +265,6 @@ export function passkeyTimeoutBanner(ftl: FtlMsgResolver): PasskeySignInBanner {
         'Passkey sign-in timed out. Try again.'
       ),
     },
+    gleanId: 'passkey_signin_timeout',
   };
 }

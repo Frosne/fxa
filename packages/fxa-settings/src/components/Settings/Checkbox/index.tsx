@@ -3,7 +3,11 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import React, { ChangeEvent, useState, useCallback } from 'react';
-import { ReactComponent as Checkmark } from './checkmark.svg';
+import { ReactComponent as CheckmarkLegacy } from './checkmark.svg';
+import { ReactComponent as CheckmarkNova } from '../../Icons/nova/checkmark.min.svg';
+import { withNova } from '../../../lib/nova';
+
+const Checkmark = withNova(CheckmarkLegacy, CheckmarkNova);
 
 export type CheckboxProps = {
   defaultChecked?: boolean;
@@ -73,11 +77,15 @@ export const Checkbox = ({
               ? 'border-grey-300 text-grey-300'
               : `cursor-pointer ${
                   checked
-                    ? `border-blue-500 text-blue-500 ${
-                        focused ? 'shadow-input-blue-focus' : ''
+                    ? `border-blue-500 text-blue-500 nova:border-accent-primary nova:text-accent-primary ${
+                        focused
+                          ? 'shadow-input-blue-focus nova:shadow-none nova:focus-ring'
+                          : ''
                       }`
-                    : `border-grey-400 text-grey-400 dark:border-grey-200 dark:text-grey-200 ${
-                        focused ? 'shadow-input-grey-focus' : ''
+                    : `border-grey-400 text-grey-400 dark:border-grey-200 dark:text-grey-200 nova:border-interactive ${
+                        focused
+                          ? 'shadow-input-grey-focus nova:shadow-none nova:focus-ring'
+                          : ''
                       }`
                 }`
           }`}

@@ -12,6 +12,8 @@ import { logViewEvent } from '../../../lib/metrics';
 import { RecoveryKeyAction } from '../PageRecoveryKeyCreate';
 import { Link } from 'react-router';
 import { SETTINGS_PATH } from '../../../constants';
+import GleanMetrics from '../../../lib/glean';
+import { useGleanView } from '../../../lib/glean/useGleanView';
 
 export type FlowRecoveryKeyInfoProps = {
   action?: RecoveryKeyAction;
@@ -30,6 +32,8 @@ export const FlowRecoveryKeyInfo = ({
   navigateBackward,
   viewName,
 }: FlowRecoveryKeyInfoProps) => {
+  useGleanView(() => GleanMetrics.recoveryKey.infoView());
+
   useEffect(() => {
     action === RecoveryKeyAction.Create
       ? logViewEvent(`flow.${viewName}`, 'create-key.info')
@@ -51,13 +55,13 @@ export const FlowRecoveryKeyInfo = ({
       <RecoveryKeyImage />
       {action === RecoveryKeyAction.Create ? (
         <FtlMsg id="flow-recovery-key-info-header">
-          <h2 className="font-bold text-xl mb-4">
+          <h2 className="font-heading text-xl mb-4">
             Create an account recovery key in case you forget your password
           </h2>
         </FtlMsg>
       ) : (
         <FtlMsg id="flow-recovery-key-info-header-change-key">
-          <h2 className="font-bold text-xl mb-4">
+          <h2 className="font-heading text-xl mb-4">
             Change your account recovery key
           </h2>
         </FtlMsg>
@@ -87,6 +91,7 @@ export const FlowRecoveryKeyInfo = ({
         <button
           className="cta-primary cta-xl mt-4"
           type="button"
+          data-glean-id="recovery_key_info_start"
           onClick={() => {
             action === RecoveryKeyAction.Create &&
               logViewEvent(`flow.${viewName}`, 'create-key.start');
@@ -104,6 +109,7 @@ export const FlowRecoveryKeyInfo = ({
           <Link
             className="link-blue text-sm mx-auto mt-4"
             to={SETTINGS_PATH}
+            data-glean-id="recovery_key_info_cancel"
             onClick={() =>
               logViewEvent(`flow.${viewName}`, 'change-key.cancel')
             }

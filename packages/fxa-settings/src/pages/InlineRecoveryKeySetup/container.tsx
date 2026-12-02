@@ -9,13 +9,15 @@ import {
   useFtlMsgResolver,
   useSensitiveDataClient,
 } from '../../models';
-import { useLocation } from 'react-router';
 import InlineRecoveryKeySetup from '.';
 import { currentAccount } from '../../lib/cache';
-import { generateRecoveryKey } from 'fxa-auth-client/browser';
+import {
+  createRecoveryKeyWithReauth,
+  getRecoveryKeyErrorReason,
+} from '../../lib/recovery-key';
+import GleanMetrics from '../../lib/glean';
 import { CreateRecoveryKeyHandler } from './interfaces';
-import { getSyncNavigate } from '../Signin/utils';
-import { hardNavigate } from 'fxa-react/lib/utils';
+import { useNavigateWithQuery } from '../../lib/hooks';
 import { formatRecoveryKey } from '../../lib/utilities';
 
 const InlineRecoveryKeySetupContainer = ({
@@ -28,7 +30,7 @@ const InlineRecoveryKeySetupContainer = ({
   const ftlMsgResolver = useFtlMsgResolver();
   const authClient = useAuthClient();
 
-  const location = useLocation();
+  const navigateWithQuery = useNavigateWithQuery();
   const storedLocalAccount = currentAccount();
   const email = storedLocalAccount?.email;
   const sessionToken = storedLocalAccount?.sessionToken;
@@ -53,32 +55,26 @@ const InlineRecoveryKeySetupContainer = ({
       async () => {
         try {
           // We must reauth for another `keyFetchToken` because we sent it to Sync
-          const reauth = await authClient.sessionReauthWithAuthPW(
+          const recoveryKey = await createRecoveryKeyWithReauth(authClient, {
+            uid,
             sessionToken,
-            { primary: emailForAuth },
-            authPW,
-            {
-              keys: true,
-              reason: 'recovery_key',
-            }
-          );
-          if (!reauth.keyFetchToken) throw new Error('Invalid keyFetchToken');
-          const keys = await authClient.accountKeys(
-            reauth.keyFetchToken,
-            unwrapBKey
-          );
-          const { recoveryKey, recoveryKeyId, recoveryData } =
-            await generateRecoveryKey(uid, keys);
-          await authClient.createRecoveryKey(
-            sessionToken,
-            recoveryKeyId,
-            recoveryData
-          );
+            credentials: {
+              email: emailForAuth,
+              authPW,
+              unwrapBKey,
+              // emailForAuth differs from the account email after an errno 120 retry
+              originalLoginEmail: email !== emailForAuth ? email : undefined,
+            },
+          });
 
           setFormattedRecoveryKey(formatRecoveryKey(recoveryKey.buffer));
+          GleanMetrics.recoveryKey.success({ event: { flow: 'inline' } });
           navigateForward();
           return { data: { recoveryKey } };
         } catch (error) {
+          GleanMetrics.recoveryKey.error({
+            event: { flow: 'inline', reason: getRecoveryKeyErrorReason(error) },
+          });
           return {
             localizedErrorMessage: ftlMsgResolver.getMsg(
               'inline-recovery-key-setup-create-error',
@@ -87,15 +83,15 @@ const InlineRecoveryKeySetupContainer = ({
           };
         }
       },
-    [authClient, navigateForward, ftlMsgResolver]
+    [authClient, navigateForward, ftlMsgResolver, email]
   );
 
   const updateRecoveryHint = useCallback(
     (sessionToken: string): ((hint: string) => Promise<void>) =>
       async (hint: string) => {
         // The try/catch for this is handled in the component where it's called
-        // because we're sharing the Hint component with Settings + Account.ts
-        authClient.updateRecoveryKeyHint(sessionToken, hint);
+        // because we're sharing the Hint component with Settings
+        await authClient.updateRecoveryKeyHint(sessionToken, hint);
       },
     [authClient]
   );
@@ -107,12 +103,10 @@ const InlineRecoveryKeySetupContainer = ({
   // concurrent root would otherwise still have sent the browser to CAD.
   useEffect(() => {
     if (isMissingSigninState) {
-      // go to CAD with success messaging, we do not want to re-prompt for password
-      const { to } = getSyncNavigate(location.search);
-      // keep hard navigate until pair routes converted to react
-      hardNavigate(to);
+      // go to CAD, we do not want to re-prompt for password
+      navigateWithQuery('/pair');
     }
-  }, [isMissingSigninState, location.search]);
+  }, [isMissingSigninState, navigateWithQuery]);
 
   if (isMissingSigninState) {
     return <></>;

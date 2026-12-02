@@ -27,6 +27,20 @@ describe('Config', () => {
       }
     });
 
+    const MFA_JWT_KEY = 'production secret here, 32+ bytes long';
+
+    // Every guarded production secret except MFA__JWT__KEY, so the MFA key
+    // can be exercised on its own below.
+    function mockOtherProductionSecrets() {
+      mockEnv('FLOW_ID_KEY', 'production secret here');
+      mockEnv('OAUTH_SERVER_SECRET_KEY', 'production secret here');
+      mockEnv(
+        'PROFILE_SERVER_AUTH_SECRET_BEARER_TOKEN',
+        'production secret here'
+      );
+      mockEnv('SESSION_TOKEN_HANDLE_KEY', 'production secret here');
+    }
+
     it('errors when secret settings have their default values', () => {
       expect(() => {
         require('./index');
@@ -34,32 +48,148 @@ describe('Config', () => {
     });
 
     it('succeeds when secret settings have all been configured', () => {
-      mockEnv('FLOW_ID_KEY', 'production secret here');
-      mockEnv('OAUTH_SERVER_SECRET_KEY', 'production secret here');
-      mockEnv(
-        'PROFILE_SERVER_AUTH_SECRET_BEARER_TOKEN',
-        'production secret here'
-      );
+      mockOtherProductionSecrets();
+      mockEnv('MFA__JWT__KEY', MFA_JWT_KEY);
       expect(() => {
         require('./index');
       }).not.toThrow();
     });
 
+    it('errors when MFA__JWT__KEY is left at its default', () => {
+      mockOtherProductionSecrets();
+      expect(() => {
+        require('./index');
+      }).toThrow(/Config 'mfa\.jwt\.secretKey' must be set in production/);
+    });
+
+    it('errors when MFA__JWT__KEY is shorter than 32 bytes', () => {
+      mockOtherProductionSecrets();
+      mockEnv('MFA__JWT__KEY', 'short-but-not-the-default');
+      expect(() => {
+        require('./index');
+      }).toThrow(
+        /Config 'mfa\.jwt\.secretKey' must be at least 32 bytes in production and stage/
+      );
+    });
+
     it.each(['GOOGLE_AUTH_JWKS_URI', 'APPLE_AUTH_JWKS_URI'])(
       'errors when %s is set outside NODE_ENV=dev',
       (envVar) => {
-        mockEnv('FLOW_ID_KEY', 'production secret here');
-        mockEnv('OAUTH_SERVER_SECRET_KEY', 'production secret here');
-        mockEnv(
-          'PROFILE_SERVER_AUTH_SECRET_BEARER_TOKEN',
-          'production secret here'
-        );
+        mockOtherProductionSecrets();
+        mockEnv('MFA__JWT__KEY', MFA_JWT_KEY);
         mockEnv(envVar, 'http://localhost:9300/jwks');
         expect(() => {
           require('./index');
         }).toThrow(/jwksUri' may only be set when NODE_ENV=dev/);
       }
     );
+
+    it('errors when AUTH_CLOUDTASKS_USE_LOCAL_EMULATOR is set', () => {
+      mockOtherProductionSecrets();
+      mockEnv('MFA__JWT__KEY', MFA_JWT_KEY);
+      mockEnv('AUTH_CLOUDTASKS_USE_LOCAL_EMULATOR', 'true');
+      expect(() => {
+        require('./index');
+      }).toThrow(
+        /Config 'cloudTasks\.useLocalEmulator' must not be set in production or stage$/
+      );
+    });
+  });
+
+  describe('NODE_ENV=stage', () => {
+    let originalEnv: Record<string, string | undefined>;
+
+    function mockEnv(key: string, value: string) {
+      originalEnv[key] = process.env[key];
+      process.env[key] = value;
+    }
+
+    beforeEach(() => {
+      originalEnv = {};
+      jest.resetModules();
+      mockEnv('NODE_ENV', 'stage');
+    });
+
+    afterEach(() => {
+      for (const key in originalEnv) {
+        if (originalEnv[key] === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = originalEnv[key];
+        }
+      }
+    });
+
+    it('errors when MFA__JWT__KEY is shorter than 32 bytes', () => {
+      mockEnv('MFA__JWT__KEY', 'short-but-not-the-default');
+      expect(() => {
+        require('./index');
+      }).toThrow(
+        /Config 'mfa\.jwt\.secretKey' must be at least 32 bytes in production and stage/
+      );
+    });
+
+    it('errors when MFA__JWT__KEY is left at its default', () => {
+      expect(() => {
+        require('./index');
+      }).toThrow(/Config 'mfa\.jwt\.secretKey' must be at least 32 bytes/);
+    });
+
+    it('succeeds with a 32-byte MFA__JWT__KEY', () => {
+      mockEnv('MFA__JWT__KEY', 'stage secret here, 32+ bytes long!!');
+      expect(() => {
+        require('./index');
+      }).not.toThrow();
+    });
+
+    it('errors when AUTH_CLOUDTASKS_USE_LOCAL_EMULATOR is set', () => {
+      mockEnv('MFA__JWT__KEY', 'stage secret here, 32+ bytes long!!');
+      mockEnv('AUTH_CLOUDTASKS_USE_LOCAL_EMULATOR', 'true');
+      expect(() => {
+        require('./index');
+      }).toThrow(
+        /Config 'cloudTasks\.useLocalEmulator' must not be set in production or stage$/
+      );
+    });
+  });
+
+  describe('AUTH_CLOUDTASKS_USE_LOCAL_EMULATOR outside prod and stage', () => {
+    let originalEnv: Record<string, string | undefined>;
+
+    function mockEnv(key: string, value: string) {
+      originalEnv[key] = process.env[key];
+      process.env[key] = value;
+    }
+
+    beforeEach(() => {
+      originalEnv = {};
+      jest.resetModules();
+      mockEnv('AUTH_CLOUDTASKS_USE_LOCAL_EMULATOR', 'true');
+    });
+
+    afterEach(() => {
+      for (const key in originalEnv) {
+        if (originalEnv[key] === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = originalEnv[key];
+        }
+      }
+    });
+
+    it('succeeds with NODE_ENV=dev', () => {
+      mockEnv('NODE_ENV', 'dev');
+      expect(() => {
+        require('./index');
+      }).not.toThrow();
+    });
+
+    it('succeeds with NODE_ENV=test', () => {
+      mockEnv('NODE_ENV', 'test');
+      expect(() => {
+        require('./index');
+      }).not.toThrow();
+    });
   });
 
   describe('rate limit rules', () => {
@@ -73,6 +203,42 @@ describe('Config', () => {
 
     it('parses without error', () => {
       expect(shippedRules).not.toThrow();
+    });
+
+    it.each([
+      'recoveryPhoneSendSetupCode',
+      'recoveryPhoneSendSigninCode',
+      'recoveryPhoneSendResetPasswordCode',
+    ])('limits %s on the destination phone number', (action) => {
+      expect(shippedRules()[action]).toContainEqual(
+        expect.objectContaining({ blockingOn: 'phone', blockPolicy: 'block' })
+      );
+    });
+
+    it('limits recoveryPhoneSendResetPasswordCode on ip_uid, ip and phone', () => {
+      expect(shippedRules()['recoveryPhoneSendResetPasswordCode']).toEqual([
+        {
+          blockingOn: 'ip_uid',
+          maxAttempts: 6,
+          windowDurationInSeconds: 86400,
+          blockDurationInSeconds: 86400,
+          blockPolicy: 'block',
+        },
+        {
+          blockingOn: 'ip',
+          maxAttempts: 100,
+          windowDurationInSeconds: 86400,
+          blockDurationInSeconds: 900,
+          blockPolicy: 'ban',
+        },
+        {
+          blockingOn: 'phone',
+          maxAttempts: 10,
+          windowDurationInSeconds: 86400,
+          blockDurationInSeconds: 86400,
+          blockPolicy: 'block',
+        },
+      ]);
     });
 
     it('limits tokenExchange on both the token hash and the ip', () => {
@@ -92,6 +258,52 @@ describe('Config', () => {
           blockPolicy: 'block',
         },
       ]);
+    });
+
+    it('blocks accountStatusCheck on the ip and reports tighter ip and email limits', () => {
+      expect(shippedRules()['accountStatusCheck']).toEqual([
+        {
+          blockingOn: 'ip',
+          maxAttempts: 100,
+          windowDurationInSeconds: 900,
+          blockDurationInSeconds: 900,
+          blockPolicy: 'block',
+        },
+        {
+          blockingOn: 'ip',
+          maxAttempts: 20,
+          windowDurationInSeconds: 900,
+          blockDurationInSeconds: 900,
+          blockPolicy: 'report',
+        },
+        {
+          blockingOn: 'email',
+          maxAttempts: 5,
+          windowDurationInSeconds: 900,
+          blockDurationInSeconds: 900,
+          blockPolicy: 'report',
+        },
+      ]);
+    });
+
+    it('limits verifyTotpCode on the uid', () => {
+      expect(shippedRules()['verifyTotpCode']).toContainEqual({
+        blockingOn: 'uid',
+        maxAttempts: 10,
+        windowDurationInSeconds: 600,
+        blockDurationInSeconds: 1800,
+        blockPolicy: 'block',
+      });
+    });
+
+    it('limits verifyTotpCodeFailed on the uid', () => {
+      expect(shippedRules()['verifyTotpCodeFailed']).toContainEqual({
+        blockingOn: 'uid',
+        maxAttempts: 20,
+        windowDurationInSeconds: 86400,
+        blockDurationInSeconds: 14400,
+        blockPolicy: 'block',
+      });
     });
   });
 });

@@ -97,6 +97,7 @@ test.describe('severity-1 #smoke', () => {
       target,
       pages: { page, settings, settingsPasskeyAdd, signin },
       testAccountTracker,
+      gleanEventsHelper,
     }) => {
       await setUpAccountWithPasskey({
         target,
@@ -125,6 +126,9 @@ test.describe('severity-1 #smoke', () => {
 
       // Cancelled ceremony keeps the user on email-first so they can retry.
       expect(page.url()).toBe(signinUrl);
+
+      const viewPing = await gleanEventsHelper.waitForEvent('banner_view');
+      expect(viewPing.extras.reason).toBe('passkey_signin_trouble');
     });
 
     test('signs in via passkey into a non-AAL2 OAuth RP for an account without TOTP', async ({
@@ -172,7 +176,11 @@ test.describe('severity-1 #smoke', () => {
       });
       credentials.secret = await enableTotpOnAccount(
         target.authClient,
-        credentials.sessionToken
+        await testAccountTracker.getMfaJwtForScope(
+          '2fa',
+          credentials.sessionToken,
+          credentials.email
+        )
       );
       await settings.signOut();
 
@@ -202,7 +210,11 @@ test.describe('severity-1 #smoke', () => {
       });
       credentials.secret = await enableTotpOnAccount(
         target.authClient,
-        credentials.sessionToken
+        await testAccountTracker.getMfaJwtForScope(
+          '2fa',
+          credentials.sessionToken,
+          credentials.email
+        )
       );
       await settings.signOut();
 
@@ -324,7 +336,9 @@ test.describe('severity-1 #smoke', () => {
       // Enrolling does satisfy the step-up and return to the RP, so the divert is
       // a detour rather than a dead end.
       const { available: recoveryPhoneAvailable } =
-        await target.authClient.recoveryPhoneAvailable(credentials.sessionToken);
+        await target.authClient.recoveryPhoneAvailable(
+          credentials.sessionToken
+        );
       await totp.completeInlineSetupWithBackupCodes(
         inlineTotpSetup,
         credentials,
@@ -406,7 +420,11 @@ test.describe('severity-1 #smoke', () => {
       });
       credentials.secret = await enableTotpOnAccount(
         target.authClient,
-        credentials.sessionToken
+        await testAccountTracker.getMfaJwtForScope(
+          '2fa',
+          credentials.sessionToken,
+          credentials.email
+        )
       );
       await settings.signOut();
 
@@ -543,7 +561,11 @@ test.describe('severity-1 #smoke', () => {
       });
       credentials.secret = await enableTotpOnAccount(
         target.authClient,
-        credentials.sessionToken
+        await testAccountTracker.getMfaJwtForScope(
+          '2fa',
+          credentials.sessionToken,
+          credentials.email
+        )
       );
       await settings.signOut();
       await signInWithRegisteredPasskey({
@@ -629,9 +651,45 @@ test.describe('severity-1 #smoke', () => {
       );
     });
 
+    for (const { status, message } of [
+      { status: 429, message: /tried too many times/i },
+      { status: 406, message: /blocked for security reasons/i },
+    ]) {
+      test(`shows the localized error banner when the WAF returns ${status}`, async ({
+        target,
+        pages: { page, settings, settingsPasskeyAdd, signin },
+        testAccountTracker,
+      }) => {
+        await setUpAccountWithPasskey({
+          target,
+          page,
+          settings,
+          settingsPasskeyAdd,
+          signin,
+          testAccountTracker,
+        });
+        await clearSession(page);
+        // The WAF answers with a non-JSON body, which auth-client maps to an errno.
+        await page.route('**/v1/passkey/authentication/start', (route) =>
+          route.fulfill({ status, body: 'blocked' })
+        );
+        await page.goto(target.contentServerUrl);
+
+        await signin.passkeySigninButton.click();
+        await expect(page.getByRole('alert')).toContainText(message);
+      });
+    }
+
     test('forces /inline_totp_setup when password sign-in on an account with a passkey enrolled hits an AAL2 RP', async ({
       target,
-      pages: { page, relier, settings, settingsPasskeyAdd, signin, inlineTotpSetup },
+      pages: {
+        page,
+        relier,
+        settings,
+        settingsPasskeyAdd,
+        signin,
+        inlineTotpSetup,
+      },
       testAccountTracker,
     }) => {
       // Passkey enrolment alone doesn't satisfy AAL2 for a password session,

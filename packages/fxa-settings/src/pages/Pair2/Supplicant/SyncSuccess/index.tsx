@@ -9,26 +9,24 @@ import {
   FirefoxWordmarkImage,
   SyncSuccessImage,
 } from '../../../../components/images';
-
-export type SyncSuccessProps = {
-  /**
-   * Opens the browser's sync settings.
-   */
-  onSyncSettings?: () => void;
-};
+import { useFtlMsgResolver } from '../../../../models';
 
 /**
  * The mobile screen shown once pairing has completed: the device is signed in
- * and syncing. It confirms that syncing has started and links to sync
- * settings.
+ * and syncing. It confirms that syncing has started.
  */
-const SyncSuccess = ({ onSyncSettings }: SyncSuccessProps) => {
+const SyncSuccess = () => {
+  const ftlMsgResolver = useFtlMsgResolver();
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'pair2-supplicant-sync-success-page-title',
+    'Device connected'
+  );
   return (
-    <AppLayout whiteBackground>
+    <AppLayout title={localizedPageTitle} whiteBackground>
       <div className="flex flex-col items-center text-center">
         <FirefoxWordmarkImage className="h-8 w-24 text-black dark:text-white" />
 
-        <SyncSuccessImage className="mt-10 h-[176px] w-auto" />
+        <SyncSuccessImage className="mt-10 h-[104px] w-auto" />
 
         <FtlMsg id="pair2-supplicant-sync-success-heading">
           <h1 className="card-header mt-4">Your device is connected</h1>
@@ -38,16 +36,6 @@ const SyncSuccess = ({ onSyncSettings }: SyncSuccessProps) => {
             Syncing is underway. It may take a while for your synced data to
             appear. Feel free to keep browsing.
           </p>
-        </FtlMsg>
-
-        <FtlMsg id="pair2-supplicant-sync-success-sync-settings-button-v2">
-          <button
-            type="button"
-            onClick={onSyncSettings}
-            className="mt-6 py-2 text-base text-grey-900 underline dark:text-grey-10"
-          >
-            Manage sync settings
-          </button>
         </FtlMsg>
       </div>
     </AppLayout>

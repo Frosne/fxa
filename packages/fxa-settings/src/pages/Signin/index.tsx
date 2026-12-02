@@ -26,9 +26,13 @@ import {
 import { usePasskeySignIn } from '../../lib/hooks/usePasskeySignIn';
 import { shouldShowPasskeySignin } from '../../lib/passkeys';
 import { isWebAuthnSupported } from '../../lib/passkeys/webauthn';
-import { SigninFormData, SigninProps } from './interfaces';
+import { SigninFormData, SigninLocationState, SigninProps } from './interfaces';
 import { handleNavigation } from './utils';
-import { getLocalizedErrorMessage } from '../../lib/error-utils';
+import { isWafBlockedError } from 'fxa-auth-client/browser';
+import {
+  getLocalizedErrorMessage,
+  isIncorrectPassword,
+} from '../../lib/error-utils';
 import Banner from '../../components/Banner';
 import { BannerLinkProps } from '../../components/Banner/interfaces';
 import CmsButtonWithFallback from '../../components/CmsButtonWithFallback';
@@ -54,11 +58,14 @@ const Signin = ({
   localizedSuccessBannerDescription,
   flowQueryParams,
   useFxAStatusResult: { supportsKeysOptionalLogin, fxaStatusState },
-  isSignedIntoFirefox = false,
+  hasBrowserAccount = false,
   setCurrentSplitLayout,
 }: SigninProps) => {
   const config = useConfig();
   const location = useLocation();
+  const sentFromSetPassword =
+    (location.state as SigninLocationState | null)?.origin ===
+    'post-verify-set-password';
   const navigate = useNavigate();
   const navigateWithQuery = useNavigateWithQuery();
   const ftlMsgResolver = useFtlMsgResolver();
@@ -114,7 +121,7 @@ const Signin = ({
   // Users cannot choose another account due to the inability to merge
   // account/sync data (the "merge stop"/warning).
   const hideAccountSwitchLink =
-    isSignedIntoFirefox && integration.isFirefoxDesktopClient();
+    hasBrowserAccount && integration.isFirefoxDesktopClient();
 
   const isServiceWithEmailVerification =
     !!clientId && config.servicesWithEmailVerification.includes(clientId);
@@ -208,7 +215,7 @@ const Signin = ({
 
           if (
             errno === AuthUiErrors.PASSWORD_REQUIRED.errno ||
-            errno === AuthUiErrors.INCORRECT_PASSWORD.errno
+            isIncorrectPassword(errno)
           ) {
             setLocalizedBannerError('');
             setLocalizedBannerErrorDescription('');
@@ -220,6 +227,13 @@ const Signin = ({
             switch (errno) {
               case AuthUiErrors.THROTTLED.errno:
               case AuthUiErrors.REQUEST_BLOCKED.errno:
+                if (isWafBlockedError(error)) {
+                  setLocalizedBannerError(
+                    getLocalizedErrorMessage(ftlMsgResolver, error)
+                  );
+                  setSigninLoading(false);
+                  break;
+                }
                 const { localizedErrorMessage } =
                   await sendUnblockEmailHandler(email);
                 if (localizedErrorMessage) {
@@ -339,7 +353,11 @@ const Signin = ({
 
   const cmsInfo = integration.getCmsInfo();
   const signinPageCms = cmsInfo?.SigninPage;
-  const title = signinPageCms?.pageTitle;
+  const cmsPageTitle = signinPageCms?.pageTitle;
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'signin-password-page-title',
+    'Enter your password'
+  );
   const splitLayout = signinPageCms?.splitLayout;
   const additionalAccessibilityInfo =
     cmsInfo?.shared.additionalAccessibilityInfo;
@@ -349,7 +367,8 @@ const Signin = ({
 
   return (
     <AppLayout
-      {...{ cmsInfo, title, splitLayout, setCurrentSplitLayout }}
+      {...{ cmsInfo, cmsPageTitle, splitLayout, setCurrentSplitLayout }}
+      title={localizedPageTitle}
       loading={passkey.isNavigating}
     >
       {(localizedSuccessBannerHeading || localizedSuccessBannerDescription) && (
@@ -421,16 +440,31 @@ const Signin = ({
         />
 
         <div className="flex">
-          <FtlMsg id="signin-button">
-            <CmsButtonWithFallback
-              type="submit"
-              disabled={signinButtonLocked}
-              buttonColor={cmsInfo?.shared.buttonColor}
-              buttonText={signinPageCms?.primaryButtonText}
-            >
-              Sign in
-            </CmsButtonWithFallback>
-          </FtlMsg>
+          {/* set_password sends an account that has a password here to sign
+              in for Sync; completing it turns Sync on, so say so. */}
+          {sentFromSetPassword ? (
+            <FtlMsg id="signin-button-start-syncing">
+              <CmsButtonWithFallback
+                type="submit"
+                disabled={signinButtonLocked}
+                buttonColor={cmsInfo?.shared.buttonColor}
+                buttonText={signinPageCms?.primaryButtonText}
+              >
+                Start syncing
+              </CmsButtonWithFallback>
+            </FtlMsg>
+          ) : (
+            <FtlMsg id="signin-button">
+              <CmsButtonWithFallback
+                type="submit"
+                disabled={signinButtonLocked}
+                buttonColor={cmsInfo?.shared.buttonColor}
+                buttonText={signinPageCms?.primaryButtonText}
+              >
+                Sign in
+              </CmsButtonWithFallback>
+            </FtlMsg>
+          )}
         </div>
       </form>
 

@@ -16,7 +16,7 @@ import {
   uninstallMockFxaMailer,
 } from '../../test/fixtures/fxa-mailer';
 
-// Mock fxa-shared/db/models/auth with real exports plus mock EmailBounce for chaining.
+// Mock @fxa/shared/db/mysql/legacy/models/auth with real exports plus mock EmailBounce for chaining.
 // Must be before any require() that pulls this module (including test/mocks.js).
 const _mockEmailBounce: any = {};
 function resetEmailBounceMock() {
@@ -26,8 +26,8 @@ function resetEmailBounceMock() {
   _mockEmailBounce.distinct = jest.fn().mockResolvedValue([]);
 }
 resetEmailBounceMock();
-jest.mock('fxa-shared/db/models/auth', () => {
-  const actual = jest.requireActual('fxa-shared/db/models/auth');
+jest.mock('@fxa/shared/db/mysql/legacy/models/auth', () => {
+  const actual = jest.requireActual('@fxa/shared/db/mysql/legacy/models/auth');
   return {
     ...actual,
     Account: {
@@ -107,10 +107,13 @@ const mockEmailTasks = {
 };
 mockEmailTasksRef.current = mockEmailTasks;
 
-const authModels = require('fxa-shared/db/models/auth');
+const authModels = require('@fxa/shared/db/mysql/legacy/models/auth');
 const EmailBounce = authModels.EmailBounce;
 
-const { InactiveAccountsManager } = require('../inactive-accounts');
+const {
+  InactiveAccountsManager,
+  requestForGlean,
+} = require('../inactive-accounts');
 
 describe('InactiveAccountsManager', () => {
   const inactiveAccountManager = new InactiveAccountsManager({
@@ -492,5 +495,70 @@ describe('InactiveAccountsManager', () => {
         'account.inactive.deletion.scheduled'
       );
     });
+  });
+
+  describe('disabled account', () => {
+    beforeEach(() => {
+      jest.spyOn(Date, 'now').mockReturnValue(now + 53 * aDayInMs);
+      jest.spyOn(inactiveAccountManager, 'isActive').mockResolvedValue(false);
+      jest.spyOn(accountEventsManager, 'findEmailEvents').mockResolvedValue([]);
+      // every address bounced, so the first email would otherwise schedule a delete
+      (EmailBounce.distinct as jest.Mock).mockResolvedValue([mockAccount]);
+      mockFxaDb.account.mockResolvedValueOnce({
+        ...mockAccount,
+        emails: [{ email: mockAccount.email }],
+        disabledAt: now,
+      });
+    });
+    afterEach(() => {
+      (EmailBounce.distinct as jest.Mock).mockResolvedValue([]);
+      jest.restoreAllMocks();
+    });
+
+    it.each([
+      {
+        emailType: EmailTypes.INACTIVE_DELETE_FIRST_NOTIFICATION,
+        attempt: 'first',
+      },
+      {
+        emailType: EmailTypes.INACTIVE_DELETE_SECOND_NOTIFICATION,
+        attempt: 'second',
+      },
+      {
+        emailType: EmailTypes.INACTIVE_DELETE_FINAL_NOTIFICATION,
+        attempt: 'final',
+      },
+    ])(
+      'sends no $attempt email and deletes nothing',
+      async ({ emailType, attempt }) => {
+        await inactiveAccountManager.handleNotificationTask({
+          ...mockPayload,
+          emailType,
+        });
+
+        expect(
+          mockFxaMailer.sendInactiveAccountFirstWarningEmail
+        ).not.toHaveBeenCalled();
+        expect(
+          mockFxaMailer.sendInactiveAccountSecondWarningEmail
+        ).not.toHaveBeenCalled();
+        expect(
+          mockFxaMailer.sendInactiveAccountFinalWarningEmail
+        ).not.toHaveBeenCalled();
+        expect(mockEmailTasks.scheduleSecondEmail).not.toHaveBeenCalled();
+        expect(mockEmailTasks.scheduleFinalEmail).not.toHaveBeenCalled();
+        expect(mockDeleteAccountTasks.deleteAccount).not.toHaveBeenCalled();
+        expect(mockStatsd.increment).toHaveBeenCalledTimes(1);
+        expect(mockStatsd.increment).toHaveBeenCalledWith(
+          `account.inactive.${attempt}-email.skipped.disabled`
+        );
+        expect(
+          mockGlean.inactiveAccountDeletion[`${attempt}EmailSkipped`]
+        ).toHaveBeenCalledWith(requestForGlean, {
+          uid: mockPayload.uid,
+          reason: 'disabled_account',
+        });
+      }
+    );
   });
 });

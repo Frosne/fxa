@@ -10,7 +10,13 @@ import * as cache from '../../lib/cache';
 import { act, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { useValidatedQueryParams } from '../../lib/hooks';
-import { Integration, IntegrationType, WebIntegration } from '../../models';
+import {
+  Integration,
+  IntegrationType,
+  PairingAuthorityIntegration,
+  PairingVersion,
+  WebIntegration,
+} from '../../models';
 import IndexContainer from './container';
 import { MozServices } from '../../lib/types';
 import AuthClient from 'fxa-auth-client/browser';
@@ -26,6 +32,7 @@ import { GenericData, ModelValidationErrors } from '../../lib/model-data';
 import { mockUseFxAStatus } from '../../lib/hooks/useFxAStatus/mocks';
 import { firefox } from '../../lib/channels/firefox';
 import * as storageUtils from '../../lib/storage-utils';
+import { OAuthWebIntegration } from '../../models/integrations/oauth-web-integration';
 
 let mockLocationState = {};
 let mockNavigate = jest.fn();
@@ -45,6 +52,12 @@ jest.mock('react-router', () => {
 
 jest.mock('../../lib/hooks/useValidate', () => ({
   useValidatedQueryParams: jest.fn(),
+}));
+
+const mockCaptureException = jest.fn();
+jest.mock('@sentry/browser', () => ({
+  ...jest.requireActual('@sentry/browser'),
+  captureException: (...args: unknown[]) => mockCaptureException(...args),
 }));
 
 const mockSensitiveDataClient = new SensitiveDataClient();
@@ -113,6 +126,8 @@ function mockIndexModule() {
   });
 }
 
+const LEGACY_VALID_EMAIL = 'first.last.@gmail.com';
+
 describe('IndexContainer', () => {
   let mockUseValidatedQueryParams: jest.Mock;
   let mockUseAuthClient: jest.Mock;
@@ -146,6 +161,27 @@ describe('IndexContainer', () => {
     expect(integration.wantsKeys()).toBeFalsy();
     expect(integration.isDesktopSync()).toBeFalsy();
     expect(integration.isFirefoxClientServiceRelay()).toBeFalsy();
+  }
+
+  function mockPairingAuthorityIntegration(pairingVersion: PairingVersion) {
+    integration = new PairingAuthorityIntegration(
+      new GenericData({
+        client_id: '3c49430b43dfba77',
+        scope: 'profile',
+        code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+        code_challenge_method: 'S256',
+      }),
+      new GenericData({}),
+      new GenericData({}),
+      {
+        scopedKeysEnabled: true,
+        scopedKeysValidation: {},
+        isPromptNoneEnabled: true,
+        isPromptNoneEnabledClientIds: [],
+      },
+      pairingVersion
+    );
+    expect(integration.type).toEqual(IntegrationType.PairingAuthority);
   }
 
   function mockOAuthNativeIntegration() {
@@ -279,6 +315,30 @@ describe('IndexContainer', () => {
     });
   });
 
+  it('shows the email-required tooltip for a legacy email when location state has emailRequired', async () => {
+    mockLocationState = {
+      prefillEmail: LEGACY_VALID_EMAIL,
+      emailRequired: true,
+    };
+    renderWithLocalizationProvider(
+      <MemoryRouter>
+        <IndexContainer
+          {...{
+            integration,
+            serviceName: MozServices.Default,
+            useFxAStatusResult: mockUseFxAStatusResult,
+          }}
+        />
+      </MemoryRouter>
+    );
+    await waitFor(() => {
+      expect(currentIndexProps?.tooltipErrorMessage).toBe(
+        AuthUiErrors.EMAIL_REQUIRED.message
+      );
+    });
+    expect(currentIndexProps?.prefillEmail).toBe(LEGACY_VALID_EMAIL);
+  });
+
   it('should display error banner when localizedErrorFromLocationState is provided', async () => {
     const errorMessage = 'Login cancelled';
     mockLocationState = { localizedErrorFromLocationState: errorMessage };
@@ -298,6 +358,96 @@ describe('IndexContainer', () => {
     await waitFor(() => {
       expect(currentIndexProps?.errorBannerMessage).toBe(errorMessage);
     });
+  });
+
+  it('does not auto-submit a stored account on the synced data deleted page', async () => {
+    mockLocationState = { deleteSyncDataSuccess: true };
+    jest.spyOn(cache, 'currentAccount').mockReturnValue(undefined);
+    jest.spyOn(cache, 'lastStoredAccount').mockReturnValue({
+      uid: 'stored123',
+      email: 'stored@example.com',
+      lastLogin: 1_700_000_000_000,
+    });
+    mockUseValidatedQueryParams.mockReturnValue({
+      queryParamModel: {},
+      validationError: null,
+    });
+    const accountStatusByEmail = jest.fn();
+    mockUseAuthClient.mockReturnValue({ accountStatusByEmail });
+
+    renderWithLocalizationProvider(
+      <MemoryRouter>
+        <IndexContainer
+          {...{
+            integration,
+            serviceName: MozServices.Default,
+            useFxAStatusResult: mockUseFxAStatusResult,
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(currentIndexProps?.successBannerMessage).toBe(
+        'Deleting synced data from Mozilla’s servers. This may take some time.'
+      );
+    });
+    expect(accountStatusByEmail).not.toHaveBeenCalled();
+    expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it('shows the synced data deleted banner', async () => {
+    mockLocationState = { deleteSyncDataSuccess: true };
+    renderWithLocalizationProvider(
+      <MemoryRouter>
+        <IndexContainer
+          {...{
+            integration,
+            serviceName: MozServices.Default,
+            useFxAStatusResult: mockUseFxAStatusResult,
+          }}
+        />
+      </MemoryRouter>
+    );
+    await waitFor(() => {
+      expect(currentIndexProps?.successBannerMessage).toBe(
+        'Deleting synced data from Mozilla’s servers. This may take some time.'
+      );
+    });
+  });
+
+  it('replaces the account deleted banner with a submit error banner', async () => {
+    mockLocationState = { deleteAccountSuccess: true };
+    mockUseAuthClient.mockReturnValue({
+      accountStatusByEmail: jest
+        .fn()
+        .mockRejectedValue(AuthUiErrors.REQUEST_BLOCKED),
+    });
+    renderWithLocalizationProvider(
+      <MemoryRouter>
+        <IndexContainer
+          {...{
+            integration,
+            serviceName: MozServices.Default,
+            useFxAStatusResult: mockUseFxAStatusResult,
+          }}
+        />
+      </MemoryRouter>
+    );
+    await waitFor(() => {
+      expect(currentIndexProps?.successBannerMessage).toBe(
+        'Account deleted successfully'
+      );
+    });
+
+    await act(async () => {
+      await currentIndexProps?.processEmailSubmission(MOCK_EMAIL);
+    });
+
+    expect(currentIndexProps?.errorBannerMessage).toBe(
+      AuthUiErrors.REQUEST_BLOCKED.message
+    );
+    expect(currentIndexProps?.successBannerMessage).toBe('');
   });
 
   it('should display LoadingSpinner at initial load and remove when ready', async () => {
@@ -346,6 +496,45 @@ describe('IndexContainer', () => {
   });
 
   describe('redirections', () => {
+    const renderIndex = () =>
+      renderWithLocalizationProvider(
+        <MemoryRouter>
+          <IndexContainer
+            {...{
+              integration,
+              serviceName: MozServices.Default,
+              useFxAStatusResult: mockUseFxAStatusResult,
+            }}
+          />
+        </MemoryRouter>
+      );
+
+    it('sends a pairing v1 authority to the legacy allow screen', async () => {
+      mockPairingAuthorityIntegration(1);
+
+      renderIndex();
+
+      await waitFor(() => {
+        expect(mockNavigate).toHaveBeenCalledWith('/pair/auth/allow');
+      });
+    });
+
+    // The v2 flow never routes here on its own, so arriving means it was left
+    // mid-way. Restarting at the QR keeps it out of the v1 screens, and
+    // replacing the entry keeps Back from landing here again.
+    it('restarts a pairing v2 authority at the QR screen', async () => {
+      mockPairingAuthorityIntegration(2);
+
+      renderIndex();
+
+      await waitFor(() => {
+        expect(mockNavigate).toHaveBeenCalledWith('/pair/authority/scan_qr', {
+          replace: true,
+        });
+      });
+      expect(mockNavigate).not.toHaveBeenCalledWith('/pair/auth/allow');
+    });
+
     it('should prioritize prefillEmail over email and prevent redirection', async () => {
       mockLocationState = { prefillEmail: MOCK_EMAIL };
       mockUseValidatedQueryParams.mockReturnValue({
@@ -462,6 +651,55 @@ describe('IndexContainer', () => {
       });
     });
 
+    describe('OAuth web login_hint that only passes the legacy email rule', () => {
+      afterEach(() => {
+        window.history.replaceState({}, '', '/');
+      });
+
+      it('auto-submits an existing account to /oauth/signin', async () => {
+        const { useValidatedQueryParams: actualHook } = jest.requireActual(
+          '../../lib/hooks/useValidate'
+        );
+        mockUseValidatedQueryParams.mockImplementation(actualHook);
+        window.history.replaceState(
+          {},
+          '',
+          `/?login_hint=${encodeURIComponent(LEGACY_VALID_EMAIL)}`
+        );
+        integration = new OAuthWebIntegration(
+          new GenericData({
+            client_id: '3c49430b43dfba77',
+            scope: 'profile',
+            login_hint: LEGACY_VALID_EMAIL,
+          }),
+          new GenericData({}),
+          {
+            scopedKeysEnabled: true,
+            scopedKeysValidation: {},
+            isPromptNoneEnabled: true,
+            isPromptNoneEnabledClientIds: [],
+          }
+        );
+        expect(integration.type).toEqual(IntegrationType.OAuthWeb);
+
+        renderIndex();
+
+        await waitFor(() => {
+          expect(mockNavigate).toHaveBeenCalledTimes(1);
+        });
+        const [calledUrl, options] = mockNavigate.mock.calls[0];
+        expect(calledUrl).toMatch(/^\/oauth\/signin/);
+        expect(options).toEqual({
+          state: {
+            email: LEGACY_VALID_EMAIL,
+            hasLinkedAccount: false,
+            hasPassword: true,
+            canLinkAccountOk: undefined,
+          },
+        });
+      });
+    });
+
     it('should render Index with emailSuggestionError when provided email fails email validation', async () => {
       // No prefillEmail so query param email is used
       mockLocationState = {};
@@ -493,6 +731,46 @@ describe('IndexContainer', () => {
       expect(currentIndexProps?.tooltipErrorMessage).toEqual(
         AuthUiErrors.EMAIL_REQUIRED.message
       );
+    });
+
+    it('reports an invalid query param email to Sentry with the clientId tag', async () => {
+      jest.spyOn(integration, 'getClientId').mockReturnValue('abc123');
+      const validationError = new ModelValidationErrors(
+        [],
+        {},
+        'QueryParameterValidation'
+      );
+      mockUseValidatedQueryParams.mockReturnValue({
+        queryParamModel: { email: 'invalid-email' },
+        validationError,
+      });
+
+      renderWithLocalizationProvider(
+        <MemoryRouter>
+          <IndexContainer
+            {...{
+              integration,
+              serviceName: MozServices.Default,
+              useFxAStatusResult: mockUseFxAStatusResult,
+            }}
+          />
+        </MemoryRouter>
+      );
+
+      await waitFor(() => {
+        expect(mockCaptureException).toHaveBeenCalledWith(validationError, {
+          tags: {
+            source: 'IndexContainer',
+            condition: 'QueryParameterValidation',
+            clientId: 'abc123',
+          },
+        });
+      });
+      await waitFor(() => {
+        expect(currentIndexProps?.tooltipErrorMessage).toEqual(
+          AuthUiErrors.EMAIL_REQUIRED.message
+        );
+      });
     });
 
     it('should suggest currentAccount email when available and redirect to signin', async () => {
@@ -894,15 +1172,84 @@ describe('IndexContainer', () => {
       });
     });
 
+    describe('legacy-valid email', () => {
+      let accountStatusByEmail: jest.MockedFunction<
+        AuthClient['accountStatusByEmail']
+      >;
+
+      async function submitLegacyValidEmail(exists: boolean) {
+        accountStatusByEmail = jest.fn().mockResolvedValue({
+          exists,
+          hasLinkedAccount: false,
+          hasPassword: exists,
+        });
+        mockUseAuthClient.mockReturnValue({ accountStatusByEmail });
+
+        renderWithLocalizationProvider(
+          <IndexContainer
+            {...{
+              integration,
+              serviceName: MozServices.Default,
+              useFxAStatusResult: mockUseFxAStatusResult,
+            }}
+          />
+        );
+
+        await waitFor(() => {
+          expect(currentIndexProps?.processEmailSubmission).toBeDefined();
+        });
+        await act(async () => {
+          await currentIndexProps?.processEmailSubmission(LEGACY_VALID_EMAIL);
+        });
+      }
+
+      it('sends an existing account to /signin', async () => {
+        await submitLegacyValidEmail(true);
+
+        expect(accountStatusByEmail).toHaveBeenCalledTimes(1);
+        expect(accountStatusByEmail).toHaveBeenCalledWith(LEGACY_VALID_EMAIL, {
+          thirdPartyAuthStatus: true,
+          clientId: undefined,
+          service: MozServices.Default,
+        });
+        expect(mockNavigate).toHaveBeenCalledTimes(1);
+        const [calledUrl, options] = mockNavigate.mock.calls[0];
+        expect(calledUrl).toMatch(/\/signin$/);
+        expect(options).toEqual({
+          state: {
+            email: LEGACY_VALID_EMAIL,
+            hasLinkedAccount: false,
+            hasPassword: true,
+          },
+        });
+        expect(gleanSubmitSuccessSpy).toHaveBeenCalledTimes(1);
+        expect(gleanSubmitSuccessSpy).toHaveBeenCalledWith({
+          event: { reason: 'login' },
+        });
+      });
+
+      it('shows the email-required tooltip and does not go to /signup when no account exists', async () => {
+        await submitLegacyValidEmail(false);
+
+        expect(mockNavigate).not.toHaveBeenCalled();
+        expect(currentIndexProps?.tooltipErrorMessage).toEqual(
+          AuthUiErrors.EMAIL_REQUIRED.message
+        );
+        expect(gleanSubmitFailSpy).toHaveBeenCalledTimes(1);
+        expect(gleanSubmitFailSpy).toHaveBeenCalledWith({
+          event: { reason: 'registration' },
+        });
+      });
+    });
+
     describe('errors', () => {
       it('when called with an invalid email', async () => {
-        mockUseAuthClient.mockReturnValue({
-          accountStatusByEmail: jest.fn().mockResolvedValue({
-            exists: false,
-            hasLinkedAccount: false,
-            hasPassword: false,
-          }),
+        const accountStatusByEmail = jest.fn().mockResolvedValue({
+          exists: false,
+          hasLinkedAccount: false,
+          hasPassword: false,
         });
+        mockUseAuthClient.mockReturnValue({ accountStatusByEmail });
         renderWithLocalizationProvider(
           <IndexContainer
             {...{
@@ -924,6 +1271,7 @@ describe('IndexContainer', () => {
           );
         });
 
+        expect(accountStatusByEmail).not.toHaveBeenCalled();
         expect(gleanSubmitFailSpy).not.toHaveBeenCalled();
       });
 
@@ -1223,6 +1571,7 @@ describe('IndexContainer', () => {
             hasPassword: false,
             passwordlessSupported: true,
           }),
+          passwordlessSendCode: jest.fn().mockResolvedValue({}),
         });
 
         renderWithLocalizationProvider(
@@ -1246,6 +1595,233 @@ describe('IndexContainer', () => {
         });
         const [calledUrl] = mockNavigate.mock.calls[0];
         expect(calledUrl).toMatch(/signin_passwordless_code$/);
+      });
+
+      it('sends the code once and passes codeSent before navigating', async () => {
+        const passwordlessSendCode = jest.fn().mockResolvedValue({});
+        mockUseAuthClient.mockReturnValue({
+          accountStatusByEmail: jest.fn().mockResolvedValue({
+            exists: true,
+            hasLinkedAccount: false,
+            hasPassword: false,
+            passwordlessSupported: true,
+          }),
+          passwordlessSendCode,
+        });
+
+        renderWithLocalizationProvider(
+          <IndexContainer
+            {...{
+              integration,
+              serviceName: MozServices.Default,
+              useFxAStatusResult: mockUseFxAStatusResult,
+            }}
+          />
+        );
+
+        await waitFor(() => {
+          expect(currentIndexProps?.processEmailSubmission).toBeDefined();
+        });
+
+        await act(async () => {
+          await currentIndexProps?.processEmailSubmission(MOCK_EMAIL);
+        });
+
+        expect(passwordlessSendCode).toHaveBeenCalledTimes(1);
+        expect(passwordlessSendCode).toHaveBeenCalledWith(MOCK_EMAIL, {
+          clientId: integration.getClientId(),
+          service: integration.getService(),
+          metricsContext: expect.objectContaining({
+            clientId: integration.getClientId(),
+          }),
+        });
+
+        await waitFor(() => {
+          expect(mockNavigate).toHaveBeenCalledTimes(1);
+        });
+        const [calledUrl, options] = mockNavigate.mock.calls[0];
+        expect(calledUrl).toMatch(/signin_passwordless_code$/);
+        expect(options.state.codeSent).toBe(true);
+      });
+
+      it('navigates with codeSent false when the send fails for another reason', async () => {
+        const passwordlessSendCode = jest
+          .fn()
+          .mockRejectedValue(AuthUiErrors.THROTTLED);
+        mockUseAuthClient.mockReturnValue({
+          accountStatusByEmail: jest.fn().mockResolvedValue({
+            exists: true,
+            hasLinkedAccount: false,
+            hasPassword: false,
+            passwordlessSupported: true,
+          }),
+          passwordlessSendCode,
+        });
+
+        renderWithLocalizationProvider(
+          <IndexContainer
+            {...{
+              integration,
+              serviceName: MozServices.Default,
+              useFxAStatusResult: mockUseFxAStatusResult,
+            }}
+          />
+        );
+
+        await waitFor(() => {
+          expect(currentIndexProps?.processEmailSubmission).toBeDefined();
+        });
+
+        await act(async () => {
+          await currentIndexProps?.processEmailSubmission(MOCK_EMAIL);
+        });
+
+        await waitFor(() => {
+          expect(mockNavigate).toHaveBeenCalledTimes(1);
+        });
+        const [calledUrl, options] = mockNavigate.mock.calls[0];
+        expect(calledUrl).toMatch(/signin_passwordless_code$/);
+        expect(options.state.codeSent).toBe(false);
+      });
+
+      it('shows the block error and stays on the email form when the send is blocked', async () => {
+        const passwordlessSendCode = jest
+          .fn()
+          .mockRejectedValue(AuthUiErrors.REQUEST_BLOCKED);
+        mockUseAuthClient.mockReturnValue({
+          accountStatusByEmail: jest.fn().mockResolvedValue({
+            exists: true,
+            hasLinkedAccount: false,
+            hasPassword: false,
+            passwordlessSupported: true,
+          }),
+          passwordlessSendCode,
+        });
+
+        renderWithLocalizationProvider(
+          <IndexContainer
+            {...{
+              integration,
+              serviceName: MozServices.Default,
+              useFxAStatusResult: mockUseFxAStatusResult,
+            }}
+          />
+        );
+
+        await waitFor(() => {
+          expect(currentIndexProps?.processEmailSubmission).toBeDefined();
+        });
+
+        await act(async () => {
+          await currentIndexProps?.processEmailSubmission(MOCK_EMAIL);
+        });
+
+        expect(passwordlessSendCode).toHaveBeenCalledTimes(1);
+        expect(mockNavigate).not.toHaveBeenCalled();
+        expect(currentIndexProps?.errorBannerMessage).toEqual(
+          AuthUiErrors.REQUEST_BLOCKED.message
+        );
+        expect(gleanSubmitSuccessSpy).not.toHaveBeenCalled();
+        expect(gleanSubmitFailSpy).toHaveBeenCalledTimes(1);
+        expect(gleanSubmitFailSpy).toHaveBeenCalledWith({
+          event: { reason: 'login' },
+        });
+      });
+
+      it('sends the code and flags signup when a new account uses passwordless', async () => {
+        const passwordlessSendCode = jest.fn().mockResolvedValue({});
+        mockUseValidatedQueryParams.mockReturnValue({
+          queryParamModel: { forcePasswordless: true },
+          validationError: null,
+        });
+        mockUseAuthClient.mockReturnValue({
+          accountStatusByEmail: jest.fn().mockResolvedValue({
+            exists: false,
+            hasLinkedAccount: false,
+            hasPassword: false,
+            passwordlessSupported: true,
+          }),
+          passwordlessSendCode,
+        });
+
+        renderWithLocalizationProvider(
+          <IndexContainer
+            {...{
+              integration,
+              serviceName: MozServices.Default,
+              useFxAStatusResult: mockUseFxAStatusResult,
+            }}
+          />
+        );
+
+        await waitFor(() => {
+          expect(currentIndexProps?.processEmailSubmission).toBeDefined();
+        });
+
+        await act(async () => {
+          await currentIndexProps?.processEmailSubmission(MOCK_EMAIL);
+        });
+
+        expect(passwordlessSendCode).toHaveBeenCalledTimes(1);
+
+        await waitFor(() => {
+          expect(mockNavigate).toHaveBeenCalledTimes(1);
+        });
+        const [calledUrl, options] = mockNavigate.mock.calls[0];
+        expect(calledUrl).toMatch(/signin_passwordless_code$/);
+        expect(options.state.isSignup).toBe(true);
+        expect(options.state.codeSent).toBe(true);
+        expect(gleanSubmitSuccessSpy).toHaveBeenCalledWith({
+          event: { reason: 'registration' },
+        });
+      });
+
+      it('shows the block error and stays on the email form when a new account send is blocked', async () => {
+        const passwordlessSendCode = jest
+          .fn()
+          .mockRejectedValue(AuthUiErrors.REQUEST_BLOCKED);
+        mockUseValidatedQueryParams.mockReturnValue({
+          queryParamModel: { forcePasswordless: true },
+          validationError: null,
+        });
+        mockUseAuthClient.mockReturnValue({
+          accountStatusByEmail: jest.fn().mockResolvedValue({
+            exists: false,
+            hasLinkedAccount: false,
+            hasPassword: false,
+            passwordlessSupported: true,
+          }),
+          passwordlessSendCode,
+        });
+
+        renderWithLocalizationProvider(
+          <IndexContainer
+            {...{
+              integration,
+              serviceName: MozServices.Default,
+              useFxAStatusResult: mockUseFxAStatusResult,
+            }}
+          />
+        );
+
+        await waitFor(() => {
+          expect(currentIndexProps?.processEmailSubmission).toBeDefined();
+        });
+
+        await act(async () => {
+          await currentIndexProps?.processEmailSubmission(MOCK_EMAIL);
+        });
+
+        expect(passwordlessSendCode).toHaveBeenCalledTimes(1);
+        expect(mockNavigate).not.toHaveBeenCalled();
+        expect(currentIndexProps?.errorBannerMessage).toEqual(
+          AuthUiErrors.REQUEST_BLOCKED.message
+        );
+        expect(gleanSubmitSuccessSpy).not.toHaveBeenCalled();
+        expect(gleanSubmitFailSpy).toHaveBeenCalledTimes(1);
+        expect(gleanSubmitFailSpy).toHaveBeenCalledWith({
+          event: { reason: 'registration' },
+        });
       });
 
       it('does not redirect password account to passwordless even when passwordlessSupported is false', async () => {

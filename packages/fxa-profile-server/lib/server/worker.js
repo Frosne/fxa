@@ -7,14 +7,18 @@ const logger = require('../logging')('server.worker');
 
 const Hapi = require('@hapi/hapi');
 const Joi = require('joi');
-const P = require('../promise');
 
 const AppError = require('../error');
 const compute = require('../compute');
+const validate = require('../validate');
 
 const img = require('../img');
 
 const SIZES = img.SIZES;
+
+const params = Joi.object({
+  id: Joi.string().regex(validate.hex).length(32).required(),
+});
 
 exports.create = async function () {
   var server = new Hapi.Server({
@@ -47,6 +51,7 @@ exports.create = async function () {
     path: '/a/{id}',
     config: {
       validate: {
+        params,
         headers: Joi.object({
           'content-length': Joi.number().required(),
         }).unknown(),
@@ -70,15 +75,18 @@ exports.create = async function () {
     method: 'DELETE',
     path: '/a/{id}',
     config: {
+      validate: {
+        params,
+      },
       handler: async function delete_(req) {
-        return P.all(
+        return Promise.all(
           Object.keys(SIZES).map(function (name) {
             if (name === 'default') {
-              return req.params.id;
+              return img.delete(req.params.id);
             }
-            return req.params.id + '_' + name;
+            return img.delete(req.params.id + '_' + name);
           })
-        ).map(img.delete);
+        );
       },
     },
   });

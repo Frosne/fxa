@@ -53,6 +53,19 @@ test('mocha tests', async ({ target, page }, info) => {
 });
 ```
 
+## Page-load measurement
+
+`tests-perf/` holds a Chromium-only spec that measures how fast the Index page (`/`) loads on the local stack. It runs only under the `local-perf` project. Playwright adds that project only when `PERF` is set, so the default runs and CI do not run it. It prints one JSON line with `formMs`, `lcpMs`, `jsKB` and `unusedJsPct`, and it does not fail on a measured number. It fails only when it finds no settings JS file to measure.
+
+With the local stack running:
+
+```
+PERF=1 PERF_RUNS=1 PERF_THROTTLE=0 npx playwright test --project=local-perf tests-perf/index-load.spec.ts
+```
+
+- `PERF_RUNS`: the number of timed cold runs. The default is 5. The output gives the median of each number.
+- `PERF_THROTTLE`: `0` turns off the throttle. By default, each timed run uses the DevTools Slow 4G network preset and a 4x CPU slowdown.
+
 ## Creating new tests
 
 `codegen` is a convenient way to start with when creating a new test. Using the codegen command runs the test generator followed by the URL of the website you want to generate tests for. It opens up two windows, a browser window where you interact with the website you wish to test and the Playwright Inspector window where you can record your tests and then copy them into your editor. More info on `codegen` and other options to start with a new test can be found [here](https://playwright.dev/docs/codegen#generate-tests-with-the-playwright-inspector)
@@ -380,49 +393,9 @@ The reporter also tracks:
 - **Flaky tests**: Tests that failed initially but passed on retry
 - **Duration**: Total test suite run time
 
-Sync signin tests start a new browser instance and this causes problems with the recorded trace being blank; the second browsers trace is overwritten.
+#### Sync tests
 
-Here's what's happening with tracing order of operations
-
-```
-Playwright instance start
-          |
-          |
-    Browser Start(a)      <-- first browser starts
-          |
-          |
-    Trace start(a)        <-- first browser starts tracing
-          |
-          |
-    Browser start(b)      <-- second browser starts
-          |
-          |
-    Trace start(b)        <-- second browser starts it's own tracing
-          |
-          |
-        Test
-          |
-          |
-    Tracing stop(b)       <-- second browser stops trace and saves to a pre-defined path like `/artifacts/functional/{testname}/trace.zip
-          |
-          |
-    Browser Stop(b)       <-- second browser shuts down
-          |
-          |
-    Tracing stop(a)       <-- first browser stops trace and writes to same path, overwriting the trace that's there
-          |
-          |
-    Browser Stop(a)       <-- first browser shuts down and test finishes
-          |
-          |
-          v
-```
-
-Because we have to start the second browser, and the traces are overwritten, we explicitly save the second browsers trace to a unique location if a test has `failed`, `retried` **and** `failed` again. These traces are currently saved to a similar path as default: `/artifacts/functional/{testName}/syncTrace.zip`. One limitation of this setup is that it does _not_ stop the original trace from being saved as well, so we end with two traces. The next limitation is that the unique trace do not include `setup`, `teardown` and other steps that happen outside their scope, so viewing both traces to troubleshoot failures may be necessary.
-
-Note that `testName` in the path is similar but not exactly the same to how Playwright handles it, and the file is always `syncTrace.zip` instead of just `trace.zip`.
-
-Unique traces are also saved to `Artifacts` in CircleCI.
+Sync tests start a second browser. Its trace goes into the same `trace.zip` as the rest of the test. Playwright saves a context's trace only when you call `context.close()`, because `browser.close()` skips the capture. Close the context before you close a browser that a test starts.
 
 ## Avoiding Race condition while writing tests
 

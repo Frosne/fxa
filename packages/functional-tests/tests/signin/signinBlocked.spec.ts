@@ -173,7 +173,7 @@ test.describe('severity-2 #smoke', () => {
     }) => {
       const credentials = await testAccountTracker.signUpBlocked({
         lang: 'en',
-        preVerified: 'false',
+        verified: false,
       });
 
       await page.goto(target.contentServerUrl);
@@ -189,6 +189,7 @@ test.describe('severity-2 #smoke', () => {
 
       //Verify confirm code header
       await expect(page).toHaveURL(/confirm_signup_code/);
+      await expect(confirmSignupCode.heading).toBeVisible();
 
       const confirmationCode = await target.emailClient.getVerifyLoginCode(
         credentials.email
@@ -260,7 +261,7 @@ test.describe('severity-2 #smoke', () => {
 
       const credentials = await testAccountTracker.signUpSync({
         lang: 'en',
-        preVerified: 'false',
+        verified: false,
       });
 
       await page.goto(target.contentServerUrl);

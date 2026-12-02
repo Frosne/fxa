@@ -4,7 +4,11 @@
 
 import React from 'react';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
-import { mockAppContext, renderWithRouter } from '../../../models/mocks';
+import {
+  mockAppContext,
+  mockSession,
+  renderWithRouter,
+} from '../../../models/mocks';
 import userEvent from '@testing-library/user-event';
 import { readPairingAttribution } from '../../../lib/pairing-attribution';
 import { usePageViewEvent } from '../../../lib/metrics';
@@ -18,10 +22,16 @@ import Pair, { viewName } from '.';
 import { mockUseFxAStatus } from '../../../lib/hooks/useFxAStatus/mocks';
 import type { FxAStatusState } from '../../../lib/hooks/useFxAStatus';
 import { getDefault } from '../../../lib/config';
-import { PAIR_GLEAN_REASONS } from 'fxa-shared/metrics/glean/pair-reasons';
+import { PAIR_GLEAN_REASONS } from '../../../lib/glean/pair-reasons';
 import { Integration } from '../../../models';
 import { parsePairingHash } from '../../../lib/pairing/pair-url';
 import { Devices } from '../../../lib/utilities';
+import {
+  capturePairingChannelParams,
+  resetPairingChannelParamsForTest,
+} from '../../../lib/pairing-channel-params';
+import { getBasicAccountData } from '../../../lib/account-storage';
+import { pairingRequiresTotp } from '../../../lib/pairing/totp-gate';
 
 jest.mock('../../../lib/metrics', () => ({
   usePageViewEvent: jest.fn(),
@@ -29,18 +39,29 @@ jest.mock('../../../lib/metrics', () => ({
 
 let mockLocationState: unknown = null;
 let mockLocationSearch = '';
-let mockLocationHash = '';
 const mockNavigate = jest.fn();
 jest.mock('react-router', () => ({
   ...jest.requireActual('react-router'),
   useLocation: () => ({
     pathname: '/pair',
     search: mockLocationSearch,
-    hash: mockLocationHash,
+    // Startup strips the pairing fragment before the router ever sees it.
+    hash: '',
     state: mockLocationState,
   }),
   useNavigate: () => mockNavigate,
 }));
+
+/**
+ * Startup lifts the pairing fragment out of the URL so its channel key cannot
+ * reach telemetry, and the page reads that capture rather than the live hash.
+ * Tests therefore set the hash and then run the same capture production runs.
+ */
+function setPairingHash(hash: string) {
+  window.location.hash = hash;
+  resetPairingChannelParamsForTest();
+  capturePairingChannelParams();
+}
 
 jest.mock('../../../lib/channels/firefox', () => ({
   __esModule: true,
@@ -52,15 +73,36 @@ jest.mock('../../../lib/channels/firefox', () => ({
   },
   buildSyncOAuthSearch: jest.requireActual('../../../lib/channels/firefox')
     .buildSyncOAuthSearch,
+  canPairFromBrowser: jest.requireActual('../../../lib/channels/firefox')
+    .canPairFromBrowser,
   FirefoxCommand: {
     PairPreferences: 'fxaccounts:pair_preferences',
   },
 }));
 
+// Most renders here pass no AppContext; the TOTP gate only needs a client.
+const mockAuthClient = {};
+jest.mock('../../../models', () => ({
+  ...jest.requireActual('../../../models'),
+  useAuthClient: () => mockAuthClient,
+}));
+
+jest.mock('../../../lib/account-storage', () => ({
+  ...jest.requireActual('../../../lib/account-storage'),
+  getBasicAccountData: jest.fn(),
+}));
+
+jest.mock('../../../lib/pairing/totp-gate', () => ({
+  pairingRequiresTotp: jest.fn(),
+}));
+
 jest.mock('../../../lib/glean', () => ({
   __esModule: true,
   default: {
+    isDone: () => Promise.resolve(),
     cadFireFox: {
+      scanQrRedirect: jest.fn(),
+      downloadFirefoxRedirect: jest.fn(),
       choiceView: jest.fn(),
       view: jest.fn(),
       choiceEngage: jest.fn(),
@@ -154,20 +196,26 @@ describe('Pair', () => {
       .mocked(firefox.requestSignedInUser)
       .mockResolvedValue(MOCK_SYNC_SIGNED_IN_USER);
     jest.mocked(firefox.fxaOAuthFlowBegin).mockResolvedValue(null);
+    jest.mocked(getBasicAccountData).mockReset().mockReturnValue(null);
+    jest.mocked(pairingRequiresTotp).mockReset().mockResolvedValue(false);
   });
 
   afterEach(() => {
     jest.clearAllMocks();
     mockLocationState = null;
     mockLocationSearch = '';
-    mockLocationHash = '';
+    setPairingHash('');
   });
 
   // Render Pair and wait for the bootstrap spinner to clear before asserting.
   async function renderPair(
     props: Partial<React.ComponentProps<typeof Pair>> = {}
   ): Promise<void> {
-    renderWithRouter(<Pair {...defaultProps} {...props} />);
+    renderWithRouter(
+      <Pair {...defaultProps} {...props} />,
+      {},
+      mockAppContext()
+    );
     await screen.findByLabelText(/I already have Firefox for mobile/);
   }
 
@@ -287,9 +335,11 @@ describe('Pair', () => {
       expect(GleanMetrics.cadFireFox.choiceSubmit).toHaveBeenCalledWith({
         event: { reason: 'has mobile' },
       });
-      expect(firefox.send).toHaveBeenCalledWith(
-        'fxaccounts:pair_preferences',
-        {}
+      await waitFor(() =>
+        expect(firefox.send).toHaveBeenCalledWith(
+          'fxaccounts:pair_preferences',
+          {}
+        )
       );
     });
 
@@ -361,9 +411,11 @@ describe('Pair', () => {
       await renderAndNavigateToDownload();
       fireEvent.click(screen.getByRole('button', { name: 'Continue to sync' }));
       expect(GleanMetrics.cadFireFox.syncDeviceSubmit).toHaveBeenCalled();
-      expect(firefox.send).toHaveBeenCalledWith(
-        'fxaccounts:pair_preferences',
-        {}
+      await waitFor(() =>
+        expect(firefox.send).toHaveBeenCalledWith(
+          'fxaccounts:pair_preferences',
+          {}
+        )
       );
     });
 
@@ -385,10 +437,251 @@ describe('Pair', () => {
     });
   });
 
+  describe('TOTP gate before pairing', () => {
+    const TOTP_VERIFIED_AT = 1_700_000_000_000;
+    const TOTP_ROUTE_CALL = [
+      '/pair/auth/totp',
+      { state: { returnToPair: true } },
+    ] as const;
+
+    beforeEach(() => {
+      jest.mocked(getBasicAccountData).mockReturnValue({
+        uid: 'sync-uid',
+        email: 'sync@example.com',
+        metricsEnabled: true,
+        verified: true,
+        sessionToken: 'session-token',
+        sessionVerified: true,
+        totpVerifiedAt: TOTP_VERIFIED_AT,
+      });
+    });
+
+    async function goToDownloadScreen() {
+      const user = userEvent.setup();
+      await renderPair();
+      await user.click(
+        screen.getByLabelText(/I don’t have Firefox for mobile/)
+      );
+      await user.click(screen.getByRole('button', { name: 'Continue' }));
+      await screen.findByText('Download Firefox for mobile');
+      return user;
+    }
+
+    it('sends a 2FA account to /pair/auth/totp on Continue instead of pairing', async () => {
+      jest.mocked(pairingRequiresTotp).mockResolvedValue(true);
+      const user = userEvent.setup();
+      await renderPair();
+      await user.click(
+        screen.getByLabelText(/I already have Firefox for mobile/)
+      );
+      await user.click(screen.getByRole('button', { name: 'Continue' }));
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(...TOTP_ROUTE_CALL)
+      );
+      expect(pairingRequiresTotp).toHaveBeenCalledWith(
+        mockAuthClient,
+        MOCK_SYNC_SIGNED_IN_USER.sessionToken,
+        {
+          verifiedAt: TOTP_VERIFIED_AT,
+          maxAgeMs: getDefault().pairing.totpMaxAgeMinutes * 60 * 1000,
+        }
+      );
+      expect(firefox.send).not.toHaveBeenCalled();
+    });
+
+    it('sends a 2FA account to /pair/auth/totp on "Continue to sync"', async () => {
+      jest.mocked(pairingRequiresTotp).mockResolvedValue(true);
+      const user = await goToDownloadScreen();
+      await user.click(
+        screen.getByRole('button', { name: 'Continue to sync' })
+      );
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(...TOTP_ROUTE_CALL)
+      );
+      expect(firefox.send).not.toHaveBeenCalled();
+    });
+
+    it('sends pair_preferences at once when no code is required', async () => {
+      const user = userEvent.setup();
+      await renderPair();
+      await user.click(
+        screen.getByLabelText(/I already have Firefox for mobile/)
+      );
+      await user.click(screen.getByRole('button', { name: 'Continue' }));
+      await waitFor(() =>
+        expect(firefox.send).toHaveBeenCalledWith(
+          'fxaccounts:pair_preferences',
+          {}
+        )
+      );
+      expect(pairingRequiresTotp).toHaveBeenCalled();
+      expect(mockNavigate).not.toHaveBeenCalledWith(...TOTP_ROUTE_CALL);
+    });
+
+    describe('with the real gate', () => {
+      const { pairingRequiresTotp: actualGate } = jest.requireActual(
+        '../../../lib/pairing/totp-gate'
+      );
+      const accountProfile = jest.fn();
+
+      beforeEach(() => {
+        accountProfile.mockReset();
+        jest
+          .mocked(pairingRequiresTotp)
+          .mockImplementation((_authClient, sessionToken, recentCode) =>
+            actualGate({ accountProfile }, sessionToken, recentCode)
+          );
+      });
+
+      async function clickContinue() {
+        const user = userEvent.setup();
+        await renderPair();
+        await user.click(
+          screen.getByLabelText(/I already have Firefox for mobile/)
+        );
+        await user.click(screen.getByRole('button', { name: 'Continue' }));
+      }
+
+      it('sends an account with no session token to /pair/auth/totp', async () => {
+        jest.mocked(getBasicAccountData).mockReturnValue(null);
+        jest.mocked(firefox.requestSignedInUser).mockResolvedValue(undefined);
+        await clickContinue();
+        await waitFor(() =>
+          expect(mockNavigate).toHaveBeenCalledWith(...TOTP_ROUTE_CALL)
+        );
+        expect(accountProfile).not.toHaveBeenCalled();
+        expect(firefox.send).not.toHaveBeenCalled();
+      });
+
+      it('sends the user to /pair/auth/totp when the profile lookup fails', async () => {
+        accountProfile.mockRejectedValue(new Error('Backend service failure'));
+        await clickContinue();
+        await waitFor(() =>
+          expect(mockNavigate).toHaveBeenCalledWith(...TOTP_ROUTE_CALL)
+        );
+        expect(accountProfile).toHaveBeenCalledWith(
+          MOCK_SYNC_SIGNED_IN_USER.sessionToken
+        );
+        expect(firefox.send).not.toHaveBeenCalled();
+      });
+    });
+
+    it('checks the Firefox Sync account, not the current local account', async () => {
+      jest.mocked(getBasicAccountData).mockImplementation((uid?: string) =>
+        uid === 'sync-uid'
+          ? null
+          : {
+              uid: 'local-uid',
+              email: 'local@example.com',
+              metricsEnabled: true,
+              verified: true,
+              sessionToken: 'local-token',
+              sessionVerified: true,
+            }
+      );
+      jest.mocked(pairingRequiresTotp).mockResolvedValue(true);
+      const user = userEvent.setup();
+      await renderPair({
+        fxaStatusResult: mockUseFxAStatus({
+          signedInUser: MOCK_SYNC_SIGNED_IN_USER,
+        }),
+      });
+      await user.click(
+        screen.getByLabelText(/I already have Firefox for mobile/)
+      );
+      await user.click(screen.getByRole('button', { name: 'Continue' }));
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(...TOTP_ROUTE_CALL)
+      );
+      expect(pairingRequiresTotp).toHaveBeenCalledWith(
+        mockAuthClient,
+        'token',
+        expect.objectContaining({ verifiedAt: undefined })
+      );
+    });
+
+    it('checks the Sync user Firefox named at bootstrap when fxa_status had none', async () => {
+      jest.mocked(getBasicAccountData).mockImplementation((uid?: string) =>
+        uid === 'sync-uid'
+          ? null
+          : {
+              uid: 'local-uid',
+              email: 'local@example.com',
+              metricsEnabled: true,
+              verified: true,
+              sessionToken: 'local-token',
+              sessionVerified: true,
+            }
+      );
+      jest.mocked(pairingRequiresTotp).mockResolvedValue(true);
+      const user = userEvent.setup();
+      await renderPair();
+      await user.click(
+        screen.getByLabelText(/I already have Firefox for mobile/)
+      );
+      await user.click(screen.getByRole('button', { name: 'Continue' }));
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(...TOTP_ROUTE_CALL)
+      );
+      expect(pairingRequiresTotp).toHaveBeenCalledWith(
+        mockAuthClient,
+        'token',
+        expect.objectContaining({ verifiedAt: undefined })
+      );
+    });
+
+    it('does not call the gate for "needs mobile" or its "Not now"', async () => {
+      const user = await goToDownloadScreen();
+      await user.click(screen.getByText('Not now'));
+      expect(GleanMetrics.cadFireFox.notnowSubmit).toHaveBeenCalled();
+      expect(pairingRequiresTotp).not.toHaveBeenCalled();
+      expect(firefox.send).not.toHaveBeenCalled();
+    });
+
+    it('does not call the gate for "Not now" on the choice screen', async () => {
+      const user = userEvent.setup();
+      await renderPair();
+      await user.click(screen.getByText('Not now'));
+      expect(GleanMetrics.cadFireFox.choiceNotnowSubmit).toHaveBeenCalled();
+      expect(pairingRequiresTotp).not.toHaveBeenCalled();
+      expect(firefox.send).not.toHaveBeenCalled();
+    });
+
+    it('resumes pairing once, with no click, on return from /pair/auth/totp', async () => {
+      // A stale gate answer must not bounce the user back to the code page.
+      jest.mocked(pairingRequiresTotp).mockResolvedValue(true);
+      mockLocationState = { totpComplete: true };
+      await renderPair();
+      await waitFor(() =>
+        expect(firefox.send).toHaveBeenCalledWith(
+          'fxaccounts:pair_preferences',
+          {}
+        )
+      );
+      expect(mockNavigate).toHaveBeenCalledWith('/pair', { replace: true });
+      expect(mockNavigate).not.toHaveBeenCalledWith(...TOTP_ROUTE_CALL);
+      // A later Continue goes through the gate; the resume does not run again.
+      await userEvent.click(
+        screen.getByLabelText(/I already have Firefox for mobile/)
+      );
+      await userEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(...TOTP_ROUTE_CALL)
+      );
+      expect(firefox.send).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not resume pairing without totpComplete', async () => {
+      await renderPair();
+      expect(pairingRequiresTotp).not.toHaveBeenCalled();
+      expect(firefox.send).not.toHaveBeenCalled();
+    });
+  });
+
   describe('general', () => {
     it('renders any arising errors on choice screen', async () => {
       await renderPair({ error: MOCK_ERROR });
-      expect(screen.getByText(MOCK_ERROR)).toBeInTheDocument();
+      expect(await screen.findByText(MOCK_ERROR)).toBeInTheDocument();
     });
 
     it('emits expected page view metric on render', async () => {
@@ -400,6 +693,82 @@ describe('Pair', () => {
   describe('sync bootstrap on mount', () => {
     const requestSignedInUserMock = jest.mocked(firefox.requestSignedInUser);
     const fxaOAuthFlowBeginMock = jest.mocked(firefox.fxaOAuthFlowBegin);
+
+    it('sends a browser with a locked Primary Password to /pair/failure', async () => {
+      renderWithRouter(
+        <Pair
+          fxaStatusResult={mockUseFxAStatus({
+            signedInUser: {
+              ...MOCK_SYNC_SIGNED_IN_USER,
+              hasSyncKey: false,
+              primaryPasswordLocked: true,
+            },
+          })}
+        />,
+        {},
+        mockAppContext()
+      );
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith('/pair/failure', {
+          replace: true,
+          state: { primaryPasswordLocked: true },
+        })
+      );
+      expect(requestSignedInUserMock).not.toHaveBeenCalled();
+      expect(fxaOAuthFlowBeginMock).not.toHaveBeenCalled();
+    });
+
+    it('sends a lock reported by the bootstrap reply to /pair/failure', async () => {
+      requestSignedInUserMock.mockResolvedValue({
+        ...MOCK_SYNC_SIGNED_IN_USER,
+        hasSyncKey: false,
+        primaryPasswordLocked: true,
+      });
+      renderWithRouter(<Pair {...defaultProps} />, {}, mockAppContext());
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith('/pair/failure', {
+          replace: true,
+          state: { primaryPasswordLocked: true },
+        })
+      );
+      expect(fxaOAuthFlowBeginMock).not.toHaveBeenCalled();
+    });
+
+    it('keeps a locked bootstrap reply when a retry would reject', async () => {
+      requestSignedInUserMock
+        .mockResolvedValueOnce({
+          ...MOCK_SYNC_SIGNED_IN_USER,
+          hasSyncKey: false,
+          primaryPasswordLocked: true,
+        })
+        .mockRejectedValueOnce(new Error('boom'));
+      renderWithRouter(<Pair {...defaultProps} />, {}, mockAppContext());
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith('/pair/failure', {
+          replace: true,
+          state: { primaryPasswordLocked: true },
+        })
+      );
+      expect(requestSignedInUserMock).toHaveBeenCalledTimes(1);
+      expect(fxaOAuthFlowBeginMock).not.toHaveBeenCalled();
+    });
+
+    it.each([false, undefined])(
+      'keeps the current flow when primaryPasswordLocked is %s',
+      async (primaryPasswordLocked) => {
+        await renderPair({
+          fxaStatusResult: mockUseFxAStatus({
+            signedInUser: {
+              ...MOCK_SYNC_SIGNED_IN_USER,
+              primaryPasswordLocked,
+            },
+          }),
+        });
+        expect(mockNavigate.mock.calls.map(([to]) => to)).not.toContain(
+          '/pair/failure'
+        );
+      }
+    );
 
     it('renders the choice screen when Firefox has a verified Sync user', async () => {
       await renderPair();
@@ -431,11 +800,15 @@ describe('Pair', () => {
           verified: false,
         },
       ],
+      [
+        'SignedInUser without the Sync key',
+        { ...MOCK_SYNC_SIGNED_IN_USER, hasSyncKey: false },
+      ],
     ])(
       'starts an OAuth flow when fxa_status returns %s on every attempt',
       async (_, response) => {
         requestSignedInUserMock.mockResolvedValue(response);
-        renderWithRouter(<Pair {...defaultProps} />);
+        renderWithRouter(<Pair {...defaultProps} />, {}, mockAppContext());
         await waitFor(() =>
           expect(fxaOAuthFlowBeginMock).toHaveBeenCalledWith([
             'profile',
@@ -444,6 +817,32 @@ describe('Pair', () => {
         );
       }
     );
+
+    it('starts an OAuth flow when the browser session is no longer valid on the server', async () => {
+      const session = mockSession();
+      jest.mocked(session.isValid).mockResolvedValue(false);
+      renderWithRouter(
+        <Pair {...defaultProps} />,
+        {},
+        mockAppContext({ session })
+      );
+      await waitFor(() => expect(fxaOAuthFlowBeginMock).toHaveBeenCalled());
+      expect(session.isValid).toHaveBeenCalledWith(
+        MOCK_SYNC_SIGNED_IN_USER.sessionToken
+      );
+    });
+
+    // Arriving from sign-in with Firefox still reporting no key: another
+    // sign-in cannot help, so the choice screen shows and no OAuth flow starts.
+    it('does not start another sign-in when Firefox still reports no key right after one', async () => {
+      mockLocationState = { origin: 'signin' };
+      requestSignedInUserMock.mockResolvedValue({
+        ...MOCK_SYNC_SIGNED_IN_USER,
+        hasSyncKey: false,
+      });
+      await renderPair();
+      expect(fxaOAuthFlowBeginMock).not.toHaveBeenCalled();
+    });
 
     it('retries fxa_status once when the first reply is empty, then reveals on success', async () => {
       requestSignedInUserMock
@@ -461,12 +860,33 @@ describe('Pair', () => {
 
     it('caps fxa_status at two asks before falling through to OAuth', async () => {
       requestSignedInUserMock.mockResolvedValue(undefined);
-      renderWithRouter(<Pair {...defaultProps} />);
+      renderWithRouter(<Pair {...defaultProps} />, {}, mockAppContext());
       await waitFor(() => expect(fxaOAuthFlowBeginMock).toHaveBeenCalled());
       expect(requestSignedInUserMock).toHaveBeenCalledTimes(2);
     });
 
-    it('hard-navigates to / with the OAuth params Firefox returned', async () => {
+    it('hard-navigates a browser signed in without the Sync key to set_password', async () => {
+      const hardNavigateSpy = jest
+        .spyOn(ReactUtils, 'hardNavigate')
+        .mockImplementation(() => {});
+      try {
+        requestSignedInUserMock.mockResolvedValue({
+          ...MOCK_SYNC_SIGNED_IN_USER,
+          hasSyncKey: false,
+        });
+        fxaOAuthFlowBeginMock.mockResolvedValueOnce(MOCK_OAUTH_PARAMS);
+        renderWithRouter(<Pair {...defaultProps} />, {}, mockAppContext());
+        await waitFor(() => expect(hardNavigateSpy).toHaveBeenCalled());
+        const [target] = hardNavigateSpy.mock.calls[0];
+        expect(new URL(target, 'http://localhost').pathname).toBe(
+          '/post_verify/set_password'
+        );
+      } finally {
+        hardNavigateSpy.mockRestore();
+      }
+    });
+
+    it('hard-navigates a signed-out browser to / with the OAuth params Firefox returned', async () => {
       const hardNavigateSpy = jest
         .spyOn(ReactUtils, 'hardNavigate')
         .mockImplementation(() => {});
@@ -482,7 +902,7 @@ describe('Pair', () => {
           code_challenge: 'cc',
           code_challenge_method: 'S256',
         });
-        renderWithRouter(<Pair {...defaultProps} />);
+        renderWithRouter(<Pair {...defaultProps} />, {}, mockAppContext());
         await waitFor(() => expect(hardNavigateSpy).toHaveBeenCalled());
         const [target] = hardNavigateSpy.mock.calls[0];
         const url = new URL(target, 'http://localhost');
@@ -498,7 +918,7 @@ describe('Pair', () => {
           action: 'signin',
           code_challenge: 'cc',
           code_challenge_method: 'S256',
-          entrypoint: 'fxa_pairflow',
+          entrypoint: 'user',
         });
       } finally {
         hardNavigateSpy.mockRestore();
@@ -606,7 +1026,9 @@ describe('Pair', () => {
           React.useEffect(() => {
             answerLate = () => setFxaStatusState('answered');
           }, []);
-          return <Pair fxaStatusResult={mockUseFxAStatus({ fxaStatusState })} />;
+          return (
+            <Pair fxaStatusResult={mockUseFxAStatus({ fxaStatusState })} />
+          );
         };
 
         renderWithRouter(<PairAwaitingReply />);
@@ -641,20 +1063,64 @@ describe('Pair', () => {
         screen.getByLabelText(/I already have Firefox for mobile/)
       ).toBeInTheDocument();
     });
+
+    // A Firefox that never answered fxa_status has no WebChannel to this page,
+    // so the choice screen's pair_preferences could not reach it either.
+    it('sends a Firefox that never answered fxa_status to sign in', async () => {
+      requestSignedInUserMock.mockResolvedValue(undefined);
+      fxaOAuthFlowBeginMock.mockResolvedValue(null);
+      renderWithRouter(
+        <Pair
+          fxaStatusResult={mockUseFxAStatus({ fxaStatusState: 'unanswered' })}
+        />
+      );
+
+      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/'));
+      expect(
+        screen.queryByLabelText(/I already have Firefox for mobile/)
+      ).not.toBeInTheDocument();
+    });
+
+    it('reveals the choice screen when fxa_status is answered late, after the OAuth request failed', async () => {
+      requestSignedInUserMock.mockResolvedValue(undefined);
+      let answerLate: () => void = () => {};
+      fxaOAuthFlowBeginMock.mockImplementation(async () => {
+        // Flushed through act so the answer is rendered before the bootstrap
+        // reads it, as a real reply is long before the OAuth timeout.
+        await act(async () => answerLate());
+        return null;
+      });
+      const PairAnsweredLate = () => {
+        const [fxaStatusState, setFxaStatusState] =
+          React.useState<FxAStatusState>('unanswered');
+        React.useEffect(() => {
+          answerLate = () => setFxaStatusState('answered');
+        }, []);
+        return <Pair fxaStatusResult={mockUseFxAStatus({ fxaStatusState })} />;
+      };
+      renderWithRouter(<PairAnsweredLate />);
+
+      expect(
+        await screen.findByLabelText(/I already have Firefox for mobile/)
+      ).toBeInTheDocument();
+      expect(mockNavigate).not.toHaveBeenCalledWith('/');
+    });
   });
 
   describe('success banner from location state', () => {
     it('renders the signed-in banner for origin=signin', async () => {
       mockLocationState = { origin: 'signin' };
       await renderPair();
-      expect(screen.getByText('Signed in successfully!')).toBeInTheDocument();
+      expect(
+        await screen.findByText('Signed in successfully!')
+      ).toBeInTheDocument();
     });
 
     it('renders the signup banner for origin=signup', async () => {
       mockLocationState = { origin: 'signup' };
       await renderPair();
       expect(
-        screen.getByText('Account created. You’re now syncing.')
+        await screen.findByText('Account created. You’re now syncing.')
       ).toBeInTheDocument();
     });
 
@@ -662,7 +1128,7 @@ describe('Pair', () => {
       mockLocationState = { origin: 'post-verify-set-password' };
       await renderPair();
       expect(
-        screen.getByText('Password created. You’re now syncing.')
+        await screen.findByText('Password created. You’re now syncing.')
       ).toBeInTheDocument();
     });
 
@@ -773,7 +1239,7 @@ describe('Pair', () => {
       });
     });
 
-    it('stashes the fxa_pairflow entrypoint for a signed-in direct visit', async () => {
+    it('stashes the user entrypoint for a direct visit with no query', async () => {
       const user = userEvent.setup();
       await renderPair();
 
@@ -782,9 +1248,21 @@ describe('Pair', () => {
       );
       await user.click(screen.getByRole('button', { name: 'Continue' }));
 
-      expect(readPairingAttribution()).toEqual({
-        entrypoint: 'fxa_pairflow',
-      });
+      expect(readPairingAttribution()).toEqual({ entrypoint: 'user' });
+    });
+
+    // The firefox.com/pair redirect sends only `service` and `client_id`.
+    it('stashes the fxa_pairflow entrypoint for a visit with a query but no entrypoint', async () => {
+      const user = userEvent.setup();
+      mockLocationSearch = '?service=sync';
+      await renderPair();
+
+      await user.click(
+        screen.getByLabelText(/I already have Firefox for mobile/)
+      );
+      await user.click(screen.getByRole('button', { name: 'Continue' }));
+
+      expect(readPairingAttribution()).toEqual({ entrypoint: 'fxa_pairflow' });
     });
 
     it('stashes nothing when the user only advances to the download screen', async () => {
@@ -885,6 +1363,14 @@ describe('Pair', () => {
         pairingVersion: 2,
       }),
     };
+    // What Firefox answers for a signed-in account: fxa_status carries the user.
+    const withSignedInUser = (result: ReturnType<typeof mockUseFxAStatus>) => ({
+      ...result,
+      fxaStatus: {
+        ...result.fxaStatus,
+        signedInUser: MOCK_SYNC_SIGNED_IN_USER,
+      },
+    });
     // v2 routing is gated on the deployment config as well as the browser, so
     // the suite has to opt in on both sides.
     const v2AppContext = () => {
@@ -894,7 +1380,7 @@ describe('Pair', () => {
     };
 
     it('hands the channel to the supplicant flow, dropping the hash', async () => {
-      mockLocationHash = V2_HASH;
+      setPairingHash(V2_HASH);
       renderWithRouter(<Pair {...v2Props} />, {}, v2AppContext());
 
       await waitFor(() =>
@@ -907,8 +1393,119 @@ describe('Pair', () => {
       );
     });
 
+    // Pairing signs a device in to Sync. A browser that already holds a
+    // verified account has nothing to pair, so it is told to sign out first
+    // rather than shown a Connect card.
+    describe('when the supplicant browser is already signed in', () => {
+      it('sends it to the dead-end screen instead of opening the channel', async () => {
+        setPairingHash(V2_HASH);
+        renderWithRouter(
+          <Pair fxaStatusResult={withSignedInUser(v2Props.fxaStatusResult)} />,
+          {},
+          v2AppContext()
+        );
+
+        await waitFor(() =>
+          expect(mockNavigate).toHaveBeenCalledWith(
+            '/pair/supplicant/timeout_and_cancel',
+            { replace: true, state: { reason: 'signed_in' } }
+          )
+        );
+        expect(mockNavigate.mock.calls.map(([to]) => to)).not.toContain(
+          '/pair/supplicant/connect_this_device'
+        );
+      });
+
+      // An unverified or token-less user is an abandoned sign-in, not an
+      // account the browser is using, so pairing can still proceed.
+      it.each([
+        {
+          label: 'is unverified',
+          user: { ...MOCK_SYNC_SIGNED_IN_USER, verified: false },
+        },
+        {
+          label: 'has no session token',
+          user: { ...MOCK_SYNC_SIGNED_IN_USER, sessionToken: undefined },
+        },
+      ])('still hands off when the reported user $label', async ({ user }) => {
+        setPairingHash(V2_HASH);
+        renderWithRouter(
+          <Pair
+            fxaStatusResult={{
+              ...v2Props.fxaStatusResult,
+              fxaStatus: {
+                ...v2Props.fxaStatusResult.fxaStatus!,
+                signedInUser: user,
+              },
+            }}
+          />,
+          {},
+          v2AppContext()
+        );
+
+        await waitFor(() =>
+          expect(mockNavigate).toHaveBeenCalledWith(
+            '/pair/supplicant/connect_this_device',
+            {
+              state: { channelId: 'chan-1', channelKey: 'key-1', version: '2' },
+            }
+          )
+        );
+      });
+    });
+
+    // Firefox for Android reloads the supplicant's original URL after the OAuth
+    // login, by which point the channel server has consumed the channel.
+    describe('on a reload after the pairing completed', () => {
+      beforeEach(() => {
+        setPairingHash(V2_HASH);
+        sessionStorage.setItem('fxa.pair.complete.chan-1', '1');
+      });
+
+      afterEach(() => {
+        sessionStorage.removeItem('fxa.pair.complete.chan-1');
+      });
+
+      it('goes to the success screen instead of reopening the channel', async () => {
+        renderWithRouter(<Pair {...v2Props} />, {}, v2AppContext());
+
+        await waitFor(() =>
+          expect(mockNavigate).toHaveBeenCalledWith(
+            '/pair/supplicant/sync_success',
+            { replace: true }
+          )
+        );
+        expect(mockNavigate.mock.calls.map(([to]) => to)).not.toContain(
+          '/pair/supplicant/connect_this_device'
+        );
+      });
+
+      // The marker alone proves the flow finished here, so a browser that never
+      // answers fxa_status is not handed off to the Firefox app again.
+      it('does not wait for fxa_status', async () => {
+        renderWithRouter(
+          <Pair
+            {...v2Props}
+            fxaStatusResult={mockUseFxAStatus({ fxaStatusState: 'unanswered' })}
+          />,
+          {},
+          v2AppContext()
+        );
+
+        await waitFor(() =>
+          expect(mockNavigate).toHaveBeenCalledWith(
+            '/pair/supplicant/sync_success',
+            { replace: true }
+          )
+        );
+        expect(mockNavigate.mock.calls.map(([to]) => to)).not.toContain(
+          '/pair/supplicant/download_firefox'
+        );
+      });
+    });
+
     it('does not send the browser to /pair/unsupported while handing off', async () => {
-      mockLocationHash = V2_HASH;
+      setPairingHash(V2_HASH);
       renderWithRouter(<Pair {...v2Props} />, {}, v2AppContext());
 
       await waitFor(() => expect(mockNavigate).toHaveBeenCalled());
@@ -940,7 +1537,104 @@ describe('Pair', () => {
         '/pair/supplicant/connect_this_device',
         expect.anything()
       );
+      expect(GleanMetrics.cadFireFox.scanQrRedirect).toHaveBeenCalledWith({
+        event: { reason: undefined },
+      });
       hardNavigateSpy.mockRestore();
+    });
+
+    it('records the pair reason before it reloads into the QR scanner', async () => {
+      const hardNavigateSpy = jest
+        .spyOn(ReactUtils, 'hardNavigate')
+        .mockImplementation(() => {});
+      mockLocationSearch = '?pairReason=otp_login';
+      renderWithRouter(<Pair {...v2Props} />, {}, v2AppContext());
+
+      await waitFor(() => expect(hardNavigateSpy).toHaveBeenCalled());
+      expect(GleanMetrics.cadFireFox.scanQrRedirect).toHaveBeenCalledWith({
+        event: { reason: 'otp_login' },
+      });
+      expect(GleanMetrics.cadFireFox.choiceView).not.toHaveBeenCalled();
+      hardNavigateSpy.mockRestore();
+    });
+
+    it('reloads into the QR scanner without a second ask when fxa_status carries the user', async () => {
+      const hardNavigateSpy = jest
+        .spyOn(ReactUtils, 'hardNavigate')
+        .mockImplementation(() => {});
+      try {
+        renderWithRouter(
+          <Pair fxaStatusResult={withSignedInUser(v2Props.fxaStatusResult)} />,
+          {},
+          v2AppContext()
+        );
+
+        await waitFor(() =>
+          expect(hardNavigateSpy).toHaveBeenCalledWith(
+            '/pair/authority/scan_qr',
+            {},
+            true
+          )
+        );
+        expect(firefox.requestSignedInUser).not.toHaveBeenCalled();
+      } finally {
+        hardNavigateSpy.mockRestore();
+      }
+    });
+
+    // The fast path jumps to the scanner on the fxa_status user alone; without
+    // the key it must fall through to the bootstrap, which asks Firefox itself.
+    it('skips the scanner fast path when the fxa_status user lacks the Sync key', async () => {
+      const hardNavigateSpy = jest
+        .spyOn(ReactUtils, 'hardNavigate')
+        .mockImplementation(() => {});
+      try {
+        const result = withSignedInUser(v2Props.fxaStatusResult);
+        result.fxaStatus.signedInUser = {
+          ...MOCK_SYNC_SIGNED_IN_USER,
+          hasSyncKey: false,
+        };
+        renderWithRouter(<Pair fxaStatusResult={result} />, {}, v2AppContext());
+
+        // The bootstrap's own ask (default mock: a user with the key) is what
+        // reaches the scanner, not the fxa_status user.
+        await waitFor(() =>
+          expect(hardNavigateSpy).toHaveBeenCalledWith(
+            '/pair/authority/scan_qr',
+            {},
+            true
+          )
+        );
+        expect(firefox.requestSignedInUser).toHaveBeenCalled();
+      } finally {
+        hardNavigateSpy.mockRestore();
+      }
+    });
+
+    it('sends a signed-out desktop to sign-in instead of the QR scanner', async () => {
+      const hardNavigateSpy = jest
+        .spyOn(ReactUtils, 'hardNavigate')
+        .mockImplementation(() => {});
+      try {
+        jest.mocked(firefox.requestSignedInUser).mockResolvedValue(undefined);
+        jest
+          .mocked(firefox.fxaOAuthFlowBegin)
+          .mockResolvedValue(MOCK_OAUTH_PARAMS);
+        renderWithRouter(<Pair {...v2Props} />, {}, v2AppContext());
+
+        await waitFor(() =>
+          expect(hardNavigateSpy).toHaveBeenCalledWith(
+            expect.stringMatching(/^\/\?.*client_id=cid-abc/)
+          )
+        );
+        expect(hardNavigateSpy).not.toHaveBeenCalledWith(
+          '/pair/authority/scan_qr',
+          {},
+          true
+        );
+      } finally {
+        hardNavigateSpy.mockRestore();
+      }
     });
 
     it('stands the bootstrap down when a late v2 answer reaches the scanner', async () => {
@@ -959,6 +1653,61 @@ describe('Pair', () => {
         jest
           .mocked(firefox.fxaOAuthFlowBegin)
           .mockResolvedValue(MOCK_OAUTH_PARAMS);
+
+        let answerV2 = () => {};
+        const PairAwaitingV2 = () => {
+          const [answered, setAnswered] = React.useState(false);
+          React.useEffect(() => {
+            answerV2 = () => setAnswered(true);
+          }, []);
+          return (
+            <Pair
+              fxaStatusResult={
+                answered
+                  ? withSignedInUser(mockUseFxAStatus({ pairingVersion: 2 }))
+                  : mockUseFxAStatus({
+                      pairingVersion: 1,
+                      fxaStatusState: 'unanswered',
+                    })
+              }
+            />
+          );
+        };
+
+        renderWithRouter(<PairAwaitingV2 />, {}, v2AppContext());
+        await waitFor(() =>
+          expect(firefox.requestSignedInUser).toHaveBeenCalled()
+        );
+        await act(async () => {
+          answerV2();
+        });
+        await act(async () => {
+          releaseSignedInUser();
+        });
+
+        expect(hardNavigateSpy).toHaveBeenCalledTimes(1);
+        expect(hardNavigateSpy).toHaveBeenCalledWith(
+          '/pair/authority/scan_qr',
+          {},
+          true
+        );
+        expect(firefox.fxaOAuthFlowBegin).not.toHaveBeenCalled();
+      } finally {
+        hardNavigateSpy.mockRestore();
+      }
+    });
+
+    it('reloads into the QR scanner when the bootstrap settles signed in after a late v2 answer', async () => {
+      const hardNavigateSpy = jest
+        .spyOn(ReactUtils, 'hardNavigate')
+        .mockImplementation(() => {});
+      try {
+        let releaseSignedInUser = () => {};
+        jest.mocked(firefox.requestSignedInUser).mockReturnValue(
+          new Promise((resolve) => {
+            releaseSignedInUser = () => resolve(MOCK_SYNC_SIGNED_IN_USER);
+          })
+        );
 
         let answerV2 = () => {};
         const PairAwaitingV2 = () => {
@@ -988,7 +1737,6 @@ describe('Pair', () => {
           releaseSignedInUser();
         });
 
-        expect(hardNavigateSpy).toHaveBeenCalledTimes(1);
         expect(hardNavigateSpy).toHaveBeenCalledWith(
           '/pair/authority/scan_qr',
           {},
@@ -1000,29 +1748,199 @@ describe('Pair', () => {
       }
     });
 
-    it('falls through to the normal flow when the browser reports v1', async () => {
+    // A scanned QR outranks the desktop user agent this suite stubs: whatever
+    // arrives with one is a supplicant, never the start of an authority flow.
+    it('sends a desktop user agent that scanned a QR but reports v1 to the connect hint', async () => {
       const status = { pairingEnabled: true, pairingVersion: 1 };
-      mockLocationHash = V2_HASH;
+      setPairingHash(V2_HASH);
       renderWithRouter(
         <Pair fxaStatusResult={mockUseFxAStatus(status)} />,
         {},
         v2AppContext()
       );
 
-      // The desktop UA is stubbed for this suite, so the bootstrap reaching the
-      // choice screen is what proves the hold expired. Waits past the grace
-      // period, which is longer than the default findBy timeout.
-      await screen.findByLabelText(
-        /I already have Firefox for mobile/,
-        undefined,
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(
+          '/pair/supplicant/connect_hint'
+        )
+      );
+      expect(firefox.requestSignedInUser).not.toHaveBeenCalled();
+    });
+
+    // Firefox for Android with "Desktop site" on: a desktop user agent, v2,
+    // and no pairing capability. The suite's UA is Firefox 124.
+    it('holds a desktop user agent that scanned a QR to the Android minimum', async () => {
+      const config = getDefault();
+      config.pairing.version = 2;
+      config.pairing.v2MinVersion = { desktop: 125, android: 124 };
+      setPairingHash(V2_HASH);
+      renderWithRouter(
+        <Pair
+          fxaStatusResult={mockUseFxAStatus({
+            pairingEnabled: 'absent',
+            pairingVersion: 2,
+          })}
+        />,
+        {},
+        mockAppContext({ config } as Parameters<typeof mockAppContext>[0])
+      );
+
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(
+          '/pair/supplicant/connect_this_device',
+          { state: { channelId: 'chan-1', channelKey: 'key-1', version: '2' } }
+        )
+      );
+    });
+
+    // With a desktop minimum configured, the browser has to report v2 in
+    // fxa_status and its own version has to meet the minimum. The suite's UA is
+    // Firefox 124.
+    describe('with a v2 minimum version for desktop', () => {
+      const minVersionAppContext = (desktop: number) => {
+        const config = getDefault();
+        config.pairing.version = 2;
+        config.pairing.v2MinVersion = { desktop };
+        return mockAppContext({ config } as Parameters<
+          typeof mockAppContext
+        >[0]);
+      };
+
+      it('reloads into the QR scanner when the browser meets the minimum and reports v2', async () => {
+        const hardNavigateSpy = jest
+          .spyOn(ReactUtils, 'hardNavigate')
+          .mockImplementation(() => {});
+        renderWithRouter(
+          <Pair fxaStatusResult={withSignedInUser(v2Props.fxaStatusResult)} />,
+          {},
+          minVersionAppContext(124)
+        );
+
+        await waitFor(() =>
+          expect(hardNavigateSpy).toHaveBeenCalledWith(
+            '/pair/authority/scan_qr',
+            {},
+            true
+          )
+        );
+        hardNavigateSpy.mockRestore();
+      });
+
+      it('stays on the v1 choice screen when the browser meets the minimum but reports v1', async () => {
+        const hardNavigateSpy = jest
+          .spyOn(ReactUtils, 'hardNavigate')
+          .mockImplementation(() => {});
+        renderWithRouter(
+          <Pair fxaStatusResult={mockUseFxAStatus({ pairingVersion: 1 })} />,
+          {},
+          minVersionAppContext(124)
+        );
+
+        await screen.findByLabelText(
+          /I already have Firefox for mobile/,
+          undefined,
+          { timeout: 4000 }
+        );
+        expect(hardNavigateSpy).not.toHaveBeenCalledWith(
+          '/pair/authority/scan_qr',
+          {},
+          true
+        );
+        hardNavigateSpy.mockRestore();
+      });
+
+      it('stays on the v1 choice screen when the browser is below the minimum but reports v2', async () => {
+        const hardNavigateSpy = jest
+          .spyOn(ReactUtils, 'hardNavigate')
+          .mockImplementation(() => {});
+        renderWithRouter(<Pair {...v2Props} />, {}, minVersionAppContext(125));
+
+        await screen.findByLabelText(
+          /I already have Firefox for mobile/,
+          undefined,
+          { timeout: 4000 }
+        );
+        expect(hardNavigateSpy).not.toHaveBeenCalledWith(
+          '/pair/authority/scan_qr',
+          {},
+          true
+        );
+        hardNavigateSpy.mockRestore();
+      });
+
+      // Firefox for Android with "Desktop site" on sends a desktop user agent,
+      // but answers fxa_status as a phone: version 2 and no pairing key.
+      describe('when a desktop user agent answers fxa_status as a phone', () => {
+        const phoneAnswer = withSignedInUser(
+          mockUseFxAStatus({ pairingEnabled: 'absent', pairingVersion: 2 })
+        );
+        let hardNavigateSpy: jest.SpyInstance;
+
+        beforeEach(() => {
+          hardNavigateSpy = jest
+            .spyOn(ReactUtils, 'hardNavigate')
+            .mockImplementation(() => {});
+        });
+        afterEach(() => {
+          hardNavigateSpy.mockRestore();
+        });
+
+        it.each([
+          { floor: 'at the desktop minimum', desktop: 124 },
+          { floor: 'below the desktop minimum', desktop: 125 },
+        ])(
+          'sends it to ready_to_scan without starting an authority flow $floor',
+          async ({ desktop }) => {
+            renderWithRouter(
+              <Pair fxaStatusResult={phoneAnswer} />,
+              {},
+              minVersionAppContext(desktop)
+            );
+
+            await waitFor(() =>
+              expect(mockNavigate).toHaveBeenCalledWith(
+                '/pair/supplicant/ready_to_scan',
+                { replace: true }
+              )
+            );
+            expect(hardNavigateSpy).not.toHaveBeenCalled();
+            expect(firefox.requestSignedInUser).not.toHaveBeenCalled();
+          }
+        );
+      });
+
+      // Neither is a phone's answer: a v1 answer is an older desktop, and the
+      // defaults that stand in for a silent Firefox report version 1 too.
+      it.each([
         {
-          timeout: 4000,
-        }
-      );
-      expect(mockNavigate).not.toHaveBeenCalledWith(
-        '/pair/supplicant/connect_this_device',
-        expect.anything()
-      );
+          browser: 'a desktop that reports pairing v1 without the capability',
+          status: mockUseFxAStatus({
+            pairingEnabled: false,
+            pairingVersion: 1,
+          }),
+        },
+        {
+          browser: 'a browser that never answered fxa_status',
+          status: mockUseFxAStatus({
+            pairingEnabled: false,
+            fxaStatusState: 'unanswered',
+          }),
+        },
+      ])('keeps $browser on the v1 choice screen', async ({ status }) => {
+        renderWithRouter(
+          <Pair fxaStatusResult={status} />,
+          {},
+          minVersionAppContext(124)
+        );
+
+        expect(
+          await screen.findByLabelText(/I already have Firefox for mobile/)
+        ).toBeInTheDocument();
+        expect(mockNavigate).not.toHaveBeenCalledWith(
+          '/pair/supplicant/ready_to_scan',
+          { replace: true }
+        );
+      });
     });
   });
 });
@@ -1082,10 +2000,12 @@ describe('parseV2PairingHash', () => {
       fxaStatusResult: mockUseFxAStatus({ fxaStatusState: 'unanswered' }),
     };
 
-    const v2AppContext = ({ iosHandoff = false } = {}) => {
+    // The iOS hand-off follows the iOS v2 rollout: any configured minimum
+    // turns it on.
+    const v2AppContext = ({ iosRolledOut = false } = {}) => {
       const config = getDefault();
       config.pairing.version = 2;
-      config.pairing.iosHandoff = iosHandoff;
+      config.pairing.v2MinVersion = iosRolledOut ? { ios: 0 } : {};
       return mockAppContext({ config } as Parameters<typeof mockAppContext>[0]);
     };
 
@@ -1093,29 +2013,29 @@ describe('parseV2PairingHash', () => {
       // This describe sits outside the `Pair` block that owns the shared
       // reset, so navigation calls would otherwise accumulate across cases.
       jest.clearAllMocks();
-      mockLocationHash = V2_HASH;
+      setPairingHash(V2_HASH);
     });
 
     // This describe sits outside the one that clears between tests, so a
     // navigation recorded here would otherwise be seen by the next test.
     afterEach(() => {
-      mockLocationHash = '';
+      setPairingHash('');
       jest.clearAllMocks();
     });
 
-    // iOS only reaches the download screen once the deployment opts in; the
-    // case where it does not is covered below.
+    // iOS only reaches the download screen once the deployment has rolled v2
+    // out to Firefox iOS; the case where it has not is covered below.
     it.each([
       ['iOS Safari', IOS_SAFARI, true],
       ['Android Chrome', ANDROID_CHROME, false],
     ])(
       'routes to the download screen on %s',
-      async (_label, ua, iosHandoff) => {
+      async (_label, ua, iosRolledOut) => {
         setUserAgent(ua);
         renderWithRouter(
           <Pair {...unansweredProps} />,
           {},
-          v2AppContext({ iosHandoff })
+          v2AppContext({ iosRolledOut })
         );
 
         await waitFor(() =>
@@ -1126,22 +2046,34 @@ describe('parseV2PairingHash', () => {
             }
           )
         );
+        // The browser is not Firefox, so no Firefox version can be read.
+        expect(
+          GleanMetrics.cadFireFox.downloadFirefoxRedirect
+        ).toHaveBeenCalledWith({
+          event: {
+            reason: 'not_firefox',
+            firefox_version: 'unknown',
+          },
+        });
       }
     );
 
-    // Firefox iOS cannot finish a pairing that started in another browser, so
-    // the hand-off card would only be a tap in front of the same dead end.
-    it('sends an iOS browser straight to /pair/unsupported', async () => {
+    // Before the rollout Firefox iOS cannot finish a pairing that started in
+    // another browser, but the download screen can still open Firefox on the
+    // page that says to scan again from inside it — so the hand-off stands.
+    it('routes an iOS browser to the download screen while iOS is not in the rollout', async () => {
       setUserAgent(IOS_SAFARI);
       renderWithRouter(<Pair {...unansweredProps} />, {}, v2AppContext());
 
       await waitFor(() =>
-        expect(mockNavigate).toHaveBeenCalledWith(`/pair/unsupported${V2_HASH}`)
+        expect(mockNavigate).toHaveBeenCalledWith(
+          '/pair/supplicant/download_firefox',
+          {
+            state: { channelId: 'chan-1', channelKey: 'key-1', version: '2' },
+          }
+        )
       );
-      expect(mockNavigate).not.toHaveBeenCalledWith(
-        '/pair/supplicant/download_firefox',
-        expect.anything()
-      );
+      expect(mockNavigate).not.toHaveBeenCalledWith('/pair/unsupported');
     });
 
     // The channel key is the pairing PSK, and the download screen is handed it
@@ -1153,7 +2085,7 @@ describe('parseV2PairingHash', () => {
       renderWithRouter(
         <Pair {...unansweredProps} />,
         {},
-        v2AppContext({ iosHandoff: true })
+        v2AppContext({ iosRolledOut: true })
       );
 
       await waitFor(() => expect(mockNavigate).toHaveBeenCalled());
@@ -1167,10 +2099,10 @@ describe('parseV2PairingHash', () => {
       setUserAgent(DESKTOP_CHROME);
       renderWithRouter(<Pair {...unansweredProps} />, {}, v2AppContext());
 
-      // The hash rides along, which is what lets /pair/unsupported recognise a
-      // system-camera scan.
+      // No hash: /pair/unsupported recognises a system-camera scan from the
+      // captured channel, and the key must stay out of the URL.
       await waitFor(() =>
-        expect(mockNavigate).toHaveBeenCalledWith(`/pair/unsupported${V2_HASH}`)
+        expect(mockNavigate).toHaveBeenCalledWith('/pair/unsupported')
       );
       expect(mockNavigate).not.toHaveBeenCalledWith(
         '/pair/supplicant/download_firefox',
@@ -1179,20 +2111,77 @@ describe('parseV2PairingHash', () => {
     });
 
     // firefox:// inside Firefox is a no-op, so a hand-off here would strand the
-    // user rather than help them.
-    it('does not offer the hand-off inside Firefox for Android', async () => {
+    // user rather than help them. A Firefox that did not take the v2 flow can
+    // still pair by scanning from inside the app, which is what the hint says.
+    it('sends Firefox for Android to the connect hint instead of the hand-off', async () => {
       setUserAgent(FIREFOX_ANDROID);
       renderWithRouter(<Pair {...unansweredProps} />, {}, v2AppContext());
 
-      await waitFor(() => expect(mockNavigate).toHaveBeenCalled());
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(
+          '/pair/supplicant/connect_hint'
+        )
+      );
       expect(mockNavigate).not.toHaveBeenCalledWith(
         '/pair/supplicant/download_firefox',
         expect.anything()
       );
+      expect(mockNavigate).not.toHaveBeenCalledWith('/pair/unsupported');
+    });
+
+    // The hint page needs no channel, and the key must stay out of the URL.
+    it('does not carry the channel into the connect hint URL', async () => {
+      setUserAgent(FIREFOX_ANDROID);
+      renderWithRouter(<Pair {...unansweredProps} />, {}, v2AppContext());
+
+      await waitFor(() => expect(mockNavigate).toHaveBeenCalled());
+      const [path, options] = mockNavigate.mock.calls[0];
+      expect(path).toBe('/pair/supplicant/connect_hint');
+      expect(options).toBeUndefined();
+    });
+
+    it('sends a Firefox iOS below the rollout minimum to the connect hint', async () => {
+      setUserAgent(
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 ' +
+          '(KHTML, like Gecko) FxiOS/124.0 Mobile/15E148 Safari/605.1.15'
+      );
+      const config = getDefault();
+      config.pairing.version = 2;
+      config.pairing.v2MinVersion = { ios: 125 };
+      renderWithRouter(
+        <Pair {...unansweredProps} />,
+        {},
+        mockAppContext({ config } as Parameters<typeof mockAppContext>[0])
+      );
+
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith(
+          '/pair/supplicant/connect_hint'
+        )
+      );
+      expect(mockNavigate).not.toHaveBeenCalledWith(
+        '/pair/supplicant/connect_this_device',
+        expect.anything()
+      );
+    });
+
+    // Without a scanned channel there is nothing to rescan, so the hint would
+    // be wrong; the unsupported page explains pairing from the computer.
+    it('sends Firefox for Android with no pairing channel to /pair/unsupported', async () => {
+      setPairingHash('');
+      setUserAgent(FIREFOX_ANDROID);
+      renderWithRouter(<Pair {...unansweredProps} />, {}, v2AppContext());
+
+      await waitFor(() =>
+        expect(mockNavigate).toHaveBeenCalledWith('/pair/unsupported')
+      );
+      expect(mockNavigate).not.toHaveBeenCalledWith(
+        '/pair/supplicant/connect_hint'
+      );
     });
 
     it('does not offer the hand-off when the URL carries no pairing channel', async () => {
-      mockLocationHash = '';
+      setPairingHash('');
       setUserAgent(IOS_SAFARI);
       renderWithRouter(<Pair {...unansweredProps} />, {}, v2AppContext());
 
@@ -1239,7 +2228,7 @@ describe('device prop', () => {
     localStorage.clear();
     mockLocationState = null;
     mockLocationSearch = '';
-    mockLocationHash = '';
+    setPairingHash('');
     Object.defineProperty(navigator, 'userAgent', {
       value: DESKTOP_CHROME,
       configurable: true,
@@ -1261,7 +2250,9 @@ describe('device prop', () => {
 
   it('reaches the choice screen when a supported device is supplied', async () => {
     renderWithRouter(
-      <Pair {...defaultProps} device={Devices.FIREFOX_DESKTOP} />
+      <Pair {...defaultProps} device={Devices.FIREFOX_DESKTOP} />,
+      {},
+      mockAppContext()
     );
 
     expect(

@@ -4,13 +4,21 @@
 
 import React, { useState } from 'react';
 import Avatar from '../Avatar';
-import { useAccount, useAlertBar, useSession } from '../../../models';
+import {
+  isProbablyFirefox,
+  useAccount,
+  useAlertBar,
+  useSession,
+} from '../../../models';
 import { useClickOutsideEffect } from 'fxa-react/lib/hooks';
 import { useEscKeydownEffect } from '../../../lib/hooks';
 import { ReactComponent as SignOut } from './sign-out.svg';
 import { logViewEvent, settingsViewName } from '../../../lib/metrics';
+import GleanMetrics from '../../../lib/glean';
+import { flushGlean } from '../../../lib/glean/flush';
 import { Localized, useLocalization } from '@fluent/react';
 import firefox from '../../../lib/channels/firefox';
+import { Constants } from '../../../lib/constants';
 import { FtlMsg } from 'fxa-react/lib/utils';
 import {
   JwtTokenCache,
@@ -35,11 +43,27 @@ export const DropDownAvatarMenu = () => {
     'Mozilla account menu'
   );
 
+  // A forced web sign-in can replace the stored token; Firefox keeps the old one.
+  const getBrowserSessionToken = async () => {
+    if (!isProbablyFirefox()) {
+      return undefined;
+    }
+    const browserUser = await firefox.requestSignedInUser(
+      '',
+      false,
+      Constants.SYNC_SERVICE
+    );
+    return browserUser?.uid === uid &&
+      browserUser.sessionToken !== session.token
+      ? browserUser.sessionToken
+      : undefined;
+  };
+
   const signOut = async () => {
     if (session.destroy) {
       try {
         setSigningOut(true);
-        await session.destroy();
+        await session.destroy(await getBrowserSessionToken());
 
         // Send a logout event to Firefox even if the user is in a non-Sync flow.
         // If the user is signed into the browser, they need to drop the now
@@ -47,6 +71,7 @@ export const DropDownAvatarMenu = () => {
         firefox.fxaLogout({ uid });
 
         logViewEvent(settingsViewName, 'signout.success');
+        GleanMetrics.accountPref.signoutSuccess();
 
         // Clear JWTs associated with the current session and clear any
         // record of cached OTP requests.
@@ -62,6 +87,8 @@ export const DropDownAvatarMenu = () => {
         JwtTokenCache.clearTokens(session.token);
         MfaOtpRequestCache.clear(session.token);
 
+        // The navigation unloads the page, which drops queued Glean pings.
+        await flushGlean();
         window.location.assign(window.location.origin);
       } catch (e) {
         alertBar.error(
@@ -103,7 +130,7 @@ export const DropDownAvatarMenu = () => {
                 </div>
                 <p className="leading-5 max-w-full truncate">
                   <FtlMsg id="drop-down-menu-signed-in-as-v2">
-                    <span className="text-grey-400 dark:text-grey-200 text-xs">
+                    <span className="text-deemphasized text-xs">
                       Signed in as
                     </span>
                   </FtlMsg>
@@ -116,7 +143,7 @@ export const DropDownAvatarMenu = () => {
                 </p>
               </div>
               <div className="w-full">
-                <div className="bg-gradient-to-r from-blue-500 via-pink-700 to-yellow-500 h-px" />
+                <div className="bg-gradient-to-r from-blue-500 via-pink-700 to-yellow-500 h-px nova:bg-none nova:h-0 nova:border-t nova:border-deemphasized" />
                 <div className="px-4 py-5">
                   <button
                     className="ml-3 group rounded-sm focus-visible-default outline-offset-2"

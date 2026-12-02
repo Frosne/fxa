@@ -12,7 +12,7 @@ const { AppError: errors } = require('@fxa/accounts/errors');
 const { recordSecurityEvent } = require('./utils/security-event');
 const validators = require('./validators');
 const isA = require('joi');
-const { OAUTH_SCOPE_OLD_SYNC } = require('fxa-shared/oauth/constants');
+const { OAUTH_SCOPE_OLD_SYNC } = require('@fxa/accounts/oauth');
 const { list } = require('../oauth/authorized_clients');
 const { Container } = require('typedi');
 const { FxaMailer } = require('../senders/fxa-mailer');
@@ -332,7 +332,7 @@ module.exports = (
         // until https://mozilla-hub.atlassian.net/browse/SYNC-4240 is implemented.
         const services = await list(uid);
         const estimatedSyncDeviceCount = Math.max(
-          (await db.devices(uid)).length,
+          await db.deviceCount(uid),
           services.filter((service) =>
             service.scope.includes(OAUTH_SCOPE_OLD_SYNC)
           ).length

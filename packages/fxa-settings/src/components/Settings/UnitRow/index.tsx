@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import React, { useRef } from 'react';
+import React, { useId, useRef } from 'react';
 import Avatar from '../Avatar';
 import { Account } from '../../../models/Account';
 import classNames from 'classnames';
@@ -21,6 +21,10 @@ type ModalButtonProps = {
   alertBarRevealed?: boolean;
   prefixDataTestId?: string;
   gleanDataAttrs?: GleanClickEventDataAttrs;
+  labelProps?: Pick<
+    React.HTMLAttributes<HTMLButtonElement>,
+    'id' | 'aria-label' | 'aria-labelledby'
+  >;
 };
 
 export const ModalButton = ({
@@ -31,6 +35,7 @@ export const ModalButton = ({
   alertBarRevealed,
   prefixDataTestId = '',
   gleanDataAttrs,
+  labelProps,
 }: ModalButtonProps) => {
   const modalTriggerElement = useRef<HTMLButtonElement>(null);
   // If the UnitRow children contains an AlertBar that is revealed,
@@ -51,9 +56,10 @@ export const ModalButton = ({
       className={classNames(
         'cta-base-common transition-standard',
         className || 'cta-neutral cta-base-p',
-        'w-full @mobileLandscape/unitRow:w-auto @mobileLandscape/unitRow:text-xs @mobileLandscape/unitRow:py-1 @mobileLandscape/unitRow:px-5 @mobileLandscape/unitRow:mt-0'
+        'w-full @mobileLandscape/unitRow:w-max @mobileLandscape/unitRow:max-w-64 @mobileLandscape/unitRow:text-xs @mobileLandscape/unitRow:py-1 @mobileLandscape/unitRow:px-5 @mobileLandscape/unitRow:mt-0'
       )}
       data-testid={formatDataTestId('unit-row-modal-button')}
+      {...labelProps}
       ref={modalTriggerElement}
       onClick={(e) => {
         // Prevent the click that opens the modal from immediately
@@ -85,6 +91,7 @@ export type UnitRowProps = {
   hideHeaderValue?: boolean;
   defaultHeaderValueText?: string;
   ctaText?: string;
+  ctaAriaLabel?: string;
   ctaGleanDataAttrs?: GleanClickEventDataAttrs;
   secondaryCtaText?: string;
   secondaryCtaRoute?: string;
@@ -104,6 +111,7 @@ export type UnitRowProps = {
   prefixDataTestId?: string;
   disabled?: boolean;
   disabledReason?: string;
+  disabledDescribedBy?: string;
   ctaOnClickAction?: () => void;
   statusIcon?: 'checkmark' | 'alert';
   subRows?: React.ReactNode;
@@ -122,6 +130,7 @@ export const UnitRow = ({
   headerValueClassName,
   defaultHeaderValueText,
   ctaText,
+  ctaAriaLabel,
   ctaGleanDataAttrs,
   secondaryCtaText,
   secondaryCtaRoute,
@@ -136,6 +145,7 @@ export const UnitRow = ({
   prefixDataTestId = '',
   disabled = false,
   disabledReason = '',
+  disabledDescribedBy,
   ctaOnClickAction,
   statusIcon,
   subRows,
@@ -161,6 +171,19 @@ export const UnitRow = ({
   ctaText = ctaText || (headerValue ? localizedCtaChange : localizedCtaAdd);
 
   const location = useLocation();
+  const hasSecondaryCta =
+    !disabled && !!(secondaryCtaRoute || revealSecondaryModal);
+  const generatedId = useId();
+  const headingId = headerId || `${generatedId}-heading`;
+  // Names each CTA "<CTA text> <row heading>", e.g. "Change Password".
+  const labelByHeading = (ctaId: string) => ({
+    id: ctaId,
+    'aria-labelledby': `${ctaId} ${headingId}`,
+  });
+  const primaryCtaLabel = ctaAriaLabel
+    ? { 'aria-label': ctaAriaLabel }
+    : labelByHeading(`${generatedId}-cta`);
+  const secondaryCtaLabel = labelByHeading(`${generatedId}-secondary-cta`);
 
   function formatDataTestId(id: string) {
     return prefixDataTestId ? `${prefixDataTestId}-${id}` : id;
@@ -172,7 +195,7 @@ export const UnitRow = ({
         <span className="flex justify-between items-center">
           <h3
             data-testid={formatDataTestId('unit-row-header')}
-            id={headerId}
+            id={headingId}
             className="scroll-mt-32 break-word"
           >
             {header}
@@ -182,7 +205,7 @@ export const UnitRow = ({
       </div>
       <div className="flex flex-col w-full @container/unitRow">
         <div className="w-full @mobileLandscape/unitRow:flex">
-          <div className="unit-row-content">
+          <div className="unit-row-content pe-4">
             {avatar ? (
               <Avatar
                 className="mx-auto @mobileLandscape/unitRow:mx-0 w-32 @mobileLandscape/unitRow:w-16 text-center"
@@ -192,10 +215,18 @@ export const UnitRow = ({
               !hideHeaderValue && (
                 <div className="flex gap-2">
                   {statusIcon && statusIcon === 'checkmark' && (
-                    <CheckmarkGreenIcon className="scale-125" mode="enabled" />
+                    <CheckmarkGreenIcon
+                      className="scale-125 nova:scale-100 nova:self-center"
+                      mode="enabled"
+                      ariaHidden
+                    />
                   )}
                   {statusIcon && statusIcon === 'alert' && (
-                    <AlertFullIcon className="scale-125" mode="attention" />
+                    <AlertFullIcon
+                      className="scale-125 nova:scale-100 nova:self-center"
+                      mode="attention"
+                      ariaHidden
+                    />
                   )}
                   <p
                     className={classNames('font-bold', headerValueClassName)}
@@ -216,21 +247,26 @@ export const UnitRow = ({
             revealSecondaryModal ||
             disabled) && (
             <div className="unit-row-actions @mobileLandscape/unitRow:flex-1 @mobileLandscape/unitRow:flex @mobileLandscape/unitRow:justify-end ">
-              <div className="flex items-center h-8 gap-2 mt-4 @mobileLandscape/unitRow:mt-0 ">
+              <div
+                className={classNames(
+                  'flex items-center nova:h-auto nova:min-h-8 gap-2 mt-4 @mobileLandscape/unitRow:mt-0',
+                  // Below mobileLandscape both CTAs are full width, so stack them.
+                  hasSecondaryCta
+                    ? 'flex-wrap @mobileLandscape/unitRow:flex-nowrap @mobileLandscape/unitRow:h-8'
+                    : 'h-8'
+                )}
+              >
                 {/* Primary Action */}
                 {!hideCtaText &&
                   ctaText &&
                   (disabled ? (
                     <button
-                      className="cta-neutral cta-base-common cta-base-p transition-standard me-1 w-full @mobileLandscape/unitRow:w-auto @mobileLandscape/unitRow:text-xs @mobileLandscape/unitRow:py-1 @mobileLandscape/unitRow:px-5 @mobileLandscape/unitRow:mt-0"
+                      className="cta-neutral cta-base-common cta-base-p transition-standard me-1 w-full @mobileLandscape/unitRow:w-max @mobileLandscape/unitRow:max-w-64 @mobileLandscape/unitRow:text-xs @mobileLandscape/unitRow:py-1 @mobileLandscape/unitRow:px-5 @mobileLandscape/unitRow:mt-0 nova:py-2 nova:@mobileLandscape/unitRow:py-1"
                       data-testid={formatDataTestId('unit-row-disabled')}
+                      {...primaryCtaLabel}
+                      aria-describedby={disabledDescribedBy}
                       title={disabledReason}
-                      disabled={disabled}
-                      {...(ctaGleanDataAttrs && {
-                        'data-glean-id': ctaGleanDataAttrs.id,
-                        'data-glean-type': ctaGleanDataAttrs.type,
-                        'data-glean-label': ctaGleanDataAttrs.label,
-                      })}
+                      aria-disabled="true"
                     >
                       {ctaText}
                     </button>
@@ -239,9 +275,10 @@ export const UnitRow = ({
                       {/* Priority 1: Route link */}
                       {route && (
                         <Link
-                          className="cta-neutral cta-base-common cta-base-p transition-standard me-1 w-full @mobileLandscape/unitRow:w-auto @mobileLandscape/unitRow:text-xs @mobileLandscape/unitRow:py-1 @mobileLandscape/unitRow:px-5 @mobileLandscape/unitRow:mt-0"
+                          className="cta-neutral cta-base-common cta-base-p transition-standard me-1 w-full @mobileLandscape/unitRow:w-max @mobileLandscape/unitRow:max-w-64 @mobileLandscape/unitRow:text-xs @mobileLandscape/unitRow:py-1 @mobileLandscape/unitRow:px-5 @mobileLandscape/unitRow:mt-0 nova:py-2 nova:@mobileLandscape/unitRow:py-1"
                           data-testid={formatDataTestId('unit-row-route')}
                           to={`${route}${location.search}`}
+                          {...primaryCtaLabel}
                           onClick={ctaOnClickAction}
                           {...(ctaGleanDataAttrs && {
                             'data-glean-id': ctaGleanDataAttrs.id,
@@ -263,6 +300,7 @@ export const UnitRow = ({
                             prefixDataTestId,
                           }}
                           gleanDataAttrs={ctaGleanDataAttrs}
+                          labelProps={primaryCtaLabel}
                         />
                       )}
                     </>
@@ -278,6 +316,7 @@ export const UnitRow = ({
                           'unit-row-secondary-route'
                         )}
                         to={`${secondaryCtaRoute}${location.search}`}
+                        {...secondaryCtaLabel}
                         {...(secondaryButtonGleanDataAttrs && {
                           'data-glean-id': secondaryButtonGleanDataAttrs.id,
                           'data-glean-type': secondaryButtonGleanDataAttrs.type,
@@ -297,6 +336,7 @@ export const UnitRow = ({
                         alertBarRevealed={alertBarRevealed}
                         prefixDataTestId={secondaryButtonTestId}
                         gleanDataAttrs={secondaryButtonGleanDataAttrs}
+                        labelProps={secondaryCtaLabel}
                       />
                     )}
                   </>

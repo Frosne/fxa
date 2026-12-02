@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { renderWithLocalizationProvider } from 'fxa-react/lib/test-utils/localizationProvider';
 import { MemoryRouter } from 'react-router';
@@ -18,6 +18,7 @@ import {
   useAccount,
 } from '../../../../models';
 import { navigateWithQuery } from '../../../../lib/utilities';
+import { getDefault } from '../../../../lib/config';
 
 const mockNavigate = jest.fn();
 jest.mock('react-router', () => ({
@@ -47,14 +48,18 @@ type MockAuthorityIntegration = PairingAuthorityIntegration & {
  */
 function mockAuthorityIntegration({
   remoteMetadata = MOCK_METADATA_WITH_DEVICE_NAME as RemoteMetadata | null,
+  canceledBySupplicant = false,
 } = {}): MockAuthorityIntegration {
   const integration = Object.create(
     PairingAuthorityIntegration.prototype
   ) as MockAuthorityIntegration;
 
-  // `remoteMetadata` is a getter on the prototype, so it cannot be assigned.
+  // Both are getters on the prototype, so they cannot be assigned.
   Object.defineProperty(integration, 'remoteMetadata', {
     get: () => remoteMetadata,
+  });
+  Object.defineProperty(integration, 'canceledBySupplicant', {
+    get: () => canceledBySupplicant,
   });
 
   return Object.assign(integration, {
@@ -92,24 +97,25 @@ describe('Pair2/Authority/ApproveSignIn container', () => {
 
   const renderContainer = (i: Integration = integration) =>
     renderWithLocalizationProvider(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={['/pair/authority/approve_signin']}>
         <ApproveSignInContainer integration={i} />
       </MemoryRouter>
     );
 
+  const findApproveHeading = () =>
+    screen.findByRole('heading', { level: 1, name: 'Approve sign-in?' });
+
   const clickApprove = async () => {
     const user = userEvent.setup();
     await user.click(
-      screen.getByRole('button', { name: 'Yes, approve sign-in' })
+      await screen.findByRole('button', { name: 'Yes, approve sign-in' })
     );
   };
 
-  it('renders the approval screen for the device that scanned the code', () => {
+  it('renders the approval screen for the device that scanned the code', async () => {
     renderContainer();
 
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
-      'Approve sign-in?'
-    );
+    await findApproveHeading();
     screen.getByText(MOCK_EMAIL);
   });
 
@@ -121,6 +127,19 @@ describe('Pair2/Authority/ApproveSignIn container', () => {
     expect(
       screen.queryByRole('heading', { level: 1, name: 'Approve sign-in?' })
     ).not.toBeInTheDocument();
+  });
+
+  it('centers the loading spinner on the page while it waits for the device details', () => {
+    integration = mockAuthorityIntegration({ remoteMetadata: null });
+
+    renderContainer();
+
+    // Layout has no semantic query; these classes center the spinner on the page.
+    expect(screen.getByTestId('loading-spinner')).toHaveClass(
+      'h-screen',
+      'items-center',
+      'justify-center'
+    );
   });
 
   it('authorizes when the user approves', async () => {
@@ -143,8 +162,9 @@ describe('Pair2/Authority/ApproveSignIn container', () => {
     expect(integration.authorize).toHaveBeenCalledTimes(1);
   });
 
-  it('navigates to the success screen once pairing completes', () => {
+  it('navigates to the success screen once pairing completes', async () => {
     renderContainer();
+    await findApproveHeading();
 
     emitState(integration, AuthorityState.Complete);
 
@@ -157,14 +177,31 @@ describe('Pair2/Authority/ApproveSignIn container', () => {
 
   // `authorize()` routes the failures it expects through `fail()`. Without a
   // Failed case the user would sit on this screen with no feedback.
-  it('navigates to the cancel screen when the flow fails', () => {
+  it('reports an unknown reason when the flow fails on its own', async () => {
     renderContainer();
+    await findApproveHeading();
 
     emitState(integration, AuthorityState.Failed);
 
     expect(navigateWithQuery).toHaveBeenCalledWith(
       '/pair/authority/timeout_and_cancel',
-      {},
+      { state: { reason: 'unknown' } },
+      true
+    );
+  });
+
+  // The mobile user cancelling is not a wait this user ever made, so the
+  // dead-end screen has to name the cancel instead of a timeout.
+  it('names the cancel when the supplicant cancelled', async () => {
+    integration = mockAuthorityIntegration({ canceledBySupplicant: true });
+    renderContainer();
+    await findApproveHeading();
+
+    emitState(integration, AuthorityState.Failed);
+
+    expect(navigateWithQuery).toHaveBeenCalledWith(
+      '/pair/authority/timeout_and_cancel',
+      { state: { reason: 'canceled' } },
       true
     );
   });
@@ -179,7 +216,7 @@ describe('Pair2/Authority/ApproveSignIn container', () => {
     await waitFor(() => expect(captureException).toHaveBeenCalledWith(err));
     expect(navigateWithQuery).toHaveBeenCalledWith(
       '/pair/authority/timeout_and_cancel',
-      {},
+      { state: { reason: 'unknown', cause: 'error' } },
       true
     );
   });
@@ -189,7 +226,7 @@ describe('Pair2/Authority/ApproveSignIn container', () => {
     renderContainer();
 
     await user.click(
-      screen.getByRole('button', { name: 'Change your password' })
+      await screen.findByRole('button', { name: 'Change your password' })
     );
 
     expect(mockNavigate).toHaveBeenCalledWith('/settings/change_password');
@@ -219,5 +256,27 @@ describe('Pair2/Authority/ApproveSignIn container', () => {
     integration.hasChannel.mockReturnValue(false);
 
     expect(() => renderContainer()).toThrow('Pairing channel missing!');
+  });
+
+  // Neither device can tell an expired channel from a closed one, so a page
+  // that idles is the only timeout either side can report as one.
+  it('leaves for the timeout screen after idling for the pairing timeout', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(integration, 'destroy').mockResolvedValue(undefined);
+    renderContainer();
+
+    await act(() =>
+      jest.advanceTimersByTimeAsync(
+        getDefault().pairing.qrTimeoutMinutes * 60 * 1000
+      )
+    );
+    jest.useRealTimers();
+
+    expect(integration.destroy).toHaveBeenCalled();
+    expect(navigateWithQuery).toHaveBeenCalledWith(
+      '/pair/authority/timeout_and_cancel',
+      { state: { reason: 'timeout' } },
+      true
+    );
   });
 });

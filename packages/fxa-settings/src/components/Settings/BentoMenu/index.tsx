@@ -14,7 +14,7 @@ import mobileIcon from './mobile.svg';
 import relayIcon from './relay.svg';
 import vpnIcon from './vpn-logo.svg';
 import { ReactComponent as BentoIcon } from './bento.svg';
-import { ReactComponent as CloseIcon } from '@fxa/shared/assets/images/close.svg';
+import { ReactComponent as CloseIconLegacy } from '@fxa/shared/assets/images/close.svg';
 import { FtlMsg } from 'fxa-react/lib/utils';
 import {
   useConfig,
@@ -25,6 +25,10 @@ import { LINK } from '../../../constants';
 import { constructHrefWithUtm } from '../../../lib/utilities';
 import GleanMetrics from '../../../lib/glean';
 import classNames from 'classnames';
+import { ReactComponent as Close } from '../../Icons/nova/close.min.svg';
+import { withNova } from '../../../lib/nova';
+
+const CloseIcon = withNova(CloseIconLegacy, Close);
 
 export const BentoMenu = () => {
   const [isRevealed, setRevealed] = useState(false);
@@ -114,16 +118,16 @@ export const BentoMenu = () => {
         aria-label={bentoMenuTitle}
         aria-expanded={!!isRevealed}
         aria-haspopup="menu"
-        className="rounded p-2 mx-2 border-transparent hover:bg-grey-100 dark:hover:bg-grey-700 transition-standard desktop:mx-8 focus-visible-default"
+        className="rounded p-2 mx-2 border-transparent hover:bg-grey-100 dark:hover:bg-grey-700 nova:hover:bg-hover-tint transition-standard desktop:mx-8 focus-visible-default"
       >
-        <BentoIcon className="w-5 text-violet-900 dark:text-grey-100" />
+        <BentoIcon className="w-5 text-violet-900 dark:text-grey-100 nova:text-default" />
       </button>
 
       {isRevealed && (
         <div
           id={dropDownId}
           data-testid={dropDownId}
-          className={`w-full h-full fixed top-0 start-0 bg-white dark:bg-grey-700 text-black dark:text-grey-100 z-10
+          className={`w-full h-full fixed top-0 start-0 bg-box text-black dark:text-grey-100 nova:text-default z-10
                       mobileLandscape:h-auto mobileLandscape:drop-down-menu mobileLandscape:top-10 mobileLandscape:-start-52 desktop:-start-50`}
           role="menu"
         >
@@ -150,7 +154,7 @@ export const BentoMenu = () => {
                     <LinkExternal
                       data-testid="desktop-link"
                       href={desktopLink}
-                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 focus-visible:rounded-sm focus-visible-default"
+                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 nova:hover:bg-hover-tint nova:transition-colors focus-visible:rounded-sm focus-visible-default"
                       onClick={() =>
                         GleanMetrics.accountPref.bentoFirefoxDesktop()
                       }
@@ -167,7 +171,7 @@ export const BentoMenu = () => {
                     <LinkExternal
                       data-testid="mobile-link"
                       href={mobileLink}
-                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 focus-visible:rounded-sm focus-visible-default"
+                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 nova:hover:bg-hover-tint nova:transition-colors focus-visible:rounded-sm focus-visible-default"
                       onClick={() =>
                         GleanMetrics.accountPref.bentoFirefoxMobile()
                       }
@@ -184,7 +188,7 @@ export const BentoMenu = () => {
                     <LinkExternal
                       data-testid="monitor-link"
                       href={monitorLink}
-                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 focus-visible:rounded-sm focus-visible-default"
+                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 nova:hover:bg-hover-tint nova:transition-colors focus-visible:rounded-sm focus-visible-default"
                       onClick={() => GleanMetrics.accountPref.bentoMonitor()}
                     >
                       <div className={iconClassNames}>
@@ -197,7 +201,7 @@ export const BentoMenu = () => {
                     <LinkExternal
                       data-testid="relay-link"
                       href={relayLink}
-                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 focus-visible:rounded-sm focus-visible-default"
+                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 nova:hover:bg-hover-tint nova:transition-colors focus-visible:rounded-sm focus-visible-default"
                       onClick={() => GleanMetrics.accountPref.bentoRelay()}
                     >
                       <div className={iconClassNames}>
@@ -212,7 +216,7 @@ export const BentoMenu = () => {
                     <LinkExternal
                       data-testid="vpn-link"
                       href={vpnLink}
-                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 focus-visible:rounded-sm focus-visible-default"
+                      className="block p-2 ps-6 hover:bg-grey-100 dark:hover:bg-grey-600 nova:hover:bg-hover-tint nova:transition-colors focus-visible:rounded-sm focus-visible-default"
                       onClick={() => GleanMetrics.accountPref.bentoVpn()}
                     >
                       <div className={iconInvertedClassNames}>
@@ -225,7 +229,7 @@ export const BentoMenu = () => {
               </div>
               <LinkExternal
                 data-testid="mozilla-link"
-                className="link-blue text-xs underline-offset-4 w-full text-center p-2 block hover:bg-grey-100 dark:hover:bg-grey-600"
+                className="link-blue text-xs underline-offset-4 w-full text-center p-2 block hover:bg-grey-100 dark:hover:bg-grey-600 nova:hover:bg-hover-tint nova:transition-colors"
                 href="https://www.mozilla.org/"
               >
                 {madeByMozilla}

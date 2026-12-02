@@ -47,14 +47,14 @@ const InlinePasswordlessSyncSetup = ({
           type="success"
           content={{
             localizedHeading: ftlMsgResolver.getMsg(
-              'inline-passwordless-sync-setup-success-banner',
-              'Signed in to Firefox'
+              'inline-passwordless-sync-setup-success-banner-v2',
+              'You’re signed in, and sync is on'
             ),
           }}
         />
       )}
 
-      <SyncCloudsImage className="mx-auto mt-4 max-h-44" />
+      <SyncCloudsImage className="mx-auto mt-4 max-h-44 nova:max-h-20 nova:my-8" />
 
       <FtlMsg id="inline-passwordless-sync-setup-heading">
         <h1 className="card-header mb-2">Skip the password next time?</h1>
@@ -94,7 +94,7 @@ const InlinePasswordlessSyncSetup = ({
         <FtlMsg id="inline-passwordless-sync-setup-not-now-button">
           <button
             type="button"
-            className="link-blue disabled:no-underline disabled:text-grey-500 dark:disabled:text-grey-300 disabled:cursor-wait"
+            className="link-blue disabled:no-underline disabled:text-grey-500 dark:disabled:text-grey-300 nova:disabled:text-disabled disabled:cursor-wait"
             onClick={onNotNow}
             disabled={isEnabling}
           >

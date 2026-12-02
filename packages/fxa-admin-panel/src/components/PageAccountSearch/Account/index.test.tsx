@@ -562,7 +562,7 @@ it('targets the clicked passkey by its own credentialId with multiple passkeys',
 
 it('displays secondary emails', async () => {
   accountResponse.emails!.push({
-    email: 'ohdeceiver@gmail.com',
+    email: 'secondary@example.com',
     isVerified: false,
     isPrimary: false,
     createdAt: 1589467100316,
@@ -572,7 +572,7 @@ it('displays secondary emails', async () => {
 
   expect(getByTestId('secondary-section')).toBeInTheDocument();
   expect(getByTestId('secondary-email')).toHaveTextContent(
-    'ohdeceiver@gmail.com'
+    'secondary@example.com'
   );
   expect(getByTestId('secondary-verified')).toHaveTextContent('No');
 });
@@ -588,7 +588,7 @@ it('shows "no authorizations" message when authorizations list is empty', () => 
   expect(getByTestId('account-authorizations-none')).toBeInTheDocument();
 });
 
-it('displays authorized browser services', () => {
+it('collapses authorized browser services until the summary is clicked', async () => {
   const withAuthorizations = {
     ...accountResponse,
     accountAuthorizations: [
@@ -610,14 +610,23 @@ it('displays authorized browser services', () => {
       },
     ],
   };
-  const { getAllByTestId, getByRole } = render(
-    <Account {...withAuthorizations} />
+  const user = userEvent.setup();
+  const { getByRole } = render(<Account {...withAuthorizations} />);
+
+  const sync = getByRole('cell', { name: 'sync' });
+  expect(getByRole('cell', { name: 'relay' })).toBeInTheDocument();
+  expect(sync).not.toBeVisible();
+
+  await user.click(
+    getByRole('heading', { name: /authorized browser services/i })
   );
 
-  expect(
-    getByRole('heading', { name: /authorized browser services/i })
-  ).toBeInTheDocument();
-  expect(getAllByTestId('account-authorization-service')).toHaveLength(2);
+  expect(sync).toBeVisible();
+});
+
+it('notes the date from which Sync authorization rows are accurate', () => {
+  render(<Account {...accountResponse} />);
+  expect(screen.getByText(/on or after Aug 19, 2026/)).toBeInTheDocument();
 });
 
 it('displays key-stretch-version', async () => {
@@ -737,6 +746,24 @@ describe('account history', () => {
       VERIFIED_CELL_INDEX
     ];
   };
+
+  it('explains the verified column once the help is opened', async () => {
+    const user = userEvent.setup();
+    const { getByText } = render(
+      <Account {...accountResponse} securityEvents={buildSecurityEvents(1)} />
+    );
+    const explanation = getByText(
+      /already deleted when the event was recorded/
+    );
+
+    expect(explanation).not.toBeVisible();
+
+    await user.click(getByText('What does Verified mean?'));
+
+    expect(explanation).toBeVisible();
+    expect(getByText(/still needs verification/)).toBeVisible();
+    expect(getByText(/legacy row/)).toBeVisible();
+  });
 
   it('labels the verified column', () => {
     const { getByRole } = render(

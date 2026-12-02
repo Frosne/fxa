@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import * as Sentry from '@sentry/browser';
 import ApproveSignIn from '.';
 import {
@@ -11,6 +11,7 @@ import {
   SupplicantState,
 } from '../../../../models';
 import { navigateWithQuery } from '../../../../lib/utilities';
+import { usePairingIdleTimeout } from '../../usePairingIdleTimeout';
 
 export const ApproveSignInContainer = ({
   integration,
@@ -28,8 +29,11 @@ export const ApproveSignInContainer = ({
     );
   }
 
+  const routedInitialState = useRef(false);
+  usePairingIdleTimeout(integration, '/pair/supplicant/timeout_and_cancel');
+
   useEffect(() => {
-    integration.onStateChange = (state) => {
+    const onStateChange = (state: SupplicantState) => {
       switch (state) {
         case SupplicantState.Complete:
           navigateWithQuery('/pair/supplicant/sync_success', {}, true);
@@ -42,7 +46,8 @@ export const ApproveSignInContainer = ({
               state: {
                 reason: integration.canceledByAuthority
                   ? 'canceled'
-                  : 'timeout',
+                  : 'unknown',
+                cause: integration.failureCause,
               },
             },
             true
@@ -53,6 +58,18 @@ export const ApproveSignInContainer = ({
           break;
       }
     };
+    integration.onStateChange = onStateChange;
+
+    // A fast v2 approval can end the flow before this page subscribes. The ref
+    // stops a second navigation when StrictMode runs this effect again.
+    if (
+      !routedInitialState.current &&
+      (integration.state === SupplicantState.Complete ||
+        integration.state === SupplicantState.Failed)
+    ) {
+      routedInitialState.current = true;
+      onStateChange(integration.state);
+    }
 
     return () => {
       // Unsubscribe only — the channel outlives this page for sync_success.
@@ -65,7 +82,7 @@ export const ApproveSignInContainer = ({
   // blaming a timeout the user never waited out.
   const onCancel = async () => {
     try {
-      await integration.destroy();
+      await integration.cancel();
     } catch (err) {
       Sentry.captureException(err);
     }

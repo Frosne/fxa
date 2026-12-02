@@ -18,7 +18,7 @@ Order of operations: gather state → ask the user up front → align ticket/com
 - **Never pre-check the Checklist boxes.** Leave every `- [ ]` unchecked in the draft. Those are manual attestations (GPG signing, tests run locally, docs, RTL verification, AI code review) that only the user can truthfully make. Do not tick them on the user's behalf even if you believe the condition holds.
 - **Never force-push** to a shared branch. If the branch was already pushed, default to a normal push.
 - **Do not touch existing PRs.** This skill is for opening a new PR only. If `gh pr view` shows a PR already exists for the branch, stop and ask the user how to proceed.
-- **Don't invoke review skills from within this one** (`/fxa-review-quick`, `/fxa-review`, `/fxa-security-review`) — they can produce findings requiring new commits, invalidating the discovery this skill just did (commits, diff scope, alignment). The user runs them separately and re-enters this skill after. **Exceptions:** `/fxa-pr-screenshots` and the Jira authoring skills (`/fxa-jira-feature-description`, `/fxa-jira-bug-description`) produce external artifacts (image attachments, Jira tickets) with no code changes, so they may be invoked inline when the user selects them in Step 2 (Jira) or Step 3c (screenshots).
+- **Don't invoke review skills from within this one** (`/fxa-review-quick`, `/fxa-review`, `/fxa-security-review`) — they can produce findings requiring new commits, invalidating the discovery this skill just did (commits, diff scope, alignment). The user runs them separately and re-enters this skill after. **Exceptions:** `/fxa-issue-verification` and the Jira authoring skills (`/fxa-jira-feature-description`, `/fxa-jira-bug-description`) produce external artifacts (image attachments, Jira tickets) with no code changes, so they may be invoked inline when the user selects them in Step 2 (Jira) or Step 3c (screenshots).
 
 ## Step 1 — Pre-flight
 
@@ -93,15 +93,15 @@ Suggested question set:
 
 1. **Pre-merge review attestation** — has one been run already?
    - "Yes — completed `/<recommended>` (Recommended)" — name the right skill in the label based on the diff:
-     - `/fxa-security-review` when OAuth, session, password, OTP/TOTP, recovery, or `/account/*` routes are touched
      - `/fxa-review` when auth, payments, crypto, sessions, migrations, or multi-package changes are involved
      - `/fxa-review-quick` otherwise
+     - add `/fxa-security-review` on top of either when OAuth, session, password, OTP/TOTP, recovery, or `/account/*` routes are touched
    - "Not yet — pause; exit so I can run it" — exit the skill; the user re-enters after.
    - "N/A — trivial change, no review needed" — capture the user's reason via the question's notes field and append it to `## Other information (Optional)` in Step 4.
 
 2. **Screenshots attestation** — only ask when the diff touches `packages/fxa-settings/**/*.tsx`, `packages/fxa-react/**/*.tsx`, or any `.ftl` with user-visible copy.
    - "Yes — already captured (Recommended)"
-   - "Capture now via `/fxa-pr-screenshots`" — invoke inline (see hard rules carve-out). Use the returned image references in `## Screenshots` of Step 4.
+   - "Capture now via `/fxa-issue-verification`" — invoke inline (see hard rules carve-out). With no PR yet, it returns local `artifacts/verify/` paths that GitHub does not render, so keep the `## Screenshots` placeholder in Step 4 and tell the user to upload the screenshots after the PR opens. If it stops without media, say why and stop here, as for a "Not yet — pause" answer.
    - "N/A — no user-visible change"
 
 3. **Framing for the body** — `multiSelect: true`. Pull concrete option labels from the discovery (related PR links surfaced in commits, feature-flag rollout notes when the diff touches config, follow-up tickets mentioned in commit bodies, deploy-ordering caveats for migrations). Don't use generic placeholders — every option should be a real candidate for *this* branch. Always include "Nothing extra" as one option. The user's selections feed into `## Other information` or `## Because` framing in Step 4.
@@ -112,7 +112,7 @@ Otherwise, move on to Step 4 with the attestation answers and framing selections
 
 ## Step 4 — Draft the title and body
 
-Read `.github/PULL_REQUEST_TEMPLATE.md` — that is the canonical body skeleton. Preserve its section order, headings, and placeholder text verbatim, and fill it in per the drafting guidance below. Substitute `FXA-NNNNN` on the `Closes:` line with the actual ticket key.
+Read `.github/PULL_REQUEST_TEMPLATE.md` — that is the canonical body skeleton. Preserve its section order, headings, and placeholder text verbatim, and fill it in per the drafting guidance below. Replace `(issue number)` on the `Closes:` line with the actual ticket key.
 
 Title guidance:
 - Follow the commit-message convention: `type(scope): subject`, imperative present tense, ≤72 chars.
@@ -124,7 +124,7 @@ Body drafting guidance:
 - **"This pull request"** bullets describe what the code now does. Up to 7 bullets, one line each. Be specific ("Adds `signinFlow.ts` to handle passkey discovery before falling back to password sign-in"), not vague ("Refactors the sign-in page") — but name the behaviour and stop. No trailing rationale clause ("so that…", "without this…", "which avoids…", "the reason being…"); if a decision genuinely needs defending, it goes in "Other information" or a review comment, not appended to every bullet. Fold related edits into one bullet rather than adding bullets. Backtick a path only when the reviewer needs to open that file.
 - **"How to review"** — fill in only when the diff is non-trivial (>~5 files or any risky path). Otherwise leave the three sub-bullets empty.
 - **"Screenshots"** — if the user captured some in Step 3, reference them here (markdown image syntax once attached) or leave the placeholder line for the user to drop attachments into. Leave untouched if no UI changed.
-- **"Other information"** — feature-flag rollout notes, follow-up tickets, deploy ordering caveats, related PRs from intake. Leave placeholder if none.
+- **"Other information"** — feature-flag rollout notes, follow-up tickets, deploy ordering caveats, related PRs from intake. Leave placeholder if none. If the diff adds a patch under `packages/db-migrations/`, a migration note is required here. Say whether it's backward compatible with the release in production. For a contract step, name the release that shipped the expand step. If it isn't backward compatible, say what breaks on a code rollback and give the recovery plan (`.claude/rules/db-migrations.md`).
 
 ### Before presenting: one cut pass
 

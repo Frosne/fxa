@@ -13,7 +13,7 @@
  */
 
 // Redis boundary: RedisShared's constructor opens an ioredis connection.
-jest.mock('fxa-shared/db/redis', () => {
+jest.mock('@fxa/shared/db/mysql/legacy/redis', () => {
   class RedisShared {
     // Any command resolves to undefined; specs asserting real Redis results
     // replace `this.redis` with their own mock.
@@ -28,11 +28,11 @@ jest.mock('fxa-shared/db/redis', () => {
   return { RedisShared, Config: {} };
 });
 
-// OAuth MySQL boundary: node-mysql opens a real connection on first query. Fake
-// the pool (no socket). Only the OAuth DB uses node-mysql; the main auth DB uses
-// knex, so this stays oauth-scoped.
-jest.mock('mysql', () => {
-  const actual = jest.requireActual('mysql');
+// OAuth MySQL boundary: a mysql2 pool opens a real connection on first query.
+// Fake createPool (no socket). knex uses createConnection, so the main auth DB
+// is not affected.
+jest.mock('mysql2', () => {
+  const actual = jest.requireActual('mysql2');
   const noResult = (...args) => {
     const cb = args[args.length - 1];
     if (typeof cb === 'function') cb(null, []);

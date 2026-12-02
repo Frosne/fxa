@@ -5,6 +5,7 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 
 import * as Sentry from '@sentry/browser';
+import { ERRNO } from '@fxa/accounts/errors';
 
 import { SETTINGS_PATH } from '../../../constants';
 import { useNavigateWithQuery } from '../../../lib/hooks';
@@ -15,12 +16,20 @@ import {
   useAuthClient,
   useFtlMsgResolver,
 } from '../../../models';
-import { isWebAuthnSupported } from '../../../lib/passkeys/webauthn';
-import { createCredentialWithPrfFallback } from '../../../lib/passkeys/prf-fallback';
+import {
+  isWebAuthnSupported,
+  type PublicKeyCredentialJSON,
+} from '../../../lib/passkeys/webauthn';
+import { base64urlToBytes } from '../../../lib/base64url';
+import {
+  createCredentialWithPrfFallback,
+  stripPrfResults,
+} from '../../../lib/passkeys/prf-fallback';
 import {
   handleWebAuthnError,
   WebAuthnErrorType,
 } from '../../../lib/passkeys/webauthn-errors';
+import { isOfflineOrTimedOut } from '../../../lib/passkeys/fetch-errors';
 import { MfaGuard } from '../MfaGuard';
 import { useMfaErrorHandler } from '../../../lib/hooks';
 import LoadingSpinner from 'fxa-react/components/LoadingSpinner';
@@ -38,6 +47,30 @@ import {
   unsupportedPasskeyMessage,
 } from '../../../lib/passkeys/unsupported-message';
 
+// Undefined when unreadable; swallow the parse error so clientDataJSON never reaches Sentry.
+function signedChallenge(
+  credential: PublicKeyCredentialJSON
+): string | undefined {
+  try {
+    const clientData = JSON.parse(
+      new TextDecoder().decode(
+        base64urlToBytes(credential.response.clientDataJSON)
+      )
+    );
+    return clientData.challenge;
+  } catch {
+    return undefined;
+  }
+}
+
+const AUTH_ERROR_GLEAN_REASONS: Record<number, string> = {
+  [ERRNO.PASSKEY_LIMIT_REACHED]: 'passkey_limit_reached',
+  [ERRNO.PASSKEY_USER_VERIFICATION_REQUIRED]: 'user_verification_required',
+  [ERRNO.THROTTLED]: 'throttled',
+  [ERRNO.REQUEST_BLOCKED]: 'request_blocked',
+  [ERRNO.PASSKEY_CHALLENGE_EXPIRED]: 'challenge_expired',
+};
+
 export const MfaGuardPagePasskeyAdd = () => {
   const alertBar = useAlertBar();
   const navigateWithQuery = useNavigateWithQuery();
@@ -51,7 +84,11 @@ export const MfaGuardPagePasskeyAdd = () => {
   useEffect(() => {
     if (!supported && !hasRedirectedRef.current) {
       hasRedirectedRef.current = true;
-      alertBar.error(unsupportedPasskeyMessage());
+      alertBar.error(
+        unsupportedPasskeyMessage(),
+        undefined,
+        'account_pref_passkey_unsupported'
+      );
       navigateWithQuery(SETTINGS_PATH + '#security', { replace: true });
     }
   }, [supported, alertBar, navigateWithQuery]);
@@ -87,7 +124,11 @@ export const PagePasskeyAdd = () => {
     // alert/navigate.
     userCanceled.current = true;
     abortController.current?.abort();
-    alertBar.error(passkeyCanceledOrTimedOutMessage());
+    alertBar.error(
+      passkeyCanceledOrTimedOutMessage(),
+      undefined,
+      'account_pref_passkey_create_canceled'
+    );
     navigateToSettings();
   }, [alertBar, navigateToSettings]);
 
@@ -128,6 +169,9 @@ export const PagePasskeyAdd = () => {
       // "duplicate authenticator" interpretation on Firefox, which collapses
       // that case and user-cancel into the same DOMException.
       let hadExcludeCredentials = false;
+      // auth-client rethrows fetch's TypeError and timeout AbortError, so only
+      // errors thrown during the WebAuthn prompt are categorized as WebAuthn.
+      let inCeremony = false;
       try {
         // Step 1: Get registration options from server
         const jwt = latest.current.account.getCachedJwtByScope('passkey');
@@ -143,6 +187,7 @@ export const PagePasskeyAdd = () => {
         // (e.g. Windows Hello UnknownError, FXA-13991). The retry emits a
         // dedicated metric so we can track how often PRF must be dropped and
         // decide when the retry can be removed.
+        inCeremony = true;
         const credential = await createCredentialWithPrfFallback(
           creationOptions,
           undefined,
@@ -152,16 +197,34 @@ export const PagePasskeyAdd = () => {
               event: { reason, outcome },
             })
         );
+        inCeremony = false;
 
         // After the WebAuthn prompt resolves we're past the abortable window;
         // if the user has clicked Cancel by this point, skip the server call
         // so we don't create a passkey the user thinks they canceled.
         if (stale()) return;
 
+        // Firefox for Android can resolve create() with a credential signed over a
+        // challenge other than ours, and leave that passkey on the device. The
+        // server rejects that registration, so show the error without the call.
+        if (signedChallenge(credential) !== challenge) {
+          GleanMetrics.accountPref.passkeyCreateSubmitFrontendError({
+            event: { reason: 'challenge_mismatch' },
+          });
+          latest.current.alertBar.error(
+            latest.current.ftlMsgResolver.getMsg(
+              'page-passkey-add-error-system-v2',
+              'There was a problem creating your passkey. Try again later.'
+            )
+          );
+          latest.current.navigateToSettings();
+          return;
+        }
+
         // Step 3: Complete registration with server
         await latest.current.authClient.completePasskeyRegistration(
           jwt,
-          credential,
+          stripPrfResults(credential),
           challenge
         );
         await latest.current.account.refresh('passkeys');
@@ -186,30 +249,28 @@ export const PagePasskeyAdd = () => {
         if (latest.current.handleMfaError(error)) return;
 
         // Check if WebAuthn error
-        if (error instanceof DOMException || error instanceof TypeError) {
+        if (
+          inCeremony &&
+          (error instanceof DOMException || error instanceof TypeError)
+        ) {
           const categorized = handleWebAuthnError(
             error,
             'registration',
             Sentry.captureException,
             { hadExcludeCredentials }
           );
-          const reasonMap: Record<string, string> = {
-            [WebAuthnErrorType.NotAllowed]: 'not_allowed',
-            [WebAuthnErrorType.Abort]: 'abort',
-            [WebAuthnErrorType.Timeout]: 'timeout',
-            [WebAuthnErrorType.NotSupported]: 'not_supported',
-            [WebAuthnErrorType.Security]: 'security',
-          };
           GleanMetrics.accountPref.passkeyCreateSubmitFrontendError({
-            event: {
-              reason: reasonMap[categorized.errorType] || 'webauthn_unknown',
-            },
+            event: { reason: categorized.gleanReason },
           });
           if (categorized.errorType === WebAuthnErrorType.NotSupported) {
             // NotSupportedError at this stage means the ceremony was refused
             // (e.g., algorithm/attestation mismatch, requireResidentKey on a non-RK authenticator, etc.),
             // not that the browser doesn't support WebAuthn at all — the MfaGuard's pre-check would have caught that.
-            latest.current.alertBar.error(passkeyCouldNotCompleteMessage());
+            latest.current.alertBar.error(
+              passkeyCouldNotCompleteMessage(),
+              undefined,
+              'account_pref_passkey_create_failed'
+            );
             latest.current.navigateToSettings();
             return;
           }
@@ -221,7 +282,11 @@ export const PagePasskeyAdd = () => {
             // banner (per Figma). NotAllowedError is excluded — WebAuthn
             // conflates cancel with UV failure under that name, so it falls
             // through to the generic categorizer below.
-            latest.current.alertBar.error(passkeyCanceledOrTimedOutMessage());
+            latest.current.alertBar.error(
+              passkeyCanceledOrTimedOutMessage(),
+              undefined,
+              'account_pref_passkey_create_canceled'
+            );
             latest.current.navigateToSettings();
             return;
           }
@@ -235,20 +300,19 @@ export const PagePasskeyAdd = () => {
           return;
         }
 
-        // Server error. Also catches the plain `Error` that some
+        // Server or network error. Also catches the plain `Error` that some
         // password-manager extensions (e.g. Bitwarden)
         // throw on cancel instead of a DOMException — those bypass
         // the WebAuthn branch above.
-        const handledError = error as HandledError;
-        const isKnownAuthError = !!(
-          handledError?.errno && AuthUiErrorNos[handledError.errno]
-        );
+        const errno = (error as HandledError)?.errno;
+        const isKnownAuthError = !!(errno && AuthUiErrorNos[errno]);
+        const offlineOrTimedOut = isOfflineOrTimedOut(error);
 
         GleanMetrics.accountPref.passkeyCreateSubmitFrontendError({
           event: {
-            reason: isKnownAuthError
-              ? `auth_error_${handledError.errno}`
-              : 'server_error',
+            reason: offlineOrTimedOut
+              ? 'network_error'
+              : (errno && AUTH_ERROR_GLEAN_REASONS[errno]) || 'server_error',
           },
         });
 
@@ -260,7 +324,7 @@ export const PagePasskeyAdd = () => {
             )
           );
         } else {
-          Sentry.captureException(error);
+          if (!offlineOrTimedOut) Sentry.captureException(error);
           latest.current.alertBar.error(
             latest.current.ftlMsgResolver.getMsg(
               'page-passkey-add-error-system-v2',
@@ -287,21 +351,24 @@ export const PagePasskeyAdd = () => {
 
   return (
     <div
-      className="max-w-lg mx-auto mt-6 p-10 tablet:my-10 flex flex-col items-center bg-white dark:bg-grey-700 shadow tablet:rounded-xl border border-transparent text-center"
+      className="max-w-lg mx-auto mt-6 p-10 tablet:my-10 flex flex-col items-center bg-box shadow tablet:rounded-xl nova:rounded-2xl nova:mx-4 nova:[@media(min-width:34rem)]:mx-auto border border-transparent text-center"
       data-testid="page-passkey-add"
     >
       <LoadingSpinner className="flex justify-center mb-6" />
       <FtlMsg id="page-passkey-add-creating-heading">
-        <h2 className="text-xl font-bold mb-2">Creating passkey…</h2>
+        <h2 id="page-passkey-add-heading" className="text-xl font-heading mb-2">
+          Creating passkey…
+        </h2>
       </FtlMsg>
       <FtlMsg id="page-passkey-add-follow-prompts">
-        <p className="text-grey-400 dark:text-grey-200 mb-6">
+        <p className="text-deemphasized mb-6">
           Follow the prompts on your device.
         </p>
       </FtlMsg>
       <FtlMsg id="page-passkey-add-cancel">
         <button
           onClick={handleCancel}
+          aria-describedby="page-passkey-add-heading"
           className="link-blue text-sm"
           data-testid="passkey-add-cancel"
           data-glean-id="account_pref_passkey_create_cancel"

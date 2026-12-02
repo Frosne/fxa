@@ -2,12 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, useEffect, useMemo, useRef, useState } from 'react';
 import * as Sentry from '@sentry/browser';
 import SettingsLayout from './SettingsLayout';
 import LoadingSpinner from 'fxa-react/components/LoadingSpinner';
 import AppErrorDialog from 'fxa-react/components/AppErrorDialog';
-import { useAccount, useAuthClient, useConfig, useSession } from '../../models';
+import { hardNavigate } from 'fxa-react/lib/utils';
+import { useAccount, useAuthClient, useConfig } from '../../models';
 import {
   useAccountData,
   InvalidTokenError,
@@ -15,52 +16,106 @@ import {
 } from '../../lib/hooks';
 import { Routes, Route, Navigate, useLocation } from 'react-router';
 import PageSettings from './PageSettings';
-import MfaGuardedPageChangePassword from './PageChangePassword';
-import MfaPageCreatePassword from './PageCreatePassword';
-import { MfaGuardPageSecondaryEmailAdd } from './PageSecondaryEmailAdd';
-import { MfaGuardPageSecondaryEmailVerify } from './PageSecondaryEmailVerify';
-import { PageDisplayName } from './PageDisplayName';
-import { MfaGuardPage2faSetup } from './Page2faSetup';
-import { MfaGuardPage2faChange } from './Page2faChange';
-import { MfaGuardPage2faReplaceBackupCodes } from './Page2faReplaceBackupCodes';
-import { MfaGuardPageRecoveryPhoneSetup } from './PageRecoveryPhoneSetup';
-import { PageDeleteAccount } from './PageDeleteAccount';
-import PageAvatar from './PageAvatar';
-import PageRecentActivity from './PageRecentActivity';
-import { MfaGuardPageRecoveryKeyCreate } from './PageRecoveryKeyCreate';
 import { currentAccount, isSigningOut, sessionToken } from '../../lib/cache';
-import { hasAccount, setCurrentAccount } from '../../lib/storage-utils';
 import GleanMetrics from '../../lib/glean';
 import Head from 'fxa-react/components/Head';
-import { PageMfaGuardRecoveryPhoneRemove } from './PageRecoveryPhoneRemove';
-import { MfaGuardPagePasskeyAdd } from './PagePasskeyAdd';
 import { SettingsIntegration } from './interfaces';
+
+// The App's /settings/* Suspense boundary shows the spinner while these load.
+const MfaGuardedPageChangePassword = lazy(() => import('./PageChangePassword'));
+const MfaPageCreatePassword = lazy(() => import('./PageCreatePassword'));
+const MfaGuardPageSecondaryEmailAdd = lazy(() =>
+  import('./PageSecondaryEmailAdd').then((m) => ({
+    default: m.MfaGuardPageSecondaryEmailAdd,
+  }))
+);
+const MfaGuardPageSecondaryEmailVerify = lazy(() =>
+  import('./PageSecondaryEmailVerify').then((m) => ({
+    default: m.MfaGuardPageSecondaryEmailVerify,
+  }))
+);
+const PageDisplayName = lazy(() =>
+  import('./PageDisplayName').then((m) => ({ default: m.PageDisplayName }))
+);
+const MfaGuardPage2faSetup = lazy(() =>
+  import('./Page2faSetup').then((m) => ({ default: m.MfaGuardPage2faSetup }))
+);
+const MfaGuardPage2faChange = lazy(() =>
+  import('./Page2faChange').then((m) => ({ default: m.MfaGuardPage2faChange }))
+);
+const MfaGuardPage2faReplaceBackupCodes = lazy(() =>
+  import('./Page2faReplaceBackupCodes').then((m) => ({
+    default: m.MfaGuardPage2faReplaceBackupCodes,
+  }))
+);
+const MfaGuardPageRecoveryPhoneSetup = lazy(() =>
+  import('./PageRecoveryPhoneSetup').then((m) => ({
+    default: m.MfaGuardPageRecoveryPhoneSetup,
+  }))
+);
+const PageDeleteAccount = lazy(() =>
+  import('./PageDeleteAccount').then((m) => ({ default: m.PageDeleteAccount }))
+);
+const PageAvatar = lazy(() => import('./PageAvatar'));
+const PageRecentActivity = lazy(() => import('./PageRecentActivity'));
+const MfaGuardPageRecoveryKeyCreate = lazy(() =>
+  import('./PageRecoveryKeyCreate').then((m) => ({
+    default: m.MfaGuardPageRecoveryKeyCreate,
+  }))
+);
+const MfaGuardPageDeleteSyncData = lazy(() =>
+  import('./PageDeleteSyncData').then((m) => ({
+    default: m.MfaGuardPageDeleteSyncData,
+  }))
+);
+const PageMfaGuardRecoveryPhoneRemove = lazy(() =>
+  import('./PageRecoveryPhoneRemove').then((m) => ({
+    default: m.PageMfaGuardRecoveryPhoneRemove,
+  }))
+);
+const MfaGuardPagePasskeyAdd = lazy(() =>
+  import('./PagePasskeyAdd').then((m) => ({
+    default: m.MfaGuardPagePasskeyAdd,
+  }))
+);
 
 // Reporting happens in an effect rather than during render so that a repeated
 // render of the error branch cannot report the same failure twice.
 const SettingsError = ({ error }: { error: Error }) => {
   const reported = useRef(false);
+  const [sentryEventId, setSentryEventId] = useState<string>();
 
   useEffect(() => {
     if (reported.current) {
       return;
     }
     reported.current = true;
-    Sentry.captureException(error, { tags: { source: 'settings' } });
+    setSentryEventId(
+      Sentry.captureException(error, { tags: { source: 'settings' } })
+    );
     GleanMetrics.error.view({ event: { reason: error.message } });
   }, [error]);
 
-  return <AppErrorDialog data-testid="error-dialog" />;
+  return <AppErrorDialog {...{ error, sentryEventId }} />;
+};
+
+// Content-server serves this app for every /settings/* path, so leave it for the 404 page.
+const NotFoundRedirect = () => {
+  useEffect(() => {
+    hardNavigate('/404', {}, false, true);
+  }, []);
+  return <LoadingSpinner fullScreen />;
 };
 
 export const Settings = ({
   integration,
   isSignedIntoFirefox = false,
+  browserHasSyncKey,
 }: {
   integration: SettingsIntegration;
   isSignedIntoFirefox?: boolean;
+  browserHasSyncKey?: boolean;
 }) => {
-  const session = useSession();
   const authClient = useAuthClient();
   const account = useAccount();
   const config = useConfig();
@@ -73,47 +128,16 @@ export const Settings = ({
   const { isLoading: loading, error } = useAccountData({ authClient });
 
   useEffect(() => {
-    /**
-     * Handle multi-tab account state synchronization.
-     *
-     * Account state is stored in localStorage and shared between all tabs.
-     * When a user has account A signed in on tab 1, and account B signed in
-     * on tab 2, localStorage reflects whichever account was last signed in.
-     *
-     * On window focus, we sync the current account in localStorage to match
-     * the in-memory account state for this tab.
-     *
-     * See FXA-9875 for potential cleanup of this multi-tab state handling.
-     */
+    // Read the store, not account.uid: the Account.data getter reports a missing account to Sentry.
     function handleWindowFocus() {
-      const accountUidFromContext = (() => {
-        try {
-          return account.uid;
-        } catch {}
-        return undefined;
-      })();
-
-      if (accountUidFromContext === undefined) {
-        console.warn('Could not access account.uid from context!');
+      if (!currentAccount()?.uid) {
+        console.warn('Could not locate current account in local storage');
         navigateWithQuery('/');
-        return;
       }
-
-      if (currentAccount()?.uid === accountUidFromContext) {
-        return;
-      }
-
-      if (hasAccount(accountUidFromContext)) {
-        setCurrentAccount(accountUidFromContext);
-        return;
-      }
-
-      console.warn('Could not locate current account in local storage');
-      navigateWithQuery('/');
     }
     window.addEventListener('focus', handleWindowFocus);
     return () => window.removeEventListener('focus', handleWindowFocus);
-  }, [account, navigateWithQuery, session]);
+  }, [navigateWithQuery]);
 
   const { enabled: gleanEnabled } = GleanMetrics.useGlean();
 
@@ -230,7 +254,11 @@ export const Settings = ({
       <Routes>
         <Route
           index
-          element={<PageSettings {...{ integration, isSignedIntoFirefox }} />}
+          element={
+            <PageSettings
+              {...{ integration, isSignedIntoFirefox, browserHasSyncKey }}
+            />
+          }
         />
         <Route path="display_name" element={<PageDisplayName />} />
         <Route path="avatar" element={<PageAvatar />} />
@@ -258,6 +286,12 @@ export const Settings = ({
               path="change_password"
               element={<MfaGuardedPageChangePassword />}
             />
+            {config.featureFlags?.syncDataDeletionEnabled && (
+              <Route
+                path="delete_sync_data"
+                element={<MfaGuardPageDeleteSyncData />}
+              />
+            )}
           </>
         ) : (
           <>
@@ -301,6 +335,7 @@ export const Settings = ({
           config.featureFlags?.passkeyRegistrationEnabled && (
             <Route path="passkeys/add" element={<MfaGuardPagePasskeyAdd />} />
           )}
+        <Route path="*" element={<NotFoundRedirect />} />
       </Routes>
     </SettingsLayout>
   );

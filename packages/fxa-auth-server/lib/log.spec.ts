@@ -54,8 +54,8 @@ jest.mock('./sentry', () => ({
 jest.mock('./oauth/validators', () => ({
   HEX_STRING: /^(?:[0-9a-f]{2})+$/,
 }));
-jest.mock('fxa-shared', () => ({
-  metrics: { amplitude: { validate: mockValidate } },
+jest.mock('@fxa/shared/metrics/amplitude', () => ({
+  amplitude: { validate: mockValidate },
 }));
 
 import logModule from './log';
@@ -728,6 +728,20 @@ describe('log', () => {
         },
       },
     });
+  });
+
+  it('.notifyAttachedServices should pass onSent to the notifier', async () => {
+    const onSent = jest.fn();
+
+    await log.notifyAttachedServices(
+      'device:delete',
+      {},
+      { uid: 'bloop', id: 'blee' },
+      onSent
+    );
+
+    expect(mockNotifierSend).toHaveBeenCalledTimes(1);
+    expect(mockNotifierSend.mock.calls[0][1]).toBe(onSent);
   });
 
   it('.notifyAttachedServices should send a notification (with service=known clientid)', async () => {

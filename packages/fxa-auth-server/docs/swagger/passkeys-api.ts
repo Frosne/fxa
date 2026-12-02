@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import dedent from 'dedent';
+import swaggerText from './shared/swagger-text';
 import TAGS from './swagger-tags';
 
 /** Shared tag configuration applied to every passkey endpoint. */
@@ -19,7 +19,7 @@ const PASSKEY_REGISTRATION_START_POST = {
   ...TAGS_PASSKEYS,
   description: '/passkey/registration/start',
   notes: [
-    dedent`
+    swaggerText`
       🔒 Authenticated with MFA JWT (scope: mfa:passkey)
 
       Initiates the WebAuthn registration ceremony by generating a challenge and
@@ -43,7 +43,7 @@ const PASSKEY_REGISTRATION_FINISH_POST = {
   ...TAGS_PASSKEYS,
   description: '/passkey/registration/finish',
   notes: [
-    dedent`
+    swaggerText`
       🔒 Authenticated with MFA JWT (scope: mfa:passkey)
 
       Completes the WebAuthn registration ceremony by verifying the attestation
@@ -68,7 +68,7 @@ const PASSKEY_AUTHENTICATION_START_POST = {
   ...TAGS_PASSKEYS,
   description: '/passkey/authentication/start',
   notes: [
-    dedent`
+    swaggerText`
       🔓 Unauthenticated
 
       Initiates the WebAuthn authentication ceremony. Returns
@@ -78,8 +78,10 @@ const PASSKEY_AUTHENTICATION_START_POST = {
 
       **Request body:**
       - \`keysRequired\` (boolean, optional) — hint for the keys-required PRF scope
-      - \`scope\` (string, optional) — an MFA action from \`config.mfa.actions\`. Stored
-        on the challenge, so \`/finish\` returns an \`mfa:<scope>\` token for it.
+
+      The caller picks no scope. The challenge is committed to \`passkey:wraps\`,
+      the one action a passkey ceremony can authorize, so \`/finish\` returns an
+      \`mfa:passkey:wraps\` token and nothing broader.
     `,
   ],
 };
@@ -93,7 +95,7 @@ const PASSKEY_AUTHENTICATION_FINISH_POST = {
   ...TAGS_PASSKEYS,
   description: '/passkey/authentication/finish',
   notes: [
-    dedent`
+    swaggerText`
       🔓 Unauthenticated
 
       Completes the WebAuthn authentication ceremony. On success, returns an
@@ -108,8 +110,9 @@ const PASSKEY_AUTHENTICATION_FINISH_POST = {
         the server defers its login notifications/metrics until keys are available.
 
       **Response:** \`uid\`, \`sessionToken\`, \`verified\`, \`hasPassword\`, and
-      \`mfaToken\` when \`/start\` was given a \`scope\`. The token carries that scope
-      and the credential that signed the assertion.
+      \`mfaToken\` with scope \`mfa:passkey:wraps\`, bound to the new session and
+      the credential that signed the assertion. It opens only the
+      \`/passkey/wraps\` routes.
 
       **Security event:** \`account.passkey.authentication_success\` recorded on success.
     `,
@@ -120,7 +123,7 @@ const PASSKEY_VERIFICATION_START_POST = {
   ...TAGS_PASSKEYS,
   description: '/passkey/verification/start',
   notes: [
-    dedent`
+    swaggerText`
       🔒 Authenticated with session token (verified)
 
       Initiates an MFA step-up for the caller's session. Returns
@@ -130,10 +133,11 @@ const PASSKEY_VERIFICATION_START_POST = {
       only proves the user is present with a registered passkey.
 
       **Request body:**
-      - \`scope\` (string, required) - an MFA action from \`config.mfa.actions\`.
-        Stored on the challenge, so \`/finish\` mints an \`mfa:<scope>\` token for it.
       - \`credentialId\` (string, optional) - pins the ceremony to one of the
         account's passkeys.
+
+      The caller picks no scope. The challenge is committed to \`passkey:wraps\`,
+      so \`/finish\` mints an \`mfa:passkey:wraps\` token and nothing broader.
     `,
   ],
 };
@@ -142,7 +146,7 @@ const PASSKEY_VERIFICATION_FINISH_POST = {
   ...TAGS_PASSKEYS,
   description: '/passkey/verification/finish',
   notes: [
-    dedent`
+    swaggerText`
       🔒 Authenticated with session token (verified)
 
       Completes the MFA step-up ceremony. No session token is created: the
@@ -152,9 +156,9 @@ const PASSKEY_VERIFICATION_FINISH_POST = {
       - \`response\` (object, required) - AuthenticationResponseJSON from the browser
       - \`challenge\` (string, required) - challenge from the start endpoint
 
-      **Response:** \`mfaToken\`, whose claims carry the scope the challenge
-      was created with (\`mfa:<scope>\`), the caller's session (\`stid\`), and
-      the credential that signed the assertion (\`cid\`).
+      **Response:** \`mfaToken\`, whose claims carry the scope
+      \`mfa:passkey:wraps\`, the caller's session (\`stid\`), and the credential
+      that signed the assertion (\`cid\`).
 
       **Security events:** \`account.passkey.verification_success\` or
       \`account.passkey.verification_failure\`.
@@ -173,7 +177,7 @@ const PASSKEYS_API_DOCS = {
     ...TAGS_PASSKEYS,
     description: '/passkeys',
     notes: [
-      dedent`
+      swaggerText`
         🔒 Authenticated with session token (verified)
 
         Returns the list of passkeys registered for the authenticated user.
@@ -192,7 +196,7 @@ const PASSKEYS_API_DOCS = {
     ...TAGS_PASSKEYS,
     description: '/passkey/{credentialId}',
     notes: [
-      dedent`
+      swaggerText`
         🔒 Authenticated with MFA JWT (scope: mfa:passkey)
 
         Deletes the passkey identified by \`credentialId\` (base64url-encoded).
@@ -211,7 +215,7 @@ const PASSKEYS_API_DOCS = {
     ...TAGS_PASSKEYS,
     description: '/passkey/{credentialId}',
     notes: [
-      dedent`
+      swaggerText`
         🔒 Authenticated with MFA JWT (scope: mfa:passkey)
 
         Renames the passkey identified by \`credentialId\` (base64url-encoded).
@@ -240,8 +244,8 @@ const PASSKEYS_API_DOCS = {
     ...TAGS_PASSKEYS,
     description: '/passkey/wraps',
     notes: [
-      dedent`
-        🔒 Authenticated with MFA JWT (scope: mfa:passkey)
+      swaggerText`
+        🔒 Authenticated with MFA JWT (scope: mfa:passkey:wraps)
 
         Stores the wrap envelope for one passkey. The envelope is produced entirely
         on the client: \`kB\` is sealed with HPKE to a per-wrap recipient key, whose
@@ -249,9 +253,13 @@ const PASSKEYS_API_DOCS = {
         PRF output. The server stores all five fields uninterpreted and never sees
         \`kB\`, the private key, or the PRF output.
 
-        The token must be bound to \`credentialId\`, which \`/passkey/authentication/finish\`
-        does when \`/start\` asks for the \`passkey\` scope. A token minted any other way
-        carries no binding and is rejected.
+        The token must be bound to \`credentialId\`, as every token from
+        \`/passkey/authentication/finish\` and \`/passkey/verification/finish\` is.
+        Only those ceremonies mint this scope; the email OTP cannot.
+
+        The token's session must also have verified the password since it was
+        created (\`/session/reauth\`). The assertion that minted the token proves
+        the passkey, not \`kB\`, so a sign-in alone cannot write a wrap.
 
         **Request body:**
         - \`credentialId\` (string, required) — base64url credential ID
@@ -267,6 +275,7 @@ const PASSKEYS_API_DOCS = {
 
         **Errors:**
         - \`401\` errno 223 — the token is invalid, or is not bound to \`credentialId\`
+        - \`401\` errno 237 — the session has not verified the password since it was created
         - \`404\` errno 224 — the passkey was deleted after the assertion
         - \`409\` errno 235 — a different wrap from the current key epoch already exists for this credential
 
@@ -280,8 +289,8 @@ const PASSKEYS_API_DOCS = {
     ...TAGS_PASSKEYS,
     description: '/passkey/wraps/{credentialId}',
     notes: [
-      dedent`
-        🔒 Authenticated with MFA JWT (scope: mfa:passkey)
+      swaggerText`
+        🔒 Authenticated with MFA JWT (scope: mfa:passkey:wraps)
 
         Returns the wrap envelope for one passkey, as stored. Unsealing happens
         entirely on the client and needs the credential's WebAuthn PRF output, so
@@ -322,8 +331,8 @@ const PASSKEYS_API_DOCS = {
     ...TAGS_PASSKEYS,
     description: '/passkey/wraps/{credentialId}',
     notes: [
-      dedent`
-        🔒 Authenticated with MFA JWT (scope: mfa:passkey)
+      swaggerText`
+        🔒 Authenticated with MFA JWT (scope: mfa:passkey:wraps)
 
         Deletes the wrap envelope for one passkey. The passkey itself stays
         registered and usable. \`POST /passkey/wraps\` has no update path, so
@@ -332,7 +341,7 @@ const PASSKEYS_API_DOCS = {
 
         The token need not be bound to \`credentialId\`, unlike the read and the
         write — a delete is a management action, so settings can turn off
-        passwordless sign-in for one passkey from any \`mfa:passkey\` token. Only
+        passwordless sign-in for one passkey from any \`mfa:passkey:wraps\` token. Only
         the authenticated account's own wraps are reachable.
 
         Idempotent: a credential that has no wrap answers \`{ deleted: false }\`

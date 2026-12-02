@@ -11,9 +11,12 @@ import Banner from '../../../components/Banner';
 import { useNavigateWithQuery } from '../../../lib/hooks';
 import type { UseFxAStatusResult } from '../../../lib/hooks';
 import config from '../../../lib/config';
-import { Integration } from '../../../models';
 import {
-  clearChannelComplete,
+  getPairingChannelHashParams,
+  getPairingChannelParams,
+} from '../../../lib/pairing-channel-params';
+import { Integration, useFtlMsgResolver } from '../../../models';
+import {
   isChannelComplete,
   PairingSupplicantIntegration,
   SupplicantState,
@@ -39,6 +42,11 @@ const Supp = ({
   error: errorProp,
   fxaStatusResult,
 }: SuppProps) => {
+  const ftlMsgResolver = useFtlMsgResolver();
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'pair-failure-page-title',
+    'Device pairing failed'
+  );
   usePageViewEvent(viewName, REACT_ENTRYPOINT);
   const navigateWithQuery = useNavigateWithQuery();
   const [error, setError] = useState<string | undefined>(errorProp);
@@ -57,11 +65,13 @@ const Supp = ({
       return;
     }
 
-    // channel_id/key live in the URL hash so they're not sent to the server.
-    const hash = window.location.hash;
-    const hashParams = new URLSearchParams(hash.substring(1));
-    const channelId = hashParams.get('channel_id');
-    const channelKey = hashParams.get('channel_key');
+    // channel_id/key arrive in the URL hash so they're not sent to the server,
+    // and are lifted out of it at startup so the key cannot reach telemetry
+    // either — see lib/pairing-channel-params.
+    const { channelId, channelKey } = getPairingChannelParams() ?? {
+      channelId: null,
+      channelKey: null,
+    };
     const channelServerUri = config.pairing?.serverBaseUri;
 
     if (!channelServerUri || !channelId || !channelKey) {
@@ -78,7 +88,9 @@ const Supp = ({
     // authority encoded `v=2` into the fragment, FxA has v2 enabled, and this
     // browser reported over the web channel that it speaks v2. A supplicant
     // without the v2 commands belongs on the v1 flow, which it can complete.
-    const v2Channel = parsePairingHash(hash);
+    const v2Channel = parsePairingHash(
+      getPairingChannelHashParams()?.toString()
+    );
     const authorityWantsV2 =
       config.pairing?.version === 2 && v2Channel !== undefined;
 
@@ -94,22 +106,28 @@ const Supp = ({
     }
     const isV2 = protocolRef.current === 2;
 
+    // Firefox for Android reloads this URL after the OAuth login, sometimes
+    // more than once, and the channel server has consumed the channel by then,
+    // so the marker stays put.
     if (isChannelComplete(channelId)) {
       if (isV2) {
-        clearChannelComplete(channelId);
-        navigateWithQuery('/pair/supplicant/sync_success', {}, false);
+        // Replacing the entry keeps Back from landing here only to be sent
+        // forward again.
+        navigateWithQuery(
+          '/pair/supplicant/sync_success',
+          { replace: true },
+          false
+        );
         return;
       }
       const clientId = integration.getClientId();
       if (clientId) {
-        // We can now remove the flag, since we are about to navigate to the success page
-        clearChannelComplete(channelId);
         navigateWithQuery(`/oauth/success/${clientId}`);
         return;
       }
       // Without a clientId, fall through rather than build /oauth/success/.
-      // Don't clear the marker so isPostCompletionReconnect() can still
-      // suppress the consumed-channel close/error from the WS reconnect.
+      // isPostCompletionReconnect() still suppresses the consumed-channel
+      // close/error from the WS reconnect.
     }
 
     if (isV2) {
@@ -156,7 +174,7 @@ const Supp = ({
   ]);
 
   return error ? (
-    <AppLayout>
+    <AppLayout title={localizedPageTitle}>
       <Banner type="error" content={{ localizedHeading: error }} />
     </AppLayout>
   ) : (

@@ -313,17 +313,17 @@ module.exports = function (webpackEnv) {
         ? {
             cacheGroups: {
               presentation: {
-                test: /[\\/]node_modules[\\/]react|react-dom|@reach|@fluent[\\/]/,
+                test: /[\\/]node_modules[\\/](react|react-dom|scheduler|react-router|@fluent)[\\/]/,
                 name: 'presentation-chunk',
                 chunks: 'all',
               },
               utils: {
-                test: /[\\/]node_modules[\\/]moment|lodash|ua-parser-js[\\/]/,
+                test: /[\\/]node_modules[\\/](moment|ua-parser-js)[\\/]/,
                 name: 'utils-chunk',
                 chunks: 'all',
               },
               observability: {
-                test: /([\\/]node_modules[\\/]@sentry.*[\\/])|([\\/]glean[\\/])/,
+                test: /[\\/]node_modules[\\/](@sentry|@sentry-internal|@mozilla[\\/]glean)[\\/]/,
                 name: 'observability-chunk',
                 chunks: 'all',
               },
@@ -386,11 +386,7 @@ module.exports = function (webpackEnv) {
       fallback: {
         fs: false,
         path: false,
-        buffer: require.resolve('buffer/'),
-        crypto: require.resolve('crypto-browserify'),
-        stream: require.resolve('stream-browserify'),
         'process/browser': require.resolve('process/browser'),
-        zlib: require.resolve('browserify-zlib'),
       },
     },
     module: {
@@ -714,6 +710,48 @@ module.exports = function (webpackEnv) {
                         tag.attributes.crossorigin = 'anonymous';
                       }
                     });
+                  }
+                );
+              }
+            );
+          }
+        })(),
+      // Start the Index route chunks with the entry JS, not after l10n loads
+      isEnvProduction &&
+        new (class {
+          apply(compiler) {
+            compiler.hooks.compilation.tap(
+              'RoutePreloadPlugin',
+              (compilation) => {
+                HtmlWebpackPlugin.getHooks(compilation).alterAssetTagGroups.tap(
+                  'RoutePreloadPlugin',
+                  (data) => {
+                    const group = compilation.namedChunkGroups.get('Index');
+                    if (!group) {
+                      throw new Error(
+                        'RoutePreloadPlugin: chunk group "Index" not found'
+                      );
+                    }
+                    group.chunks
+                      .filter((chunk) => !chunk.canBeInitial())
+                      .forEach((chunk) => {
+                        chunk.files.forEach((file) => {
+                          if (file.endsWith('.js')) {
+                            // No crossorigin, to match the runtime's chunk requests
+                            data.headTags.push({
+                              tagName: 'link',
+                              voidTag: true,
+                              attributes: {
+                                rel: 'preload',
+                                as: 'script',
+                                href:
+                                  compilation.outputOptions.publicPath + file,
+                                fetchpriority: 'low',
+                              },
+                            });
+                          }
+                        });
+                      });
                   }
                 );
               }

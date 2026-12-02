@@ -12,14 +12,20 @@ import {
   sameCredentialId,
   type NewPasskeyWrapData,
 } from '@fxa/accounts/passkey';
-import { AppError } from '@fxa/accounts/errors';
-import { AuthRequest } from '../types';
+import { AppError, ERRNO } from '@fxa/accounts/errors';
+import { AuthRequest, SessionTokenAuthCredential } from '../types';
+import { hasPasswordReauth } from '../tokens/session-reauth';
 import { ConfigType } from '../../config';
 import { isPasskeyPasswordlessSyncEnabled } from '../passkey-utils';
 import { recordSecurityEvent } from './utils/security-event';
-import type { SecurityEventNames } from 'fxa-shared/db/models/auth/security-event';
+import type { SecurityEventNames } from '@fxa/shared/db/mysql/legacy/models/auth/security-event';
 import { reportSentryError } from '../sentry';
-import { base64urlCredentialId, base64urlString } from './passkeys';
+import type { GleanMetricsType } from '../metrics/glean';
+import {
+  base64urlCredentialId,
+  base64urlString,
+  PASSKEY_WRAPS_SCOPE,
+} from './passkeys';
 import type { Customs, DB } from './passkeys';
 import PASSKEYS_API_DOCS from '../../docs/swagger/passkeys-api';
 
@@ -69,7 +75,8 @@ export class PasskeyWrapsHandler {
   constructor(
     private readonly service: PasskeyService,
     private readonly db: DB,
-    private readonly customs: Customs
+    private readonly customs: Customs,
+    private readonly glean: GleanMetricsType
   ) {}
 
   /**
@@ -78,16 +85,19 @@ export class PasskeyWrapsHandler {
    * Creates the wrap for a credential that has none. A stale wrap is resolved
    * by deleting the wrap, leaving the passkey registered.
    *
-   * Requires an `mfa:passkey` token bound to the credential being written.
+   * Requires an `mfa:passkey:wraps` token bound to the credential being
+   * written, on a session that has verified the password since it was
+   * created. The sealed `kB` is stored unread, so that reauth is the only
+   * proof the caller could have derived it.
    *
    * @returns `{ created: boolean }` — false when an identical wrap was already
    *   stored.
    */
   async createPasskeyWrap(request: AuthRequest) {
-    const { uid, cid } = request.auth.credentials as {
-      uid: string;
+    const session = request.auth.credentials as SessionTokenAuthCredential & {
       cid?: string;
     };
+    const { uid, cid } = session;
     const payload = request.payload as WrapPayload;
     const { credentialId } = payload;
 
@@ -104,7 +114,12 @@ export class PasskeyWrapsHandler {
       throw AppError.invalidMfaToken();
     }
 
-    let result: 'created' | 'unchanged';
+    if (!hasPasswordReauth(session)) {
+      await this.recordEvent(request, 'account.passkey.wrap_creation_failure');
+      throw AppError.passwordReauthRequired();
+    }
+
+    let result: Awaited<ReturnType<PasskeyService['storePasskeyWrap']>>;
     try {
       result = await this.service.storePasskeyWrap(
         uid,
@@ -134,7 +149,16 @@ export class PasskeyWrapsHandler {
     // Guarded like the failure path: the row is already committed, so a failed
     // audit write must not turn a stored wrap into a 500 the client retries —
     // the retry answers `created: false` and the event is never emitted at all.
+    if (result === 'invalidated') {
+      // A concurrent identical request inserted the row and records its creation.
+      await this.recordEvent(request, 'account.passkey.wrap_invalidated');
+      return { created: false };
+    }
+    if (result === 'replaced') {
+      await this.recordEvent(request, 'account.passkey.wrap_invalidated');
+    }
     await this.recordEvent(request, 'account.passkey.wrap_created');
+    this.glean.passkey.wrapCreateSuccess(request);
 
     return { created: true };
   }
@@ -171,7 +195,7 @@ export class PasskeyWrapsHandler {
     );
 
     if (!isBoundTo(cid, credentialId)) {
-      await this.recordEvent(request, 'account.passkey.wrap_retrieval_failure');
+      await this.recordRetrievalFailure(request);
       throw AppError.invalidMfaToken();
     }
 
@@ -182,15 +206,20 @@ export class PasskeyWrapsHandler {
       wrap = await this.service.getPasskeyWrap(uid, credentialId);
     } catch (err) {
       await this.recordEvent(request, 'account.passkey.wrap_retrieval_failure');
+      // A passkey that never opted in has no wrap; that is not a Glean error.
+      if (err?.errno !== ERRNO.PASSKEY_WRAP_NOT_FOUND) {
+        this.glean.passkey.wrapRetrieveError(request);
+      }
       throw err;
     }
 
     if (isWrapStale(wrap.createdAt, account.keysChangedAt)) {
-      await this.recordEvent(request, 'account.passkey.wrap_retrieval_failure');
+      await this.recordRetrievalFailure(request);
       throw AppError.passkeyWrapStale();
     }
 
     await this.recordEvent(request, 'account.passkey.wrap_retrieved');
+    this.glean.passkey.wrapRetrieveSuccess(request);
 
     return {
       ...encodePasskeyWrapEnvelope(wrap),
@@ -204,7 +233,7 @@ export class PasskeyWrapsHandler {
    * Deliberately not bound to the asserted credential, unlike the read and the
    * write. Those complete a ceremony with the credential in hand, while a
    * delete is a management action settings must be able to take from any
-   * `mfa:passkey` token. `PasskeyService` scopes it to the account.
+   * `mfa:passkey:wraps` token. `PasskeyService` scopes it to the account.
    */
   async deletePasskeyWrap(request: AuthRequest) {
     const { uid } = request.auth.credentials as { uid: string };
@@ -241,6 +270,11 @@ export class PasskeyWrapsHandler {
     return { deleted: true };
   }
 
+  private async recordRetrievalFailure(request: AuthRequest) {
+    await this.recordEvent(request, 'account.passkey.wrap_retrieval_failure');
+    this.glean.passkey.wrapRetrieveError(request);
+  }
+
   /**
    * Records a security event without letting its failure escape.
    *
@@ -269,7 +303,8 @@ export const passkeyWrapsRoutes = (
   customs: Customs,
   db: DB,
   config: ConfigType,
-  log: any
+  log: any,
+  glean: GleanMetricsType
 ) => {
   const passwordlessSyncEnabledCheck = () =>
     isPasskeyPasswordlessSyncEnabled(config);
@@ -282,7 +317,8 @@ export const passkeyWrapsRoutes = (
   const handler = new PasskeyWrapsHandler(
     Container.get(PasskeyService),
     db,
-    customs
+    customs,
+    glean
   );
 
   return [
@@ -294,7 +330,7 @@ export const passkeyWrapsRoutes = (
         pre: [{ method: passwordlessSyncEnabledCheck }],
         auth: {
           strategy: 'mfa',
-          scope: ['mfa:passkey'],
+          scope: [`mfa:${PASSKEY_WRAPS_SCOPE}`],
           payload: false,
         },
         validate: {
@@ -322,7 +358,7 @@ export const passkeyWrapsRoutes = (
         pre: [{ method: passwordlessSyncEnabledCheck }],
         auth: {
           strategy: 'mfa',
-          scope: ['mfa:passkey'],
+          scope: [`mfa:${PASSKEY_WRAPS_SCOPE}`],
           payload: false,
         },
         validate: {
@@ -350,7 +386,7 @@ export const passkeyWrapsRoutes = (
         pre: [{ method: passwordlessSyncEnabledCheck }],
         auth: {
           strategy: 'mfa',
-          scope: ['mfa:passkey'],
+          scope: [`mfa:${PASSKEY_WRAPS_SCOPE}`],
           payload: false,
         },
         validate: {

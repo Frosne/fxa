@@ -21,6 +21,8 @@ const {
 } = require('@fxa/accounts/recovery-phone');
 const { BackupCodeManager } = require('@fxa/accounts/two-factor');
 const { recordSecurityEvent } = require('./utils/security-event');
+const { claimOtpStep } = require('./utils/otp');
+const { markNewDeviceEmailSent } = require('./utils/new-device-email-sent');
 const { FxaMailer } = require('../senders/fxa-mailer');
 const { FxaMailerFormat } = require('../senders/fxa-mailer-format');
 const { OAuthClientInfoServiceName } = require('../senders/oauth_client_info');
@@ -57,6 +59,18 @@ module.exports = (
   statsd
 ) => {
   const otpUtils = require('../../lib/routes/utils/otp').default(db, statsd);
+
+  // A valid code is accepted once per uid: the key outlives the whole window.
+  async function claimValidTotpCode(uid, { valid, counter }) {
+    return (
+      valid &&
+      claimOtpStep(
+        authServerCacheRedis,
+        `totp:used:${uid}:${counter}`,
+        config.step * (2 * config.window + 1)
+      )
+    );
+  }
 
   // Currently, QR codes are rendered with the highest possible
   // error correction, which should in theory allow clients to
@@ -99,7 +113,7 @@ module.exports = (
 
     await customs.checkAuthenticated(request, uid, email, 'totpCreate');
 
-    // the opposite of `/totp/create` this requires that the user already has
+    // the opposite of `/mfa/totp/create` this requires that the user already has
     // a verified TOTP token to be replaced.
     const hasEnabledToken = await otpUtils.hasTotpToken({ uid });
     if (!hasEnabledToken) {
@@ -178,11 +192,9 @@ module.exports = (
     };
 
     // validate the incoming code
-    const { valid: isValidCode } = otpUtils.verifyOtpCode(
-      code,
-      newSharedSecret,
-      otpOptions,
-      'totp.verify'
+    const isValidCode = await claimValidTotpCode(
+      uid,
+      otpUtils.verifyOtpCode(code, newSharedSecret, otpOptions, 'totp.verify')
     );
 
     if (!isValidCode) {
@@ -363,11 +375,12 @@ module.exports = (
   const routes = [
     {
       method: 'POST',
-      path: '/totp/create',
+      path: '/mfa/totp/create',
       options: {
-        ...TOTP_DOCS.TOTP_CREATE_POST,
+        ...TOTP_DOCS.MFA_TOTP_CREATE_POST,
         auth: {
-          strategies: ['verifiedSessionTokenBearer', 'verifiedSessionToken'],
+          strategy: 'mfa',
+          scope: ['mfa:2fa'],
           payload: false,
         },
         validate: {
@@ -449,42 +462,12 @@ module.exports = (
     },
     {
       method: 'POST',
-      path: '/mfa/totp/create',
+      path: '/mfa/totp/setup/verify',
       options: {
-        ...TOTP_DOCS.MFA_TOTP_CREATE_POST,
+        ...TOTP_DOCS.MFA_TOTP_SETUP_VERIFY_POST,
         auth: {
           strategy: 'mfa',
           scope: ['mfa:2fa'],
-          payload: false,
-        },
-        validate: {
-          payload: isA.object({
-            metricsContext: METRICS_CONTEXT_SCHEMA,
-          }),
-        },
-        response: {
-          schema: isA.object({
-            qrCodeUrl: isA.string().required(),
-            secret: isA.string().required(),
-          }),
-        },
-      },
-      handler: async function (request) {
-        return routes
-          .find(
-            (route) =>
-              route.path === '/v1/totp/create' && route.method === 'POST'
-          )
-          .handler(request);
-      },
-    },
-    {
-      method: 'POST',
-      path: '/totp/setup/verify',
-      options: {
-        ...TOTP_DOCS.TOTP_SETUP_VERIFY_POST,
-        auth: {
-          strategies: ['verifiedSessionTokenBearer', 'verifiedSessionToken'],
           payload: false,
         },
         validate: {
@@ -529,12 +512,14 @@ module.exports = (
           window: config.window,
         };
 
-        const { valid: isValidCode, delta } = otpUtils.verifyOtpCode(
+        const result = otpUtils.verifyOtpCode(
           code,
           sharedSecret,
           otpOptions,
           'totp.setup.verify'
         );
+        const { delta } = result;
+        const isValidCode = await claimValidTotpCode(uid, result);
 
         if (!isValidCode) {
           glean.twoFactorAuth.setupInvalidCodeError(request, { uid });
@@ -581,9 +566,9 @@ module.exports = (
     },
     {
       method: 'POST',
-      path: '/mfa/totp/setup/verify',
+      path: '/mfa/totp/setup/complete',
       options: {
-        ...TOTP_DOCS.MFA_TOTP_SETUP_VERIFY_POST,
+        ...TOTP_DOCS.MFA_TOTP_SETUP_COMPLETE_POST,
         auth: {
           strategy: 'mfa',
           scope: ['mfa:2fa'],
@@ -591,41 +576,7 @@ module.exports = (
         },
         validate: {
           payload: isA.object({
-            code: isA
-              .string()
-              .max(32)
-              .regex(validators.DIGITS)
-              .required()
-              .description(DESCRIPTION.codeTotp),
-            metricsContext: METRICS_CONTEXT_SCHEMA,
-          }),
-        },
-        response: {
-          schema: isA.object({
-            success: isA.boolean().required(),
-          }),
-        },
-      },
-      handler: async function (request) {
-        return routes
-          .find(
-            (route) =>
-              route.path === '/v1/totp/setup/verify' && route.method === 'POST'
-          )
-          .handler(request);
-      },
-    },
-    {
-      method: 'POST',
-      path: '/totp/setup/complete',
-      options: {
-        ...TOTP_DOCS.TOTP_SETUP_COMPLETE_POST,
-        auth: {
-          strategies: ['verifiedSessionTokenBearer', 'verifiedSessionToken'],
-          payload: false,
-        },
-        validate: {
-          payload: isA.object({
+            service: validators.service,
             metricsContext: METRICS_CONTEXT_SCHEMA,
           }),
         },
@@ -734,38 +685,6 @@ module.exports = (
     },
     {
       method: 'POST',
-      path: '/mfa/totp/setup/complete',
-      options: {
-        ...TOTP_DOCS.MFA_TOTP_SETUP_COMPLETE_POST,
-        auth: {
-          strategy: 'mfa',
-          scope: ['mfa:2fa'],
-          payload: false,
-        },
-        validate: {
-          payload: isA.object({
-            service: validators.service,
-            metricsContext: METRICS_CONTEXT_SCHEMA,
-          }),
-        },
-        response: {
-          schema: isA.object({
-            success: isA.boolean().required(),
-          }),
-        },
-      },
-      handler: async function (request) {
-        return routes
-          .find(
-            (route) =>
-              route.path === '/v1/totp/setup/complete' &&
-              route.method === 'POST'
-          )
-          .handler(request);
-      },
-    },
-    {
-      method: 'POST',
       path: '/mfa/totp/destroy',
       options: {
         ...TOTP_DOCS.MFA_TOTP_DESTROY_POST,
@@ -870,11 +789,14 @@ module.exports = (
             window: config.window,
           };
 
-          const { valid: isValidCode } = otpUtils.verifyOtpCode(
-            code,
-            sharedSecret,
-            otpOptions,
-            'totp.verify'
+          const isValidCode = await claimValidTotpCode(
+            passwordForgotToken.uid,
+            otpUtils.verifyOtpCode(
+              code,
+              sharedSecret,
+              otpOptions,
+              'totp.verify'
+            )
           );
 
           if (isValidCode) {
@@ -1040,11 +962,14 @@ module.exports = (
           window: config.window,
         };
 
-        const { valid: isValidCode } = otpUtils.verifyOtpCode(
-          code,
-          sharedSecret,
-          otpOptions,
-          'session.verify'
+        const isValidCode = await claimValidTotpCode(
+          uid,
+          otpUtils.verifyOtpCode(
+            code,
+            sharedSecret,
+            otpOptions,
+            'session.verify'
+          )
         );
 
         // This endpoint now only handles session/login verification using DB secret
@@ -1090,7 +1015,12 @@ module.exports = (
           });
 
           if (customs.v2Enabled()) {
-            await customs.check(request, email, 'verifyTotpCodeFailed');
+            await customs.checkAuthenticated(
+              request,
+              uid,
+              email,
+              'verifyTotpCodeFailed'
+            );
           }
         }
 
@@ -1106,7 +1036,7 @@ module.exports = (
           const service = request.payload.service || request.query.service;
 
           const clientInfo = await oauthClientInfoService.fetch(service);
-          return await fxaMailer.sendNewDeviceLoginEmail({
+          await fxaMailer.sendNewDeviceLoginEmail({
             ...FxaMailerFormat.account(account),
             ...FxaMailerFormat.device(request),
             ...FxaMailerFormat.localTime(request),
@@ -1116,6 +1046,11 @@ module.exports = (
             clientName: clientInfo.name,
             showBannerWarning: false,
           });
+          await markNewDeviceEmailSent(
+            authServerCacheRedis,
+            log,
+            sessionToken.id
+          );
         }
       },
     },

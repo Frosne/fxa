@@ -39,10 +39,10 @@ export const FlowRecoveryKeyDownload = ({
     >
       <div className="w-full flex flex-col">
         <ProgressBar currentStep={3} numberOfSteps={4} />
-        <RecoveryKeyImage />
+        <RecoveryKeyImage variant="confirm" />
 
         <FtlMsg id="flow-recovery-key-download-heading-v2">
-          <h2 className="font-bold text-xl">
+          <h2 className="font-heading text-xl">
             Account recovery key created — Download and store it now
           </h2>
         </FtlMsg>
@@ -55,6 +55,7 @@ export const FlowRecoveryKeyDownload = ({
         </FtlMsg>
         <RecoveryKeySetupDownload
           {...{ recoveryKeyValue, email, navigateForward, viewName }}
+          flow="settings"
         />
       </div>
     </FlowContainer>

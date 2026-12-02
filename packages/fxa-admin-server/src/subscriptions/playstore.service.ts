@@ -4,9 +4,10 @@
 
 import { Firestore } from '@google-cloud/firestore';
 import { Inject, Injectable } from '@nestjs/common';
+import { StatsD } from 'hot-shots';
 import { ConfigService } from '@nestjs/config';
-import { PurchaseManager } from 'fxa-shared/payments/iap/google-play/purchase-manager';
-import { UserManager } from 'fxa-shared/payments/iap/google-play/user-manager';
+import { PurchaseManager } from '@fxa/accounts/subscriptions-legacy/payments/iap/google-play/purchase-manager';
+import { UserManager } from '@fxa/accounts/subscriptions-legacy/payments/iap/google-play/user-manager';
 import { Auth, google } from 'googleapis';
 import { FirestoreService } from '../backend/firestore.service';
 import { MozLoggerService } from '@fxa/shared/mozlog';
@@ -19,7 +20,8 @@ export class PlayStorePurchaseManagerService extends PurchaseManager {
   constructor(
     configService: ConfigService,
     @Inject(FirestoreService) firestore: Firestore,
-    logger: MozLoggerService
+    logger: MozLoggerService,
+    @Inject('METRICS') metrics: StatsD
   ) {
     const prefix = `${configService.get('authFirestore.prefix')}iap-`;
     const purchasesDbRef = firestore.collection(`${prefix}play-purchases`);
@@ -41,7 +43,7 @@ export class PlayStorePurchaseManagerService extends PurchaseManager {
       auth: new Auth.JWT(authConfig),
     });
 
-    super(purchasesDbRef, playDeveloperApiClient, logger as any);
+    super(purchasesDbRef, playDeveloperApiClient, logger as any, metrics);
   }
 }
 

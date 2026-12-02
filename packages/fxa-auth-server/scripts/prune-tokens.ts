@@ -2,15 +2,17 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import program from 'commander';
-import { setupDatabase } from 'fxa-shared/db';
-import { BaseAuthModel } from 'fxa-shared/db/models/auth';
+import { program } from 'commander';
+import { setupDatabase } from '@fxa/shared/db/mysql/legacy';
+import { BaseAuthModel } from '@fxa/shared/db/mysql/legacy/models/auth';
 import { StatsD } from 'hot-shots';
 import * as Sentry from '@sentry/node';
-import { initSentry } from 'fxa-shared/sentry/node';
+import { initSentry } from '@fxa/shared/sentry-node';
 import moment from 'moment';
-import { SessionToken } from 'fxa-shared/db/models/auth/session-token';
-const { PruneTokens } = require('fxa-shared/db/models/auth');
+import { SessionToken } from '@fxa/shared/db/mysql/legacy/models/auth/session-token';
+import type { DeletedDevice } from '@fxa/shared/db/mysql/legacy/models/auth/prune-tokens';
+import { revokeDeviceRefreshToken } from '../lib/oauth/revoke-device-refresh-token';
+const { PruneTokens } = require('@fxa/shared/db/mysql/legacy/models/auth');
 const pckg = require('../package.json');
 
 // Max number anticipated redis session tokens
@@ -30,6 +32,33 @@ const statsd = new StatsD(config.statsd);
 const log = require('../lib/log')(config.log.level, 'prune-tokens', statsd);
 initSentry({ ...config, release: pckg.version }, log);
 
+/**
+ * limitSessions deletes device rows in SQL, so run the parts of the
+ * auth-server's device disconnect that other services depend on: revoke the
+ * device's refresh token and send device:delete.
+ */
+async function finishDeviceDisconnect(uid: string, device: DeletedDevice) {
+  if (device.refreshTokenId) {
+    const oauthDB = require('../lib/oauth/db');
+    await revokeDeviceRefreshToken(
+      { oauthDB, log },
+      uid,
+      device.refreshTokenId
+    );
+  }
+  // Wait for the SNS publish; the script calls process.exit() when done.
+  await new Promise<void>((resolve) => {
+    log
+      .notifyAttachedServices(
+        'device:delete',
+        {},
+        { uid, id: device.id, timestamp: Date.now() },
+        () => resolve()
+      )
+      .catch(() => resolve());
+  });
+}
+
 export async function init() {
   // Parse args
   const shouldPrintHelp =
@@ -44,7 +73,7 @@ export async function init() {
     .option(
       '--maxTokenAgeWindowSize <number>',
       'The number of tokens to consider when pruning. This applies specifically to session tokens and has a limiting effect on the query. Increasing value will pull in more tokens for deletion.',
-      100000
+      '100000'
     )
     .option(
       '--maxCodeAge <duration>',
@@ -59,22 +88,22 @@ export async function init() {
     .option(
       '--maxSessionsMaxAccounts <number>',
       'When maxSessions is greater than 0 this is the upper limit of accounts processed per run.',
-      100
+      '100'
     )
     .option(
       '--maxSessionsMaxDeletions <number>',
       'When maxSessions is greater than 0, this is the upper limit of tokens deleted per account before moving to the next account.',
-      100e3
+      '100000'
     )
     .option(
       '--maxSessionsBatchSize <number>',
       'When maxSessions is greater than 0, this value controls the number of deletions that are batched together at one time. e.g. A batch size of 1 would delete one token at a time.',
-      1e3
+      '1000'
     )
     .option(
       '--wait <number>',
       'Amount of time to sleep in milliseconds between batches (i.e. between deletions).',
-      5e3
+      '5000'
     )
     .on('--help', function () {
       console.log(`
@@ -89,25 +118,26 @@ Exit Codes:
   3 - error during pruning operation`);
     })
     .parse(process.argv);
+  const options = program.opts();
 
   if (shouldPrintHelp) {
     return;
   }
 
-  const tokenMaxAge = parseDuration(program.maxTokenAge);
-  const maxTokenAgeWindowSize = program.maxTokenAgeWindowSize;
-  const codeMaxAge = parseDuration(program.maxCodeAge);
-  const maxSessions = program.maxSessions;
-  const maxSessionsMaxAccounts = program.maxSessionsMaxAccounts;
-  const maxSessionsBatchSize = program.maxSessionsBatchSize;
-  const maxSessionsMaxDeletions = program.maxSessionsMaxDeletions;
-  const wait = program.wait;
+  const tokenMaxAge = parseDuration(options.maxTokenAge);
+  const maxTokenAgeWindowSize = options.maxTokenAgeWindowSize;
+  const codeMaxAge = parseDuration(options.maxCodeAge);
+  const maxSessions = options.maxSessions;
+  const maxSessionsMaxAccounts = options.maxSessionsMaxAccounts;
+  const maxSessionsBatchSize = options.maxSessionsBatchSize;
+  const maxSessionsMaxDeletions = options.maxSessionsMaxDeletions;
+  const wait = options.wait;
   const sleep = async () => new Promise((r) => setTimeout(r, wait));
 
   log.info('token pruning args', {
-    maxTokenAge: program.maxTokenAge,
+    maxTokenAge: options.maxTokenAge,
     maxTokenAgeWindowSize: maxTokenAgeWindowSize,
-    maxCodeAge: program.maxCodeAge,
+    maxCodeAge: options.maxCodeAge,
     maxSessions,
     maxSessionsMaxAccounts,
     maxSessionsBatchSize,
@@ -176,15 +206,25 @@ Exit Codes:
             maxSessionsBatchSize
           );
 
+          if (!result.outputs) {
+            throw new Error('limitSessions failed');
+          }
           const currentDeletions = result.outputs['@totalDeletions'];
-          log.info('limitSessions result', { currentDeletions });
+          log.info('limitSessions result', {
+            currentDeletions,
+            devicesDeleted: result.deletedDevices.length,
+          });
+
+          for (const device of result.deletedDevices) {
+            await finishDeviceDisconnect(account, device);
+          }
 
           // Keeping looping until all extraneous sessions been cleaned up
           if (currentDeletions <= 0) {
             break;
           }
 
-          deletions += result.outputs['@totalDeletions'];
+          deletions += currentDeletions;
 
           // Give process a break
           await sleep();

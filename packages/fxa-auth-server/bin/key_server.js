@@ -63,6 +63,7 @@ const {
 } = require('@fxa/accounts/recovery-phone');
 const {
   buildPasskeyConfig,
+  isPrfSigninConfigured,
   PasskeyService,
   PasskeyManager,
   PasskeyChallengeManager,
@@ -373,6 +374,21 @@ async function run(config) {
     log.error('startup.passkey.configInvalid', { err });
     process.exit(8);
   }
+  if (
+    passkeyConfig.enabled &&
+    config.passkeys.passwordlessSyncEnabled &&
+    !isPrfSigninConfigured(passkeyConfig)
+  ) {
+    // The wrap routes refuse every call until this is fixed; never log the salt.
+    log.warn('startup.passkey.passwordlessSyncMisconfigured', {
+      hasSalt: !!passkeyConfig.prfSalt,
+      requestPrfAtAuthentication: passkeyConfig.requestPrfAtAuthentication,
+    });
+    Sentry.captureMessage(
+      'Passwordless Sync is on but PRF sign-in is not configured',
+      'warning'
+    );
+  }
   const passkeyManager = new PasskeyManager(
     accountDatabase,
     passkeyConfig,
@@ -495,10 +511,9 @@ async function run(config) {
     config.domain
   );
   const Password = require('../lib/crypto/password')(log, config);
-  const customs = new Customs(config.customsUrl, log, error, statsd, rateLimit);
-  const zendeskClient = require('../lib/zendesk-client').createZendeskClient(
-    config
-  );
+  const customs = new Customs(log, error, statsd, rateLimit);
+  const { ZendeskClientProvider } = require('../lib/zendesk-client');
+  const zendeskClientProvider = new ZendeskClientProvider(config);
 
   const oauthClientInfo = require('../lib/senders/oauth_client_info');
   const { OAuthClientInfoServiceName } = oauthClientInfo;
@@ -516,7 +531,7 @@ async function run(config) {
     Password,
     config,
     customs,
-    zendeskClient,
+    zendeskClientProvider,
     statsd,
     profile,
     stripeHelper,

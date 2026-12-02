@@ -3,9 +3,13 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import React from 'react';
-import { ReactComponent as BackArrow } from './back-arrow.svg';
+import { ReactComponent as BackArrowLegacy } from './back-arrow.svg';
 import { useFtlMsgResolver } from '../../models';
 import { getTextColorClassName } from 'fxa-react/lib/calculate-contrast';
+import { ReactComponent as Back } from '../Icons/nova/back.min.svg';
+import { withNova } from '../../lib/nova';
+
+const BackArrow = withNova(BackArrowLegacy, Back);
 
 interface ButtonBackProps {
   onClick?: (event: React.MouseEvent<HTMLButtonElement, MouseEvent>) => void;
@@ -61,7 +65,7 @@ const ButtonBack = ({
       data-testid={dataTestId}
       title={localizedButtonTitle}
       aria-label={localizedButtonAriaLabel}
-      className={`me-4 tablet:me-0 p-2 tablet:absolute tablet:-start-24 rounded focus-visible-default text-grey-400 dark:text-grey-200 ${getTabletArrowColor()}`}
+      className={`me-4 tablet:me-0 p-2 tablet:absolute tablet:-start-24 rounded nova:rounded-full focus-visible-default text-grey-400 dark:text-grey-200 ${getTabletArrowColor()}`}
     >
       <BackArrow className="w-6 h-auto rtl:transform rtl:-scale-x-100" />
     </button>

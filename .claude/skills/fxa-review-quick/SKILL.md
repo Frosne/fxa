@@ -9,9 +9,24 @@ context: fork
 
 # FXA Quick Review
 
-Review the most recent commit (or the commit specified in `$ARGUMENTS`) in a single pass, using FXA-specific knowledge.
+Review the most recent commit (or the commit specified in `$ARGUMENTS`) in a single pass, using FXA-specific knowledge. With no argument and uncommitted changes, review those changes instead.
 
-## Step 1: Get Commit Info
+## Step 1: Get the Changes
+
+With no argument and a dirty working tree, review the uncommitted work against the merge base. `HEAD` does not contain it:
+
+```bash
+if [ -z "$ARGUMENTS" ] && [ -n "$(git status --porcelain)" ]; then
+  BASE="$(git merge-base HEAD origin/main)"
+  git diff --stat "$BASE"
+  git diff "$BASE"
+  git status --short | grep '^??'
+fi
+```
+
+Read every untracked (`??`) file. A diff does not show it.
+
+Otherwise, review the commit:
 
 ```bash
 COMMIT_REF="${ARGUMENTS:-HEAD}"
@@ -69,7 +84,7 @@ Apply the FXA testing rules in `.claude/rules/testing/base.md` and (for `*.test.
 - `jest.clearAllMocks()` in `beforeEach` — redundant only when the package's `jest.config.*` sets `clearMocks: true` (currently `fxa-auth-server` and `fxa-profile-server`); do not flag in other packages without checking their config
 - `mockClear`/`mockReset`/`jest.clearAllMocks`/`jest.resetAllMocks` called **inside** an `it()` body — band-aid for state leakage from prior tests or shared setup; fix the isolation instead
 - `proxyquire` in new test code — should use `jest.mock()`
-- New Mocha tests in `test/local/` or `test/remote/` — new tests must be Jest
+- New Mocha tests — new tests must be Jest
 - Over-mocked tests that only test mock wiring; mocking internal helpers in the same package instead of at system boundaries
 - Tautological mocks: mock returns `X`, assertion checks for `X`, no real logic in between
 - Untyped mocks where the real interface is available — typed mocks (`jest.Mocked<T>`) catch contract drift
@@ -86,7 +101,10 @@ Apply the FXA testing rules in `.claude/rules/testing/base.md` and (for `*.test.
 **5. Database Migrations**
 - Edits to existing published migration files — CRITICAL, never allowed
 - New migration without corresponding rollback file
-- Verify test DB patches are aligned with current test DB state (`/fxa-shared/test/db/models/**/*.sql`)
+- Rollback safety: the migration must work with the release currently in production, because migrations will apply before the code deploys and stay if that code is rolled back. Drops, renames, type changes, new `NOT NULL` columns without a default, and changes to stored procedures still in use need an expand → contract split. Also flag new code that writes data the production release can't read, such as a new enum value. HIGH unless the PR says why it can't be backward compatible and gives a recovery plan. Details: `.claude/rules/db-migrations.md`.
+- Separate PR: a migration bundled with the code that uses it is MEDIUM, unless the PR says why they must ship together.
+- Contract steps: when a migration drops a column, table, or procedure, confirm the code that stopped using it is in an earlier release train tag, not just on `main` (check in `.claude/rules/db-migrations.md`). HIGH if it isn't. If you can't confirm it, say so in the findings.
+- Verify test DB patches are aligned with current test DB state (`libs/shared/db/mysql/legacy/src/lib/testing/models/**/*.sql`)
 - `DELETE`/`UPDATE` without `WHERE` clause
 - `ALTER TABLE` on large tables without online DDL consideration
 - Index changes bundled with schema changes — should be separate migrations
@@ -96,7 +114,6 @@ Apply the FXA testing rules in `.claude/rules/testing/base.md` and (for `*.test.
 - Mocha → Jest (no new Mocha tests)
 - `proxyquire` → `jest.mock()`
 - Callbacks → `async/await`
-- `fxa-shared` → `libs/*` (migration in progress, check both locations for existing code before adding new)
 
 **7. AI Slop Detection**
 - Overly verbose or obvious comments that describe what the code does, not why

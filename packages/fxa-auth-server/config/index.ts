@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 import convict from 'convict';
 import fs from 'fs';
-import { makeRedisConfig } from 'fxa-shared/db/config';
+import { makeRedisConfig } from '@fxa/shared/db/mysql/legacy/config';
 import { tracingConfig } from '@fxa/shared/otel';
 import { CloudTasksConvictConfigFactory } from '@fxa/shared/cloud-tasks';
 import path from 'path';
@@ -51,6 +51,14 @@ const convictConf = convict({
         env: 'AUTH_STRATEGIES__VERIFIED_SESSION_TOKEN__SKIP_AAL_CHECK_FOR_ROUTES',
         format: String,
       },
+    },
+  },
+  sessionTokenHandle: {
+    key: {
+      default: 'YOU MUST CHANGE ME',
+      doc: 'HMAC key used to derive the opaque session-token handles returned in place of raw sessionTokenIds on the attached-clients and sessions endpoints. A raw sessionTokenId is a bearer credential, so it must never be emitted.',
+      env: 'SESSION_TOKEN_HANDLE_KEY',
+      format: String,
     },
   },
   // TODO: Remove this after we have synchronized login records to Firestore
@@ -158,7 +166,10 @@ const convictConf = convict({
   geodb: {
     dbPath: {
       doc: 'Path to the maxmind database file',
-      default: require.resolve('fxa-geodb/db/cities-db.mmdb'),
+      default: path.resolve(
+        __dirname,
+        '../../../libs/shared/geodb/db/cities-db.mmdb'
+      ),
       env: 'GEODB_DBPATH',
       format: String,
     },
@@ -389,18 +400,6 @@ const convictConf = convict({
       default: 9000,
       format: 'port',
       env: 'PORT',
-    },
-  },
-  customsUrl: {
-    doc: "fraud / abuse server url; set to the string 'none' to disable",
-    default: 'http://localhost:7000',
-    env: 'CUSTOMS_SERVER_URL',
-  },
-  customsClient: {
-    timeoutMs: {
-      doc: 'Request timeout in milliseconds for calls to the customs server',
-      default: 30000,
-      env: 'CUSTOMS_TIMEOUT_MS',
     },
   },
   contentServer: {
@@ -1163,12 +1162,6 @@ const convictConf = convict({
       env: 'SUBSCRIPTIONS_UNSUPPORTED_LOCATIONS',
       format: Array,
     },
-    billingPriceInfoFeature: {
-      doc: 'Display price info along with billing and subscription info in /billings-and-subscriptions api',
-      format: Boolean,
-      env: 'SUBSCRIPTIONS_BILLING_PRICE_INFO_FEATURE',
-      default: false,
-    },
     freeAccessProgramJournal: {
       collectionName: {
         doc: 'Firestore collection holding the free-access-program reconciler journal.',
@@ -1183,6 +1176,12 @@ const convictConf = convict({
         format: Boolean,
         env: 'FREE_ACCESS_PROGRAM_ENABLED',
         default: false,
+      },
+      lookupTimeoutMs: {
+        doc: 'Maximum time a subscription capability lookup waits for Free Access Program capabilities before returning without them',
+        format: 'nat',
+        env: 'FREE_ACCESS_PROGRAM_LOOKUP_TIMEOUT_MS',
+        default: 1000,
       },
     },
   },
@@ -1334,12 +1333,6 @@ const convictConf = convict({
         env: 'CLIENT_MANAGEMENT_ENABLED',
       },
     },
-    clientIdToServiceNames: {
-      doc: 'Mappings from client id to service name: { "id1": "name-1", "id2": "name-2" }',
-      default: {},
-      format: 'Object',
-      env: 'OAUTH_CLIENT_IDS',
-    },
     disabledClients: {
       doc: 'Comma-separated list of client ids for which service should be temporarily refused',
       env: 'OAUTH_CLIENTS_DISABLED',
@@ -1410,7 +1403,7 @@ const convictConf = convict({
         // Warning: here be dragons. 365 minutes is 6 hours plus 5 minutes.
         // This value is intended to be just slightly larger than the constant
         // that determines if a JWT is stored in the database or not,
-        // SHORT_ACCESS_TTL_TOKEN_IN_MS (found in fxa-shared/oauth/constants), currently
+        // SHORT_ACCESS_TTL_TOKEN_IN_MS (found in @fxa/accounts/oauth), currently
         // 6 hours. We want to keep this FXA_EXPIRATION_ACCESS_TOKEN default
         // value greater than 6 hours, because tokens not backed by the
         // database are validated slightly differently (see lib/oauth/token).
@@ -1479,22 +1472,6 @@ const convictConf = convict({
         env: 'OAUTH_DESKTOP_VPN_DAU_FIX_CACHE_TTL',
       },
     },
-    accountAuthorizations: {
-      // Shadow-table migration of accountAuthorizations scope -> scopeId FK
-      // (FXA-14169). Both flags default off; nothing changes on deploy.
-      dualWriteV2: {
-        doc: 'Write each consent row to both accountAuthorizations (v1) and accountAuthorizations_v2 (scopeId FK). Enable only after deploy and after the scopes table is seeded/verified.',
-        format: Boolean,
-        default: false,
-        env: 'OAUTH_ACCOUNT_AUTHORIZATIONS_DUAL_WRITE_V2',
-      },
-      readV2: {
-        doc: 'Read consent from accountAuthorizations_v2 first, falling back to v1. Enable only after the v1 -> v2 backfill is complete and verified (zero unresolved scopes).',
-        format: Boolean,
-        default: false,
-        env: 'OAUTH_ACCOUNT_AUTHORIZATIONS_READ_V2',
-      },
-    },
     tokenExchange: {
       allowedClientIds: {
         doc: 'Client IDs allowed to perform token exchange (only Firefox mobile clients as of FXA-12925)',
@@ -1524,6 +1501,7 @@ const convictConf = convict({
           relay: 'https://identity.mozilla.com/apps/relay',
           smartwindow: 'https://identity.mozilla.com/apps/smartwindow',
           vpn: 'https://identity.mozilla.com/apps/vpn',
+          monitor: 'https://identity.mozilla.com/apps/monitor',
         },
         env: 'OAUTH_EXCHANGE_SERVICE_SCOPES',
       },
@@ -1560,6 +1538,7 @@ const convictConf = convict({
             '9ebfe2c2f9ea3c58',
           ],
           smartwindow: ['5882386c6d801776'],
+          monitor: ['5882386c6d801776', '946bfd23df91404c', '802d56ef2a9af9fa'],
           sync: [
             '5882386c6d801776',
             '1b1a3e44c54fbb58',
@@ -1569,6 +1548,15 @@ const convictConf = convict({
           ],
         },
         env: 'OAUTH_EXCHANGE_ALLOWED_CLIENTS_FOR_SERVICE',
+      },
+      serviceForClient: {
+        doc: "Bandaid (FXA-14724). OAuth client_id (hex) -> service for first-party clients that sign in without their service's canonical scope (Monitor web, the Mozilla VPN app); /oauth/authorization and the accountAuthorizations backfill attribute those sign-ins to the service. Entries for services missing from serviceScopes are ignored. Remove each entry once that client requests its canonical scope (FXA-14813).",
+        format: Object,
+        default: {
+          '802d56ef2a9af9fa': 'monitor',
+          e6eb0d1e856335fc: 'vpn',
+        },
+        env: 'OAUTH_EXCHANGE_SERVICE_FOR_CLIENT',
       },
     },
     authorization: {
@@ -1583,6 +1571,7 @@ const convictConf = convict({
             'profile:uid',
           ],
           vpn: ['https://identity.mozilla.com/apps/vpn', 'profile'],
+          monitor: ['https://identity.mozilla.com/apps/monitor', 'profile'],
         },
         env: 'OAUTH_AUTHORIZATION_SERVICE_SCOPES',
       },
@@ -1975,6 +1964,12 @@ const convictConf = convict({
       default: true,
       env: 'LASTACCESSTIME_UPDATES_ON_OAUTH_TOKEN_CREATION',
     },
+    minIntervalSeconds: {
+      doc: 'minimum seconds between lastAccessTime-only Redis writes for the same session token; 0 writes on every call',
+      format: 'nat',
+      default: 60,
+      env: 'LASTACCESSTIME_UPDATES_MIN_INTERVAL_SECONDS',
+    },
   },
   signinUnblock: {
     codeLength: {
@@ -2260,6 +2255,24 @@ const convictConf = convict({
       env: 'ZENDESK_TOKEN',
       format: String,
     },
+    useOAuth: {
+      doc: 'Authenticate to Zendesk with OAuth client credentials instead of username and API token',
+      default: false,
+      env: 'ZENDESK_USE_OAUTH',
+      format: Boolean,
+    },
+    oauthClientId: {
+      doc: 'Zendesk OAuth client identifier, used when zendesk.useOAuth is true',
+      default: '',
+      env: 'ZENDESK_OAUTH_CLIENT_ID',
+      format: String,
+    },
+    oauthClientSecret: {
+      doc: 'Zendesk OAuth client secret, used when zendesk.useOAuth is true',
+      default: '',
+      env: 'ZENDESK_OAUTH_CLIENT_SECRET',
+      format: String,
+    },
     subdomain: {
       doc: 'Zendesk subdomain for support interaction',
       default: 'mozilladev',
@@ -2412,6 +2425,14 @@ const convictConf = convict({
     doc: 'The url of the Firefox Sync tokenserver',
     env: 'SYNC_TOKENSERVER_URL',
     format: 'url',
+  },
+  syncDataDeletion: {
+    enabled: {
+      default: false,
+      doc: 'Enable POST /account/sync_data/destroy. Tokenserver only serves the delete when its fxa_delete_data_enabled setting is on.',
+      env: 'SYNC_DATA_DELETION__ENABLED',
+      format: Boolean,
+    },
   },
   support: {
     secretBearerToken: {
@@ -2991,7 +3012,14 @@ const convictConf = convict({
       env: 'MFA__ENABLED',
     },
     actions: {
-      default: ['test', '2fa', 'email', 'recovery_key', 'password', 'passkey'],
+      default: [
+        '2fa',
+        'email',
+        'recovery_key',
+        'password',
+        'passkey',
+        'sync_data',
+      ],
       doc: 'Actions protected by MFA',
       format: Array,
       env: 'MFA__ACTIONS',
@@ -3115,10 +3143,6 @@ convictConf.set(
   'smtp.verifyPrimaryEmailUrl',
   `${baseUri}/verify_primary_email`
 );
-convictConf.set(
-  'smtp.verifySecondaryEmailUrl',
-  `${baseUri}/verify_secondary_email`
-);
 convictConf.set('smtp.syncUrl', `${baseUri}/connect_another_device`);
 
 convictConf.set('isProduction', convictConf.get('env') === 'prod');
@@ -3204,14 +3228,29 @@ if (convictConf.get('oauthServer.openid.oldKeyFile')) {
 if (convictConf.get('isProduction')) {
   const SECRET_SETTINGS = [
     'metrics.flow_id_key',
+    'mfa.jwt.secretKey',
     'oauth.jwtSecretKeys',
     'oauth.secretKey',
     'profileServer.secretBearerToken',
+    'sessionTokenHandle.key',
   ];
   for (const key of SECRET_SETTINGS) {
     if (convictConf.get(key) === convictConf.default(key)) {
       throw new Error(`Config '${key}' must be set in production`);
     }
+  }
+}
+
+// Sole root of trust for every `strategy: 'mfa'` route. An HS256 key shorter
+// than its 256-bit MAC can be brute-forced offline from any captured token.
+// Stage is held to the same bar so a weak key fails there first.
+if (['prod', 'stage'].includes(convictConf.get('env'))) {
+  const MFA_JWT_KEY_MIN_BYTES = 32;
+  const mfaJwtKey = convictConf.get('mfa.jwt.secretKey');
+  if (Buffer.byteLength(mfaJwtKey, 'utf8') < MFA_JWT_KEY_MIN_BYTES) {
+    throw new Error(
+      `Config 'mfa.jwt.secretKey' must be at least ${MFA_JWT_KEY_MIN_BYTES} bytes in production and stage`
+    );
   }
 }
 
@@ -3223,6 +3262,17 @@ if (convictConf.get('env') !== 'dev') {
       throw new Error(`Config '${key}' may only be set when NODE_ENV=dev`);
     }
   }
+}
+
+// The emulator flag lets the cloud-tasks routes run without OIDC auth.
+// CI sets it with NODE_ENV=test, so only deployed environments are refused.
+if (
+  convictConf.get('cloudTasks.useLocalEmulator') &&
+  ['prod', 'stage'].includes(convictConf.get('env'))
+) {
+  throw new Error(
+    "Config 'cloudTasks.useLocalEmulator' must not be set in production or stage"
+  );
 }
 
 export type conf = typeof convictConf;

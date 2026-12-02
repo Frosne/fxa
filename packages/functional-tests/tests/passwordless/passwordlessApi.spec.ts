@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { expect, test } from '../../lib/fixtures/standard';
+import { enableTotpOnAccount } from '../../lib/pairing-helpers';
 import { getTotpCode } from '../../lib/totp';
 
 const SUPPORTED_SERVICE = 'smoketests';
@@ -36,6 +37,7 @@ async function getPasswordlessSession(
 
 test.describe('severity-2', () => {
   test.describe.configure({ mode: 'parallel' });
+
   test.describe('Passwordless API', () => {
     test.describe('POST /passwordless/send_code', () => {
       test('sends code to new email', async ({
@@ -264,13 +266,10 @@ test.describe('severity-2', () => {
         );
         const password = account?.password || '';
 
-        const { secret } = await target.authClient.createTotpToken(
-          sessionToken,
-          {}
+        const secret = await enableTotpOnAccount(
+          target.authClient,
+          await testAccountTracker.getMfaJwtForScope('2fa', sessionToken, email)
         );
-        const totpCode = await getTotpCode(secret);
-        await target.authClient.verifyTotpSetupCode(sessionToken, totpCode);
-        await target.authClient.completeTotpSetup(sessionToken);
 
         if (account) {
           account.secret = secret;
@@ -425,13 +424,10 @@ test.describe('severity-2', () => {
         );
         const password = account?.password || '';
 
-        const { secret } = await target.authClient.createTotpToken(
-          sessionToken,
-          {}
+        const secret = await enableTotpOnAccount(
+          target.authClient,
+          await testAccountTracker.getMfaJwtForScope('2fa', sessionToken, email)
         );
-        const totpCode = await getTotpCode(secret);
-        await target.authClient.verifyTotpSetupCode(sessionToken, totpCode);
-        await target.authClient.completeTotpSetup(sessionToken);
 
         if (account) {
           account.secret = secret;

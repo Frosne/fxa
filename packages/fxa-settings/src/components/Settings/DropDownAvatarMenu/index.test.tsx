@@ -16,11 +16,22 @@ import { SettingsContext } from '../../../models/contexts/SettingsContext';
 import firefox from '../../../lib/channels/firefox';
 import { PLACEHOLDER_IMAGE_URL } from '../../../pages/mocks';
 import { JwtTokenCache, MfaOtpRequestCache } from '../../../lib/cache';
+import GleanMetrics from '../../../lib/glean';
+import { flushGlean } from '../../../lib/glean/flush';
 
 jest.mock('../../../models/AlertBarInfo');
 jest.mock('fxa-settings/src/lib/metrics', () => ({
   logViewEvent: jest.fn(),
   settingsViewName: 'quuz',
+}));
+
+jest.mock('../../../lib/glean', () => ({
+  __esModule: true,
+  default: { accountPref: { signoutSuccess: jest.fn() } },
+}));
+
+jest.mock('../../../lib/glean/flush', () => ({
+  flushGlean: jest.fn(),
 }));
 
 jest.mock('../../../lib/cache', () => ({
@@ -164,6 +175,40 @@ describe('DropDownAvatarMenu', () => {
       );
     });
 
+    it('records signout_success and waits for the Glean flush before it redirects', async () => {
+      //@ts-ignore
+      delete window.location;
+      window.location = {
+        origin: 'https://accounts.example.com',
+        assign: jest.fn(),
+      } as unknown as Location;
+      let resolveFlush = () => {};
+      (flushGlean as jest.Mock).mockReturnValue(
+        new Promise<void>((resolve) => (resolveFlush = resolve))
+      );
+
+      renderWithLocalizationProvider(
+        <AppContext.Provider
+          value={mockAppContext({ account, session: mockSession() })}
+        >
+          <DropDownAvatarMenu />
+        </AppContext.Provider>
+      );
+
+      fireEvent.click(screen.getByTestId('drop-down-avatar-menu-toggle'));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('avatar-menu-sign-out'));
+      });
+      expect(GleanMetrics.accountPref.signoutSuccess).toHaveBeenCalledTimes(1);
+      expect(flushGlean).toHaveBeenCalledTimes(1);
+      expect(window.location.assign).not.toHaveBeenCalled();
+
+      await act(async () => resolveFlush());
+      expect(window.location.assign).toHaveBeenCalledWith(
+        'https://accounts.example.com'
+      );
+    });
+
     it('displays an error in the AlertBar', async () => {
       const context = mockAppContext({
         account,
@@ -183,6 +228,8 @@ describe('DropDownAvatarMenu', () => {
         fireEvent.click(screen.getByTestId('avatar-menu-sign-out'));
       });
       expect(settingsContext.alertBarInfo?.error).toHaveBeenCalledTimes(1);
+      expect(GleanMetrics.accountPref.signoutSuccess).not.toHaveBeenCalled();
+      expect(flushGlean).not.toHaveBeenCalled();
     });
   });
 
@@ -207,6 +254,82 @@ describe('DropDownAvatarMenu', () => {
         fireEvent.click(screen.getByTestId('avatar-menu-sign-out'));
       });
       expect(fxaLogoutSpy).toHaveBeenCalledWith({ uid: account.uid });
+    });
+  });
+
+  describe('browser session token', () => {
+    const uid = 'abc123';
+    const browserSessionToken = 'b0wser';
+    let requestSignedInUserSpy: jest.SpyInstance;
+    let fxaLogoutSpy: jest.SpyInstance;
+    let session: ReturnType<typeof mockSession>;
+    const originalLocation = window.location;
+
+    beforeEach(() => {
+      jest
+        .spyOn(navigator, 'userAgent', 'get')
+        .mockReturnValue('Mozilla/5.0 Firefox/140.0');
+      requestSignedInUserSpy = jest.spyOn(firefox, 'requestSignedInUser');
+      fxaLogoutSpy = jest.spyOn(firefox, 'fxaLogout');
+      session = mockSession();
+      //@ts-ignore
+      delete window.location;
+      window.location = { ...window.location, assign: jest.fn() };
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+      window.location = originalLocation;
+    });
+
+    async function signOut() {
+      renderWithLocalizationProvider(
+        <AppContext.Provider
+          value={mockAppContext({
+            account: { ...account, uid } as Account,
+            session,
+          })}
+        >
+          <DropDownAvatarMenu />
+        </AppContext.Provider>
+      );
+      fireEvent.click(screen.getByTestId('drop-down-avatar-menu-toggle'));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('avatar-menu-sign-out'));
+      });
+    }
+
+    it('is passed to session.destroy before fxaLogout when it differs from the stored token', async () => {
+      requestSignedInUserSpy.mockResolvedValue({
+        uid,
+        sessionToken: browserSessionToken,
+      });
+      await signOut();
+      expect(session.destroy).toHaveBeenCalledWith(browserSessionToken);
+      expect(
+        (session.destroy as jest.Mock).mock.invocationCallOrder[0]
+      ).toBeLessThan(fxaLogoutSpy.mock.invocationCallOrder[0]);
+    });
+
+    it.each([
+      ['another account', { uid: 'other', sessionToken: browserSessionToken }],
+      ['no reply', undefined],
+      ['no session token', { uid, sessionToken: undefined }],
+      ['the stored token', { uid, sessionToken: mockSession().token }],
+    ])(
+      'is not passed to session.destroy when the browser reports %s',
+      async (_, signedInUser) => {
+        requestSignedInUserSpy.mockResolvedValue(signedInUser);
+        await signOut();
+        expect(session.destroy).toHaveBeenCalledWith(undefined);
+        expect(fxaLogoutSpy).toHaveBeenCalledWith({ uid });
+      }
+    );
+
+    it('does not ask the browser outside Firefox', async () => {
+      jest.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Chrome');
+      await signOut();
+      expect(requestSignedInUserSpy).not.toHaveBeenCalled();
+      expect(session.destroy).toHaveBeenCalledWith(undefined);
     });
   });
 });

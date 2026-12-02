@@ -7,7 +7,7 @@ import {
   TestServerInstance,
 } from '../support/helpers/test-server';
 import crypto from 'crypto';
-import { uuidTransformer } from 'fxa-shared/db/transformers';
+import { uuidTransformer } from '@fxa/shared/db/mysql/legacy/transformers';
 import {
   Account,
   Device,
@@ -16,7 +16,7 @@ import {
   RecoveryPhones,
   SessionToken,
   TotpToken,
-} from 'fxa-shared/db/models/auth';
+} from '@fxa/shared/db/mysql/legacy/models/auth';
 
 const Client = require('../client')();
 const otplib = require('otplib');
@@ -333,7 +333,6 @@ describe('#integration - recovery phone - customs checks', () => {
         recoveryPhone: { enabled: true },
         securityHistory: { ipProfiling: { allowedRecency: 0 } },
         signinConfirmation: { skipForNewAccounts: { enabled: false } },
-        customsUrl: 'http://127.0.0.1:7000',
       },
     });
   }, 120000);

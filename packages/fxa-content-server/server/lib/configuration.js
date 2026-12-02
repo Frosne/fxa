@@ -8,23 +8,37 @@ const convict = require('convict');
 const fs = require('fs');
 const path = require('path');
 
+// Every content-server process (server, grunt, webpack) loads this file
+// first, so register the @fxa/* aliases here. They resolve to the compiled
+// libs in the repo root dist/.
+{
+  const root = path.resolve(__dirname, '../../../..');
+  const { paths } = require(
+    path.join(root, 'tsconfig.base.json')
+  ).compilerOptions;
+  require('tsconfig-paths').register({
+    baseUrl: root,
+    addMatchAll: false,
+    paths: Object.fromEntries(
+      Object.entries(paths).map(([alias, targets]) => [
+        alias,
+        targets.map((t) =>
+          t.replace(/^\.\/libs\//, './dist/libs/').replace(/\.tsx?$/, '.js')
+        ),
+      ])
+    ),
+  });
+}
+
 const versionInfo = require('./version');
 
-const { OAUTH_SCOPE_SUBSCRIPTIONS } = require('fxa-shared/oauth/constants');
-const DEFAULT_SUPPORTED_LANGUAGES = require('../../../../libs/shared/l10n/src/lib/supported-languages.json');
+const { OAUTH_SCOPE_SUBSCRIPTIONS } = require('@fxa/accounts/oauth');
 
 convict.addFormats(require('convict-format-with-moment'));
 convict.addFormats(require('convict-format-with-validator'));
-convict.addFormats(
-  require('fxa-shared/configuration/convict-format-allow-list').format
-);
+convict.addFormats(require('@fxa/shared/url-allow-list').format);
 
 const conf = (module.exports = convict({
-  allowed_iframe_contexts: {
-    default: [],
-    doc: 'DEPRECATED - context query parameters allowed to embed FxA within an IFRAME',
-    format: Array,
-  },
   allowed_metrics_flow_cors_origins: {
     default: [null],
     doc: 'Origins that are allowed to request the /metrics-flow endpoint',
@@ -57,15 +71,6 @@ const conf = (module.exports = convict({
       format: Boolean,
     },
   },
-  are_dist_resources: {
-    default: false,
-    doc: 'Check if the resources are under the /dist directory',
-    format: Boolean,
-  },
-  cachify_prefix: {
-    default: 'v',
-    doc: 'The prefix for cachify hashes in URLs',
-  },
   cert_path: {
     default: path.resolve(__dirname, '..', '..', 'cert.pem'),
     doc: 'The location of the SSL certificate in pem format',
@@ -91,14 +96,6 @@ const conf = (module.exports = convict({
     doc: 'location of the client ip address in the remote address chain',
     env: 'CLIENT_ADDRESS_DEPTH',
     format: Number,
-  },
-  coppa: {
-    enabled: {
-      default: true,
-      doc: 'Is the COPPA age check enabled?',
-      env: 'COPPA_ENABLED',
-      format: Boolean,
-    },
   },
   csp: {
     enabled: {
@@ -136,9 +133,45 @@ const conf = (module.exports = convict({
       format: Array,
     },
   },
-  disable_locale_check: {
-    default: false,
-    doc: 'Skip checking for gettext .mo files for supported locales',
+  waict: {
+    enabled: {
+      default: false,
+      doc: 'Send the "Integrity-Policy-WAICT-v1" header in report mode',
+      env: 'WAICT_ENABLED',
+      format: Boolean,
+    },
+    manifestPath: {
+      default: '/waict-manifest.json',
+      doc: 'URL path the WAICT integrity manifest is served from',
+      env: 'WAICT_MANIFEST_PATH',
+      format: String,
+    },
+    // Report mode does not block loading the resources
+    // Be careful while changing to 'enforce' mode
+    mode: {
+      default: 'report',
+      doc: 'Value of the WAICT header "mode" directive',
+      env: 'WAICT_MODE',
+      format: ['report'],
+    },
+    maxAge: {
+      default: 0,
+      doc: 'Value of the WAICT header "max-age" directive, in seconds',
+      env: 'WAICT_MAX_AGE',
+      format: 'nat',
+    },
+    blockedDestinations: {
+      default: ['script'],
+      doc: 'Fetch destinations the WAICT manifest is enforced against',
+      env: 'WAICT_BLOCKED_DESTINATIONS',
+      format: Array,
+    },
+    reportUri: {
+      default: '/_/waict-violation',
+      doc: 'Location reports for WAICT violations are sent to',
+      env: 'WAICT_REPORT_URI',
+      format: String,
+    },
   },
   disable_route_logging: {
     default: false,
@@ -155,69 +188,6 @@ const conf = (module.exports = convict({
     default: versionInfo.version,
   },
   featureFlags: {
-    enabled: {
-      default: true,
-      doc: 'Enable feature flagging',
-      env: 'FEATURE_FLAGS_ENABLED',
-      format: Boolean,
-    },
-    interval: {
-      default: '30 seconds',
-      doc: 'The refresh interval for feature-flagging',
-      env: 'FEATURE_FLAGS_INTERVAL',
-      format: 'duration',
-    },
-    redis: {
-      host: {
-        default: 'localhost',
-        doc: 'Redis host name or IP address',
-        env: 'FEATURE_FLAGS_REDIS_HOST',
-        format: String,
-      },
-      password: {
-        default: '',
-        doc: 'Redis password',
-        env: 'REDIS_PASSWORD',
-        sensitive: true,
-        format: String,
-      },
-      initialBackoff: {
-        default: '100 milliseconds',
-        doc: 'Initial backoff for feature-flagging Redis connection retries, increases exponentially with each attempt',
-        env: 'FEATURE_FLAGS_REDIS_TIMEOUT',
-        format: 'duration',
-      },
-      maxConnections: {
-        default: 1,
-        doc: 'Maximum connection count for feature-flagging Redis pool',
-        env: 'FEATURE_FLAGS_REDIS_MAX_CONNECTIONS',
-        format: 'nat',
-      },
-      maxPending: {
-        default: 10,
-        doc: 'Maximum waiting client count for feature-flagging Redis pool',
-        env: 'FEATURE_FLAGS_REDIS_MAX_PENDING',
-        format: 'nat',
-      },
-      minConnections: {
-        default: 1,
-        doc: 'Minimum connection count for feature-flagging Redis pool',
-        env: 'FEATURE_FLAGS_REDIS_MIN_CONNECTIONS',
-        format: 'nat',
-      },
-      port: {
-        default: 6379,
-        doc: 'Redis port',
-        env: 'FEATURE_FLAGS_REDIS_PORT',
-        format: 'port',
-      },
-      retryCount: {
-        default: 5,
-        doc: 'Retry limit for feature-flagging Redis connection attempts',
-        env: 'FEATURE_FLAGS_REDIS_RETRY_COUNT',
-        format: 'int',
-      },
-    },
     keyStretchV2: {
       default: true,
       doc: 'Enables V2 key stretching',
@@ -235,6 +205,12 @@ const conf = (module.exports = convict({
       doc: 'Enables the locale toggle in the footer',
       format: Boolean,
       env: 'FEATURE_FLAGS_SHOW_LOCALE_TOGGLE',
+    },
+    unifiedFooter: {
+      default: false,
+      doc: 'Enables the unified footer in fxa-settings',
+      format: Boolean,
+      env: 'FEATURE_FLAGS_UNIFIED_FOOTER',
     },
     paymentsNextSubscriptionManagement: {
       default: false,
@@ -272,6 +248,18 @@ const conf = (module.exports = convict({
       format: Boolean,
       env: 'PASSWORDLESS_SIGNUP_ENABLED',
     },
+    novaDesignSystem: {
+      default: false,
+      doc: 'Enables the Nova design-system refresh; sets data-theme="nova" on the settings shell',
+      format: Boolean,
+      env: 'FEATURE_FLAGS_NOVA_DESIGN_SYSTEM',
+    },
+    syncDataDeletionEnabled: {
+      default: false,
+      doc: 'Enables the "Synced data" row and delete Sync data flow in Settings. Needs the auth-server and tokenserver delete switches on too.',
+      format: Boolean,
+      env: 'FEATURE_FLAGS_SYNC_DATA_DELETION_ENABLED',
+    },
   },
   passkeys: {
     maxPerUser: {
@@ -304,53 +292,11 @@ const conf = (module.exports = convict({
     },
   },
   showReactApp: {
-    emailFirstRoutes: {
-      default: false,
-      doc: 'Enable users to visit the React version of "email first" routes',
-      format: Boolean,
-      env: 'REACT_CONVERSION_EMAIL_FIRST_ROUTES',
-    },
-    simpleRoutes: {
-      default: false,
-      doc: 'Enable users to visit the React version of "simple" routes',
-      format: Boolean,
-      env: 'REACT_CONVERSION_SIMPLE_ROUTES',
-    },
-    signUpRoutes: {
-      default: false,
-      doc: 'Enable users to visit the React version of "signup" routes',
-      format: Boolean,
-      env: 'REACT_CONVERSION_SIGNUP_ROUTES',
-    },
-    pairRoutes: {
-      default: false,
-      doc: 'Enable users to visit the React version of "pair" routes',
-      format: Boolean,
-      env: 'REACT_CONVERSION_PAIR_ROUTES',
-    },
-    postVerifyOtherRoutes: {
-      default: false,
-      doc: 'Enable users to visit the React version of any other "post verify" routes',
-      format: Boolean,
-      env: 'REACT_CONVERSION_POST_VERIFY_OTHER_ROUTES',
-    },
-    postVerifyCADViaQRRoutes: {
-      default: false,
-      doc: 'Enable users to visit the React version of "post verify CAD via QR code" routes',
-      format: Boolean,
-      env: 'REACT_CONVERSION_POST_VERIFY_CAD_VIA_QR_ROUTES',
-    },
     webChannelExampleRoutes: {
       default: false,
       doc: 'Enable users to visit the React version of "web channel example" routes',
       format: Boolean,
       env: 'REACT_CONVERSION_WEB_CHANNEL_EXAMPLE_ROUTES',
-    },
-    pocPairingRoutes: {
-      default: true,
-      doc: 'FXA-13863: Enable the throwaway deep-link pairing POC pages (poc_deep_link, poc_pair_init, poc_pair_start)',
-      format: Boolean,
-      env: 'REACT_CONVERSION_POC_PAIRING_ROUTES',
     },
     pair2Routes: {
       default: false,
@@ -517,7 +463,10 @@ const conf = (module.exports = convict({
   },
   geodb: {
     dbPath: {
-      default: path.resolve(__dirname, '../../../fxa-geodb/db/cities-db.mmdb'),
+      default: path.resolve(
+        __dirname,
+        '../../../../libs/shared/geodb/db/cities-db.mmdb'
+      ),
       doc: 'Path to maxmind database file',
       env: 'GEODB_DBPATH',
       format: String,
@@ -550,52 +499,6 @@ const conf = (module.exports = convict({
       default: undefined,
       format: 'port',
     },
-  },
-  i18n: {
-    debugLang: {
-      default: 'it-CH',
-      format: String,
-    },
-    defaultLang: {
-      default: 'en',
-      format: String,
-    },
-    fonts: {
-      unsupportedLanguages: {
-        default: [],
-        doc: 'DEPRECATED: These languages should use system fonts instead of Fira Sans',
-        format: Array,
-      },
-    },
-    localeSubdirSuffix: {
-      default: '',
-      doc: 'Enable alternative localized resources for Mozilla Online with private use subtag',
-      env: 'I18N_LOCALE_SUBDIR_SUFFIX',
-      format: ['', '_x_mococn'],
-    },
-    supportedLanguages: {
-      default: DEFAULT_SUPPORTED_LANGUAGES,
-      doc: 'List of languages this deployment should detect and display localized strings.',
-      env: 'I18N_SUPPORTED_LANGUAGES',
-      format: Array,
-    },
-    translationDirectory: {
-      default: path.resolve(__dirname, '../../app/i18n/'),
-      doc: 'The directory where per-locale .json files containing translations reside',
-      env: 'I18N_TRANSLATION_DIR',
-      format: String,
-    },
-    translationType: {
-      default: 'key-value-json',
-      doc: 'The file format used for the translations',
-      env: 'I18N_TRANSLATION_TYPE',
-      format: String,
-    },
-  },
-  jsResourcePath: {
-    default: 'bundle',
-    doc: 'The directory where the JavaScript resources are served from',
-    format: String,
   },
   key_path: {
     default: path.resolve(__dirname, '..', '..', 'key.pem'),
@@ -719,16 +622,6 @@ const conf = (module.exports = convict({
     subject_types_supported: ['public'],
     token_endpoint_auth_methods_supported: ['client_secret_post'],
   },
-  page_template_root: {
-    default: path.resolve(__dirname, '..', 'templates', 'pages'),
-    doc: 'The root path of server-rendered page templates',
-  },
-  page_template_subdirectory: {
-    default: 'dist',
-    doc: 'Subdirectory of page_template_root for server-rendered page templates',
-    env: 'PAGE_TEMPLATE_SUBDIRECTORY',
-    format: ['src', 'dist'],
-  },
   nimbus: {
     enabled: {
       default: false,
@@ -768,12 +661,6 @@ const conf = (module.exports = convict({
       env: 'PAIRING_IOS_URL_SCHEME',
       format: ['firefox', 'fennec', 'firefox-beta', 'firefox-internal'],
     },
-    ios_handoff: {
-      default: false,
-      doc: 'Whether a pairing QR scanned outside Firefox on iOS is handed off to the Firefox app. Disabled while Firefox iOS cannot finish a pairing it did not start, since the hand-off card is then only an extra step in front of /pair/unsupported.',
-      env: 'PAIRING_IOS_HANDOFF',
-      format: Boolean,
-    },
     clients: {
       default: [
         '3c49430b43dfba77', // Reference browser
@@ -794,6 +681,38 @@ const conf = (module.exports = convict({
       doc: 'The pairing flow version to use. 1 is the legacy content-server flow, 2 is the React "pair2" rewrite.',
       env: 'PAIRING_VERSION',
       format: Number,
+    },
+    totp_max_age_minutes: {
+      default: 5,
+      doc: 'How recently the browser must have verified a TOTP code for a 2FA account to start a pairing without entering one again.',
+      env: 'PAIRING_TOTP_MAX_AGE_MINUTES',
+      format: Number,
+    },
+    qr_timeout_minutes: {
+      default: 5,
+      doc: 'Minutes the v2 pairing QR page waits for a scan before it shows the timeout screen.',
+      env: 'PAIRING_QR_TIMEOUT_MINUTES',
+      format: Number,
+    },
+    v2_min_version: {
+      ios: {
+        default: undefined,
+        doc: 'Lowest Firefox iOS major version that takes the v2 flow when pairing.version is 2. Decided from the user agent, so the browser need not advertise pairingVersion 2 in fxa_status; unset defers to what the browser advertises. 0 enables every version. Setting it also lets a pairing QR scanned outside Firefox on iOS hand the pair URL itself to the Firefox app; unset, the hand-off opens /pair/supplicant/connect_hint instead.',
+        env: 'PAIRING_V2_MIN_VERSION_IOS',
+        format: Number,
+      },
+      android: {
+        default: undefined,
+        doc: 'Lowest Firefox Android major version allowed onto the v2 flow when pairing.version is 2. See pairing.v2_min_version.ios.',
+        env: 'PAIRING_V2_MIN_VERSION_ANDROID',
+        format: Number,
+      },
+      desktop: {
+        default: undefined,
+        doc: 'Lowest Firefox desktop major version allowed onto the v2 flow when pairing.version is 2. See pairing.v2_min_version.ios.',
+        env: 'PAIRING_V2_MIN_VERSION_DESKTOP',
+        format: Number,
+      },
     },
   },
   mobileStoreLinks: {
@@ -984,29 +903,11 @@ const conf = (module.exports = convict({
     format: Array,
     env: 'SERVICES_WITH_EMAIL_VERIFICATION',
   },
-  sourceMapType: {
-    default: 'source-map',
-    doc: 'Type of source maps created. See https://webpack.js.org/configuration/devtool/',
-    env: 'SOURCE_MAP_TYPE',
-    format: String,
-  },
-  webpackModeOverride: {
-    default: undefined,
-    doc: 'Tells webpack how to optimize build. See https://webpack.js.org/configuration/mode/',
-    env: 'WEBPACK_MODE_OVERRIDE',
-    format: String,
-  },
   rolloutRates: {
     keyStretchV2: {
       default: 0,
       doc: 'The rollout rate for key stretching changes. Valid values are from 0 to 1.0',
       env: 'ROLLOUT_KEY_STRETCH_V2',
-      format: Number,
-    },
-    generalizedReactApp: {
-      default: 0,
-      doc: 'The rollout rate for the generalized react app experiment. Valid values are from 0 to 1.0. Applies to react route groups that are enabled but not set to fullProdRollout',
-      env: 'ROLLOUT_GENERALIZED_REACT_APP',
       format: Number,
     },
   },
@@ -1129,32 +1030,12 @@ const conf = (module.exports = convict({
     },
   },
   sync_tokenserver_url: {
-    default: 'http://localhost:8000/token',
+    default: 'http://localhost:8000',
     doc: 'The url of the Firefox Sync tokenserver',
     env: 'SYNC_TOKENSERVER_URL',
     format: 'url',
   },
-  template_path: {
-    default: path.resolve(__dirname, '..', 'templates'),
-    doc: 'The location of server-rendered templates',
-  },
-  tests: {
-    coverage: {
-      excludeFiles: [
-        '/scripts/../tests/',
-        '/scripts/vendor/',
-        'require_config',
-      ],
-      globalThreshold: 90,
-      threshold: 50,
-    },
-  },
   use_https: false,
-  var_path: {
-    default: path.resolve(__dirname, '..', 'var'),
-    doc: 'The path where deployment specific resources will be sought (keys, etc), and logs will be kept.',
-    env: 'VAR_PATH',
-  },
   l10n: {
     baseUrl: {
       default: '/settings/static',
@@ -1170,10 +1051,6 @@ conf.set('process_type', path.basename(process.argv[1], '.js'));
 // Always send CSP headers in development mode
 if (conf.get('env') === 'development') {
   conf.set('csp.enabled', true);
-  // FXA-13863: enable the throwaway deep-link pairing POC pages locally so they
-  // are available for development/testing. They remain gated (default off) in
-  // stage/prod unless REACT_CONVERSION_POC_PAIRING_ROUTES is set.
-  conf.set('showReactApp.pocPairingRoutes', true);
   // Enable the in-progress React "pair2" pairing rewrite locally so it is
   // available for development/testing. It remains gated (default off) in
   // stage/prod unless REACT_CONVERSION_PAIR2_ROUTES is set.
@@ -1226,43 +1103,6 @@ if (conf.has('http_proxy.port')) {
   process.env.HTTP_PROXY_PORT = conf.get('http_proxy.port');
   process.env.HTTPS_PROXY_PORT = conf.get('http_proxy.port');
 }
-
-// Setup WebPack bundle path for production
-if (conf.get('env') === 'production') {
-  conf.set('jsResourcePath', `bundle-${versionInfo.commit}`);
-}
-
-// Ensure that supportedLanguages includes defaultLang.
-const defaultLang = conf.get('i18n.defaultLang');
-const supportedLanguages = conf.get('i18n.supportedLanguages');
-
-if (supportedLanguages.indexOf(defaultLang) === -1) {
-  throw new Error(
-    'Configuration error: defaultLang (' +
-      defaultLang +
-      ') is missing from supportedLanguages'
-  );
-}
-
-// Ensure that static resources have been generated for each languages in the supported language list
-// Static resources are generated for each language in the default supported languages list, at least until issue #1434 is fixed
-const staticallyGeneratedLanguages = conf.default('i18n.supportedLanguages');
-const missingLangs = [];
-supportedLanguages.forEach(function (l) {
-  if (staticallyGeneratedLanguages.indexOf(l) === -1) {
-    missingLangs.push(l);
-  }
-});
-if (missingLangs.length) {
-  throw new Error(
-    'Configuration error: (' +
-      missingLangs.join(', ') +
-      ') is missing from the default list of supportedLanguages'
-  );
-}
-
-const areDistResources = conf.get('static_directory') === 'dist';
-conf.set('are_dist_resources', areDistResources);
 
 // TODO: convict 6+ doesn't like the schema definition we've got
 // for `scopedKeys.validation`. It doesn't cause runtime problems

@@ -74,12 +74,16 @@ const FormChoice = ({
               htmlFor={choice.id}
             >
               {startAlignImage && <div>{choice.image}</div>}
-              <div className={startAlignImage ? 'ps-6' : 'pe-6'}>
-                <strong className="block mb-1 text-base">
+              <div
+                className={
+                  startAlignImage ? 'ps-6 nova:ps-4' : 'pe-6 nova:pe-4'
+                }
+              >
+                <strong className="block mb-1 text-base font-heading">
                   {choice.localizedChoiceTitle}
                 </strong>
                 {choice.localizedChoiceBadge && (
-                  <span className="h-6 px-2 py-1 mb-1 flex w-fit bg-blue-50 rounded items-center text-sm text-blue-900 font-semibold">
+                  <span className="h-6 px-2 py-1 mb-1 flex w-fit bg-information rounded items-center text-sm text-blue-900 nova:text-default font-semibold">
                     {choice.localizedChoiceBadge}
                   </span>
                 )}

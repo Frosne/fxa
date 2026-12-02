@@ -71,7 +71,7 @@ const SigninPasswordlessCode = ({
   setCurrentSplitLayout,
   isSignup = false,
   hasPasskey,
-  isSignedIntoFirefox = false,
+  hasBrowserAccount = false,
   resendCountdownSeconds = 0,
   useFxAStatusResult,
 }: SigninPasswordlessCodeProps) => {
@@ -155,8 +155,8 @@ const SigninPasswordlessCode = ({
     }
   }, [sendError, ftlMsgResolver]);
 
-  const isSignedIntoFirefoxDesktop =
-    isSignedIntoFirefox && integration.isFirefoxDesktopClient();
+  const hideAccountSwitchLink =
+    hasBrowserAccount && integration.isFirefoxDesktopClient();
 
   const localizedCustomCodeRequiredMessage = ftlMsgResolver.getMsg(
     'signin-passwordless-code-required-error',
@@ -413,6 +413,7 @@ const SigninPasswordlessCode = ({
                 redirect,
                 state,
                 scope,
+                services: integration.getWebChannelServices(),
               });
               const { error: navError } =
                 await handleNavigation(navigationOptions);
@@ -495,7 +496,7 @@ const SigninPasswordlessCode = ({
   const cmsInfo = integration?.getCmsInfo();
   //TODO: Signup/SigninPasswordlessCodePage to be added as part of FXA-13020
   const {
-    pageTitle: title,
+    pageTitle: cmsPageTitle,
     splitLayout,
     headline: cmsHeadline,
     description: cmsDescription,
@@ -505,6 +506,16 @@ const SigninPasswordlessCode = ({
     : cmsInfo?.SigninPasswordlessCodePage) ?? {};
   const additionalAccessibilityInfo =
     cmsInfo?.shared.additionalAccessibilityInfo;
+
+  const localizedPageTitle = isSignup
+    ? ftlMsgResolver.getMsg(
+        'signup-passwordless-code-page-title',
+        'Sign up with email code'
+      )
+    : ftlMsgResolver.getMsg(
+        'signin-passwordless-code-page-title',
+        'Sign in with email code'
+      );
 
   // Heading and instruction text vary based on signup vs signin
   const subHeadingText = isSignup
@@ -532,7 +543,8 @@ const SigninPasswordlessCode = ({
 
   return (
     <AppLayout
-      {...{ cmsInfo, title, splitLayout, setCurrentSplitLayout }}
+      {...{ cmsInfo, cmsPageTitle, splitLayout, setCurrentSplitLayout }}
+      title={localizedPageTitle}
       loading={passkey.isNavigating}
     >
       <CardHeader
@@ -584,7 +596,7 @@ const SigninPasswordlessCode = ({
             .
           </span>
         </FtlMsg>
-        {!isSignedIntoFirefoxDesktop && (
+        {!hideAccountSwitchLink && (
           <>
             {' '}
             <FtlMsg id="signin-passwordless-code-other-account-link">
@@ -628,7 +640,7 @@ const SigninPasswordlessCode = ({
         }}
       />
 
-      <div className="mt-6 text-grey-500 text-sm inline-flex gap-1">
+      <div className="mt-6 text-grey-500 nova:text-deemphasized text-sm inline-flex gap-1">
         <FtlMsg id="signin-passwordless-code-expired">
           <p>Code expired?</p>
         </FtlMsg>

@@ -4,7 +4,7 @@ Security takes **absolute precedence**. This repository handles Mozilla authenti
 
 ## 1) Scope & Writes
 
-- Operate strictly under `<FXA_REPO_ROOT>`; normalize paths; do not follow symlinks outside the repo.
+- Operate strictly under the repository root; normalize paths; do not follow symlinks outside the repo.
 - **Writes allowed** to working tree; always present a diff for review **before** any staging/commit.
 - Do not modify files adjacent to the requested change; mention issues found but do not fix them.
 - **Ask first** for any command (build/test/install, DB ops, git, services). Do **not** run `git add/commit/push/rebase` unless explicitly told to.
@@ -15,6 +15,7 @@ Security takes **absolute precedence**. This repository handles Mozilla authenti
 - **External network:** only with explicit approval to a trusted/documented endpoint.
 - **Pipelines & contracts:** flag breaking API/contract changes; do not alter CI/CD or git hooks without explicit, reviewed justification.
 - **Published DB migrations:** **NEVER edit** existing published migration files. Always add a new forward migration and a separate rollback.
+- **Migrations must survive a code rollback:** plan for migrations shipping before the code that needs them and not being reverted if that code is rolled back. Every migration must work with the release currently in production as well as the new one. Prefer a separate PR for the migration, apart from the code that uses it. Split breaking changes into expand → contract across releases. If that isn't possible, flag it in the PR. Details: `.claude/rules/db-migrations.md`.
 - **Workspace recommendations:** the repo deliberately ships no `.vscode/extensions.json`. Do not re-add one. Useful extensions are listed in `.vscode/README.md` so contributors install at their own discretion.
 
 ## 3) Do-not-touch paths (no read, no write)
@@ -78,7 +79,7 @@ _Note:_ This is a general overview and may vary per library/package. For authori
 
 Follow the commit message format defined in [CONTRIBUTING.md — Git Commit Guidelines](https://github.com/mozilla/fxa/blob/main/CONTRIBUTING.md#git-commit-guidelines) and the `~/.gitmessage` template configured globally.
 
-Key points: `type(scope): subject` format; imperative present tense subject; `Because:` / `This commit:` body sections; `Fixes #N` footer for issues.
+Key points: `type(scope): subject` format; imperative present tense subject; `Because:` / `This commit:` body sections; `Closes #FXA-<number>` footer for the Jira ticket.
 
 **Never add a `Co-Authored-By: Claude ...` trailer** to any commit message.
 
@@ -97,6 +98,7 @@ Every skill's name and description loads automatically — this section only cov
 
 - **Before merging:** `/fxa-review` for auth, payments, crypto, migrations, or multi-package changes; `/fxa-review-quick` otherwise. `/fxa-security-review` on top when the change touches auth, sessions, tokens, or payments.
 - **Filing a ticket:** `/fxa-jira-feature-description` or `/fxa-jira-bug-description`, even when the ask arrives mid-task.
+- **Filing a ticket for the ai-fixme agent:** `/fxa-ai-fixme-create-issue`. It resolves every open question with you before it files.
 - **Opening a PR:** `/fxa-pr-open`. It handles the template, the alignment pass against Jira, and the draft-only rule.
 - **Trying a branch without checking it out:** `/fxa-pr-debug`. Boots the branch's stack in CircleCI, tunnels it to `localhost`, and can run a throwaway Playwright check you describe.
 

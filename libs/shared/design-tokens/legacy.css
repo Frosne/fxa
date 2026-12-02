@@ -1,0 +1,157 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+
+/* Flag OFF (no data-theme="nova"): today's values. Unlayered, so it wins over
+ * @mozilla/lit-web-components' @layer acorn.tokens; the :not() stops matching under the flag. */
+:root:not([data-theme='nova']) {
+  --color-black: #000;
+  --color-white: #fff;
+  --color-grey-10: #fafafb;
+  --color-grey-50: #f0f0f4;
+  --color-grey-100: #e7e7e7;
+  --color-grey-200: #c2c2c2;
+  --color-grey-300: #9e9e9e;
+  --color-grey-400: #6d6d6e;
+  --color-grey-500: #5e5e72;
+  --color-grey-600: #32313c;
+  --color-grey-700: #15141a;
+  --color-grey-900: #0c0c0d;
+  --fxa-color-pink-50: #ffdef0;
+  --fxa-color-pink-100: #ffb4db;
+  --color-pink-200: #ff8ac5;
+  --color-pink-300: #ff6bba;
+  --color-pink-400: #ff4aa2;
+  --color-pink-500: #ff298a;
+  --color-pink-600: #e31587;
+  --color-pink-700: #c60084;
+  --color-pink-800: #7f145b;
+  --color-pink-900: #50134b;
+  --fxa-color-red-50: #ffdfe7;
+  --fxa-color-red-100: #ffbdc5;
+  --color-red-200: #ff9aa2;
+  --color-red-300: #ff848b;
+  --color-red-400: #ff6a75;
+  --color-red-500: #ff4f5e;
+  --color-red-600: #e22850;
+  --color-red-700: #c50042;
+  --color-red-800: #810220;
+  --color-red-900: #440306;
+  --fxa-color-yellow-50: #ffffcc;
+  --fxa-color-yellow-100: #ffff98;
+  --color-yellow-200: #ffea80;
+  --color-yellow-300: #ffd567;
+  --color-yellow-400: #ffbd4f;
+  --color-yellow-500: #ffa436;
+  --color-yellow-600: #e27f2e;
+  --color-yellow-700: #c45a27;
+  --color-yellow-800: #a7341f;
+  --color-yellow-900: #960e18;
+  --fxa-color-orange-50: #fff4de;
+  --fxa-color-orange-100: #ffd5b2;
+  --color-orange-200: #ffb587;
+  --color-orange-300: #ffa266;
+  --color-orange-400: #ff8a50;
+  --color-orange-500: #ff7139;
+  --color-orange-600: #e25920;
+  --color-orange-700: #cc3d00;
+  --color-orange-800: #9e280b;
+  --color-orange-900: #7c1504;
+  --fxa-color-blue-50: #aaf2ff;
+  --fxa-color-blue-100: #80ebff;
+  --color-blue-200: #00ddff;
+  --color-blue-300: #00b3f4;
+  --color-blue-400: #0090ed;
+  --color-blue-500: #0060df;
+  --color-blue-600: #0250bb;
+  --color-blue-700: #054096;
+  --color-blue-800: #073072;
+  --color-blue-900: #09204d;
+  --fxa-color-green-50: #e3fff3;
+  --fxa-color-green-100: #d1ffee;
+  --color-green-200: #b3ffe3;
+  --color-green-300: #88ffd1;
+  --color-green-400: #54ffbd;
+  --color-green-500: #3fe1b0;
+  --color-green-600: #3ad5b3;
+  --color-green-700: #1cc5a0;
+  --color-green-800: #00a49a;
+  --color-green-900: #00736c;
+  --fxa-color-violet-50: #f7e2ff;
+  --fxa-color-violet-100: #f6b8ff;
+  --color-violet-200: #f68fff;
+  --color-violet-300: #f770ff;
+  --color-violet-400: #d74cf0;
+  --color-violet-500: #b833e1;
+  --color-violet-600: #952bb9;
+  --color-violet-700: #722291;
+  --color-violet-800: #4e1a69;
+  --color-violet-900: #2b1141;
+  --fxa-color-purple-50: #e7dfff;
+  --fxa-color-purple-100: #d9bfff;
+  --color-purple-200: #cb9eff;
+  --color-purple-300: #c689ff;
+  --color-purple-400: #ab71ff;
+  --color-purple-500: #9059ff;
+  --color-purple-600: #7542e5;
+  --color-purple-700: #592acb;
+  --color-purple-800: #45278d;
+  --color-purple-900: #321c64;
+  /* Non-color tokens tailwind.js references, at today's Tailwind values. Needed
+   * because admin-panel loads this file without Acorn's tokens.css. Shadows map
+   * sm/DEFAULT/md/lg to levels 1-4. */
+  --space-xxsmall: 0.125rem;
+  --space-xsmall: 0.25rem;
+  --space-small: 0.5rem;
+  --space-medium: 0.75rem;
+  --space-large: 1rem;
+  --space-xlarge: 1.5rem;
+  --space-xxlarge: 2rem;
+  --border-radius-xsmall: 0.25rem;
+  --border-radius-small: 0.5rem;
+  --border-radius-medium: 0.75rem;
+  --border-radius-large: 1rem;
+  --border-radius-xlarge: 1.5rem;
+  --border-radius-circle: 9999px;
+  --font-weight: normal;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+  --font-weight-heading: 700;
+  --font-family:
+    system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen,
+    Ubuntu, Cantarell, 'Fira Sans', 'Droid Sans', 'Helvetica Neue', sans-serif;
+  --box-shadow-level-1: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  --box-shadow-level-2:
+    0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1);
+  --box-shadow-level-3:
+    0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+  --box-shadow-level-4:
+    0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);
+  /* Acorn semantic colors behind fxa-settings' bg-box, text-default, etc.: the
+   * light/dark pair each replaces (README "Semantic colors"). Status fills,
+   * text-error and outline-focus have no dark variant today. */
+  --background-color-box: var(--color-white);
+  --background-color-canvas: var(--color-grey-10);
+  --background-color-critical: var(--fxa-color-red-100);
+  --background-color-information: var(--fxa-color-blue-50);
+  --background-color-success: var(--color-green-200);
+  --background-color-warning: var(--fxa-color-orange-50);
+  --text-color: var(--color-grey-900);
+  --text-color-deemphasized: var(--color-grey-400);
+  --text-color-disabled: var(--color-grey-300);
+  --text-color-error: var(--color-red-600);
+  --border-color: var(--color-grey-100);
+  --border-color-interactive: var(--color-grey-200);
+  --focus-outline-color: var(--color-blue-500);
+}
+
+/* ThemeProvider sets .dark on <html>. */
+:root.dark:not([data-theme='nova']) {
+  --background-color-box: var(--color-grey-700);
+  --background-color-canvas: var(--color-grey-900);
+  --text-color: var(--color-grey-10);
+  --text-color-deemphasized: var(--color-grey-200);
+  --text-color-disabled: var(--color-grey-500);
+  --border-color: var(--color-grey-600);
+  --border-color-interactive: var(--color-grey-600);
+}

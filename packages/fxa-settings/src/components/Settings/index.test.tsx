@@ -3,7 +3,8 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import React, { ReactNode } from 'react';
-import { waitFor } from '@testing-library/react';
+import { fireEvent, waitFor, within } from '@testing-library/react';
+import * as Sentry from '@sentry/browser';
 import { Account, AppContext } from '../../models';
 import { useAccountState } from '../../models/contexts/AccountStateContext';
 import {
@@ -11,10 +12,12 @@ import {
   MOCK_ACCOUNT,
   renderWithRouter,
   mockSession,
+  mockAuthClient,
 } from '../../models/mocks';
 import { Config } from '../../lib/config';
 import { SETTINGS_PATH } from '../../constants';
 import AppLocalizationProvider from 'fxa-react/lib/AppLocalizationProvider';
+import * as utils from 'fxa-react/lib/utils';
 import { Subject } from './mocks';
 
 const mockSessionStatus = jest.fn();
@@ -40,7 +43,6 @@ const mockAccountState = {
   recoveryPhone: null,
   attachedClients: [],
   linkedAccounts: [],
-  subscriptions: [],
   securityEvents: [],
   accountCreated: null,
   passwordCreated: null,
@@ -116,6 +118,11 @@ mockMfaGuard.mockImplementation(({ children }: { children: ReactNode }) => (
 const mockNavigateWithQuery = jest.fn();
 jest.mock('../../lib/hooks/useNavigateWithQuery', () => ({
   useNavigateWithQuery: () => mockNavigateWithQuery,
+}));
+
+jest.mock('@sentry/browser', () => ({
+  ...jest.requireActual('@sentry/browser'),
+  captureException: jest.fn(),
 }));
 
 const mockCurrentAccount = jest.fn();
@@ -226,6 +233,44 @@ describe('Settings App', () => {
       'Account data unavailable, redirecting to sign-in'
     );
     warnSpy.mockRestore();
+  });
+
+  describe('window focus', () => {
+    it('redirects to root without a Sentry report when no account is stored', async () => {
+      jest.spyOn(console, 'warn').mockImplementation(() => {});
+      renderWithRouter(
+        <AppContext.Provider
+          value={mockAppContext({ account: new Account(mockAuthClient()) })}
+        >
+          <Subject />
+        </AppContext.Provider>,
+        { route: SETTINGS_PATH }
+      );
+      await waitFor(() => expect(mockSessionStatus).toHaveBeenCalled());
+      // The mount reads the same Account; assert only on calls from the focus event.
+      mockNavigateWithQuery.mockClear();
+      (Sentry.captureException as jest.Mock).mockClear();
+      mockCurrentAccount.mockReturnValue(undefined);
+
+      fireEvent.focus(window);
+
+      expect(mockNavigateWithQuery).toHaveBeenCalledWith('/');
+      expect(Sentry.captureException).not.toHaveBeenCalled();
+    });
+
+    it('does not navigate when an account is stored', async () => {
+      renderWithRouter(
+        <AppContext.Provider value={mockAppContext()}>
+          <Subject />
+        </AppContext.Provider>,
+        { route: SETTINGS_PATH }
+      );
+      await waitFor(() => expect(mockSessionStatus).toHaveBeenCalled());
+
+      fireEvent.focus(window);
+
+      expect(mockNavigateWithQuery).not.toHaveBeenCalled();
+    });
   });
 
   it('redirects to root if account is not verified', async () => {
@@ -364,8 +409,39 @@ describe('Settings App', () => {
     expect(getByTestId('settings-profile')).toBeInTheDocument();
   });
 
+  it('passes the browser Sync key state through to PageSettings', async () => {
+    // The CTA is gated to desktop Firefox, which jsdom is not.
+    const { userAgent } = navigator;
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Macintosh) Gecko/20100101 Firefox/123.0',
+      configurable: true,
+    });
+    try {
+      const { getByTestId } = renderWithRouter(
+        <AppContext.Provider value={mockAppContext()}>
+          <Subject isSignedIntoFirefox browserHasSyncKey={false} />
+        </AppContext.Provider>,
+        { route: SETTINGS_PATH }
+      );
+
+      const connectedServices = await waitFor(() =>
+        getByTestId('settings-connected-services')
+      );
+      expect(
+        within(connectedServices).queryByRole('link', {
+          name: 'Connect a device',
+        })
+      ).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', {
+        value: userAgent,
+        configurable: true,
+      });
+    }
+  });
+
   it('routes to PageDisplayName', async () => {
-    const { getByTestId, router } = renderWithRouter(
+    const { findByTestId, router } = renderWithRouter(
       <AppContext.Provider value={mockAppContext()}>
         <Subject />
       </AppContext.Provider>,
@@ -374,11 +450,13 @@ describe('Settings App', () => {
 
     await router.navigate(SETTINGS_PATH + '/display_name');
 
-    expect(getByTestId('input-label')).toHaveTextContent('Enter display name');
+    expect(await findByTestId('input-label')).toHaveTextContent(
+      'Enter display name'
+    );
   });
 
   it('routes to PageAvatar', async () => {
-    const { getAllByTestId, router } = renderWithRouter(
+    const { findAllByTestId, router } = renderWithRouter(
       <AppContext.Provider value={mockAppContext()}>
         <Subject />
       </AppContext.Provider>,
@@ -389,7 +467,7 @@ describe('Settings App', () => {
 
     await router.navigate(SETTINGS_PATH + '/avatar');
 
-    expect(getAllByTestId('avatar-nondefault')[0]).toBeInTheDocument();
+    expect((await findAllByTestId('avatar-nondefault'))[0]).toBeInTheDocument();
   });
   it('routes to PageChangePassword', async () => {
     // Suppress MFA guard for this test
@@ -414,7 +492,7 @@ describe('Settings App', () => {
     }));
 
     const session = mockSession(true);
-    const { getByTestId, router } = renderWithRouter(
+    const { findByTestId, router } = renderWithRouter(
       <AppContext.Provider value={mockAppContext({ session })}>
         <Subject />
       </AppContext.Provider>,
@@ -423,12 +501,14 @@ describe('Settings App', () => {
 
     await router.navigate(SETTINGS_PATH + '/change_password');
 
-    expect(getByTestId('change-password-requirements')).toBeInTheDocument();
+    expect(
+      await findByTestId('change-password-requirements')
+    ).toBeInTheDocument();
   });
 
   it('routes to PageDeleteAccount', async () => {
     const session = mockSession(true);
-    const { getByTestId, router } = renderWithRouter(
+    const { findByTestId, router } = renderWithRouter(
       <AppContext.Provider value={mockAppContext({ session })}>
         <Subject />
       </AppContext.Provider>,
@@ -437,7 +517,7 @@ describe('Settings App', () => {
 
     await router.navigate(SETTINGS_PATH + '/delete_account');
 
-    expect(getByTestId('delete-account-confirm')).toBeInTheDocument();
+    expect(await findByTestId('delete-account-confirm')).toBeInTheDocument();
   });
 
   it('redirects to ConnectedServices', async () => {
@@ -469,6 +549,25 @@ describe('Settings App', () => {
     await router.navigate(SETTINGS_PATH + '/avatar/change');
 
     expect(router.state.location.pathname).toBe('/settings/avatar/');
+  });
+
+  it('leaves the app for the 404 page on an unknown route', async () => {
+    const hardNavigateSpy = jest
+      .spyOn(utils, 'hardNavigate')
+      .mockImplementation(() => {});
+    renderWithRouter(
+      <AppContext.Provider value={mockAppContext()}>
+        <Subject />
+      </AppContext.Provider>,
+      {
+        route: SETTINGS_PATH + '/no-such-route',
+      }
+    );
+
+    await waitFor(() =>
+      expect(hardNavigateSpy).toHaveBeenCalledWith('/404', {}, false, true)
+    );
+    hardNavigateSpy.mockRestore();
   });
 
   describe('guarded routes render MFA guard', () => {
@@ -530,7 +629,7 @@ describe('Settings App', () => {
           ...MOCK_ACCOUNT,
           hasPassword,
         } as unknown as Account;
-        const { getByTestId, router } = renderWithRouter(
+        const { findByTestId, router } = renderWithRouter(
           <AppContext.Provider value={mockAppContext({ session, account })}>
             <Subject />
           </AppContext.Provider>,
@@ -538,7 +637,7 @@ describe('Settings App', () => {
         );
         await router.navigate(SETTINGS_PATH + route);
 
-        expect(getByTestId('mfa-guard')).toBeInTheDocument();
+        expect(await findByTestId('mfa-guard')).toBeInTheDocument();
       }
     );
   });

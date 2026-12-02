@@ -10,7 +10,7 @@ import { logViewEvent, usePageViewEvent } from '../../../lib/metrics';
 import { SETTINGS_PATH } from '../../../constants';
 import InputText from '../../InputText';
 import FlowContainer from '../FlowContainer';
-import { isEmailMask, isEmailValid } from 'fxa-shared/email/helpers';
+import { isEmailMask, isEmailValid } from '@fxa/shared/email';
 import { useAccount, useAlertBar } from 'fxa-settings/src/models';
 import { MfaGuard } from '../MfaGuard';
 import { useMfaErrorHandler } from '../../../lib/hooks';
@@ -18,13 +18,17 @@ import VerifiedSessionGuard from '../VerifiedSessionGuard';
 import { MfaReason } from '../../../lib/types';
 import { useFtlMsgResolver } from '../../../models/hooks';
 import { getLocalizedErrorMessage } from '../../../lib/error-utils';
+import GleanMetrics from '../../../lib/glean';
+import { useGleanView } from '../../../lib/glean/useGleanView';
 
 export const PageSecondaryEmailAdd = () => {
   usePageViewEvent('settings.emails');
+  useGleanView(() => GleanMetrics.accountPref.secondaryEmailAddView());
   const handleMfaError = useMfaErrorHandler();
   const [saveBtnDisabled, setSaveBtnDisabled] = useState(true);
   const [errorText, setErrorText] = useState<string>();
   const [email, setEmail] = useState<string>();
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const inputRefDOM = useRef<HTMLInputElement>(null);
   const ftlMsgResolver = useFtlMsgResolver();
 
@@ -48,6 +52,7 @@ export const PageSecondaryEmailAdd = () => {
           replace: true,
         });
       } catch (e) {
+        setIsSubmitting(false);
         const errorHandled = handleMfaError(e);
         if (errorHandled) {
           return;
@@ -106,9 +111,11 @@ export const PageSecondaryEmailAdd = () => {
         <form
           onSubmit={(ev) => {
             ev.preventDefault();
-            if (inputRefDOM.current) {
+            if (inputRefDOM.current && !isSubmitting) {
+              setIsSubmitting(true);
               createSecondaryEmail(email!);
               logViewEvent('settings.emails', 'submit');
+              GleanMetrics.accountPref.secondaryEmailAddSubmit();
             }
           }}
         >
@@ -143,7 +150,7 @@ export const PageSecondaryEmailAdd = () => {
                 type="submit"
                 className="cta-primary cta-base-p mx-2 flex-1"
                 data-testid="save-button"
-                disabled={saveBtnDisabled || account.loading}
+                disabled={saveBtnDisabled || isSubmitting}
               >
                 Save
               </button>

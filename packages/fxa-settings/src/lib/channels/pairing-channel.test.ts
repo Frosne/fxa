@@ -7,9 +7,12 @@ import {
   PairingChannelError,
   toRemoteMetadata,
 } from './pairing-channel';
+import { ResumableWebSocket } from './resumable-websocket';
+import { bytesToBase64url } from '../base64url';
 
-// Valid base64url key (decodes to 'testkey1')
-const VALID_KEY = 'dGVzdGtleTE';
+// Valid base64url key (decodes to 32 bytes of 0x01)
+const KEY_BYTES = new Uint8Array(32).fill(1);
+const VALID_KEY = bytesToBase64url(KEY_BYTES);
 const SERVER = 'wss://channel.example.com';
 const CHAN = 'channel-id-123';
 
@@ -21,7 +24,7 @@ let mockChannel: {
   removeEventListener: jest.Mock;
   _channelId?: string;
   _channelKey?: Uint8Array;
-  _connection?: unknown;
+  _connection?: { connected?: Promise<unknown> } | null;
   closed?: boolean;
 };
 
@@ -35,8 +38,9 @@ jest.mock(
   })
 );
 
-jest.mock('fxa-shared/sentry/browser', () => ({
+jest.mock('@fxa/shared/sentry-browser', () => ({
   captureException: jest.fn(),
+  captureMessage: jest.fn(),
 }));
 
 function getMockHandler(eventName: string) {
@@ -45,22 +49,66 @@ function getMockHandler(eventName: string) {
   )?.[1];
 }
 
+class FakeNativeSocket extends EventTarget {
+  static instances: FakeNativeSocket[] = [];
+  readyState = 1;
+  constructor() {
+    super();
+    FakeNativeSocket.instances.push(this);
+  }
+  send() {}
+  close() {}
+  greet() {
+    this.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({ channelid: CHAN, resume: 'f'.repeat(32) }),
+      })
+    );
+  }
+  drop(code: number) {
+    this.readyState = 3;
+    this.dispatchEvent(new CloseEvent('close', { code }));
+  }
+}
+
+// Makes the bundle build its socket on a fake native one, as the real bundle does.
+function buildSocketIn(
+  call: 'create' | 'connect',
+  settle: () => Promise<unknown>
+) {
+  const {
+    PairingChannel,
+  } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
+  PairingChannel[call].mockImplementationOnce(() => {
+    new window.WebSocket(SERVER);
+    FakeNativeSocket.instances[0].greet();
+    return settle();
+  });
+}
+
 describe('PairingChannelClient', () => {
   let client: PairingChannelClient;
 
+  const nativeWebSocket = window.WebSocket;
+
   beforeEach(() => {
+    FakeNativeSocket.instances = [];
+    window.WebSocket = FakeNativeSocket as unknown as typeof WebSocket;
     mockChannel = {
       send: jest.fn().mockResolvedValue(undefined),
       close: jest.fn().mockResolvedValue(undefined),
       addEventListener: jest.fn(),
       removeEventListener: jest.fn(),
-      // 'testkey1' — the same bytes VALID_KEY decodes to.
       _channelId: CHAN,
-      _channelKey: new TextEncoder().encode('testkey1'),
+      _channelKey: KEY_BYTES,
       closed: false,
     };
     jest.clearAllMocks();
     client = new PairingChannelClient();
+  });
+
+  afterEach(() => {
+    window.WebSocket = nativeWebSocket;
   });
 
   describe('open', () => {
@@ -92,6 +140,36 @@ describe('PairingChannelClient', () => {
       );
     });
 
+    it('passes a 32-byte key to PairingChannel.connect', async () => {
+      const {
+        PairingChannel,
+      } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
+
+      await client.open(SERVER, CHAN, VALID_KEY);
+
+      expect(PairingChannel.connect).toHaveBeenCalledWith(
+        SERVER,
+        CHAN,
+        KEY_BYTES
+      );
+    });
+
+    it.each([
+      ['1 byte', 'AA'],
+      ['8 bytes', 'dGVzdGtleTE'],
+      ['33 bytes', bytesToBase64url(new Uint8Array(33).fill(1))],
+    ])('throws for a key of %s', async (_, key) => {
+      const {
+        PairingChannel,
+      } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
+
+      const err = await client.open(SERVER, CHAN, key).catch((e) => e);
+
+      expect(err).toBeInstanceOf(PairingChannelError);
+      expect(err.errno).toBe(1000);
+      expect(PairingChannel.connect).not.toHaveBeenCalled();
+    });
+
     it('throws if already connected', async () => {
       await client.open(SERVER, CHAN, VALID_KEY);
       await expect(client.open(SERVER, CHAN, VALID_KEY)).rejects.toThrow(
@@ -102,6 +180,67 @@ describe('PairingChannelClient', () => {
 
   // The authority mints a channel rather than joining one, so the ids come back
   // on the client and get encoded into the QR the supplicant scans.
+  describe.each([
+    ['create', (c: PairingChannelClient) => c.create(SERVER)],
+    ['open', (c: PairingChannelClient) => c.open(SERVER, CHAN, VALID_KEY)],
+  ] as const)('%s', (method, run) => {
+    it('gives the pairing channel bundle a resumable socket', async () => {
+      const {
+        PairingChannel,
+      } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
+      let socketClass: unknown;
+      const call = method === 'create' ? 'create' : 'connect';
+      PairingChannel[call].mockImplementationOnce(() => {
+        socketClass = window.WebSocket;
+        return Promise.resolve(mockChannel);
+      });
+
+      await run(client);
+
+      expect(
+        (socketClass as { prototype: object }).prototype instanceof
+          ResumableWebSocket
+      ).toBe(true);
+    });
+
+    it('restores the global WebSocket afterwards', async () => {
+      const nativeWebSocket = window.WebSocket;
+
+      await run(client);
+
+      expect(window.WebSocket).toBe(nativeWebSocket);
+    });
+  });
+
+  describe('handshake failure', () => {
+    const onUnhandledRejection = jest.fn();
+
+    beforeEach(() => {
+      process.on('unhandledRejection', onUnhandledRejection);
+    });
+
+    afterEach(() => {
+      process.off('unhandledRejection', onUnhandledRejection);
+    });
+
+    it.each([
+      ['create', (c: PairingChannelClient) => c.create(SERVER)],
+      ['open', (c: PairingChannelClient) => c.open(SERVER, CHAN, VALID_KEY)],
+    ] as const)(
+      '%s handles a rejected connected promise',
+      async (_method, run) => {
+        mockChannel._connection = {
+          connected: Promise.reject(new Error('decode_error')),
+        };
+
+        await run(client);
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(onUnhandledRejection).not.toHaveBeenCalled();
+      }
+    );
+  });
+
   describe('create', () => {
     it('connects and dispatches connected event', async () => {
       const onConnected = jest.fn();
@@ -173,6 +312,35 @@ describe('PairingChannelClient', () => {
       expect(onError).toHaveBeenCalled();
     });
 
+    it('reports a failed create without a close reason when no socket closed', async () => {
+      const {
+        PairingChannel,
+      } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
+      const err = new Error('channel server unreachable');
+      PairingChannel.create.mockRejectedValueOnce(err);
+
+      await expect(client.create(SERVER)).rejects.toThrow(err);
+
+      expect(sentryMetrics.captureException).toHaveBeenCalledWith(err);
+      expect(sentryMetrics.captureException.mock.calls[0]).toHaveLength(1);
+    });
+
+    it('tags a failed create with the socket close reason', async () => {
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
+      const err = new Error('WebSocket unexpectedly closed');
+      buildSocketIn('create', () => {
+        FakeNativeSocket.instances[0].drop(4000);
+        return Promise.reject(err);
+      });
+
+      await expect(client.create(SERVER)).rejects.toThrow(err);
+
+      expect(sentryMetrics.captureException).toHaveBeenCalledWith(err, {
+        'pairing.close_reason': 'server_closed',
+      });
+    });
+
     // Firefox stops network activity before unloading the page, which rejects
     // a create still in flight. The page is leaving, so there is nothing to
     // report and no failure for the caller to act on.
@@ -180,7 +348,7 @@ describe('PairingChannelClient', () => {
       const {
         PairingChannel,
       } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
-      const sentryMetrics = require('fxa-shared/sentry/browser');
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
       PairingChannel.create.mockRejectedValueOnce(
         new Error('Error while creating the pairing channel')
       );
@@ -265,7 +433,7 @@ describe('PairingChannelClient', () => {
       const {
         PairingChannel,
       } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
-      const sentryMetrics = require('fxa-shared/sentry/browser');
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
       const err = new Error('connection refused');
       PairingChannel.connect.mockRejectedValueOnce(err);
 
@@ -303,7 +471,7 @@ describe('PairingChannelClient', () => {
       const {
         PairingChannel,
       } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
-      const sentryMetrics = require('fxa-shared/sentry/browser');
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
       PairingChannel.connect.mockRejectedValueOnce(
         new Error('WebSocket unexpectedly closed')
       );
@@ -319,7 +487,7 @@ describe('PairingChannelClient', () => {
       const {
         PairingChannel,
       } = require('fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js');
-      const sentryMetrics = require('fxa-shared/sentry/browser');
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
       PairingChannel.connect.mockRejectedValueOnce(
         new Error('Error while creating the pairing channel')
       );
@@ -470,6 +638,69 @@ describe('PairingChannelClient', () => {
       const detail = onError.mock.calls[0][0].detail;
       expect(detail.errno).toBe(999);
     });
+
+    it('reports the error without a close reason while the socket is open', async () => {
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
+      buildSocketIn('connect', () => Promise.resolve(mockChannel));
+      await client.open(SERVER, CHAN, VALID_KEY);
+      const err = new Error('ws fail');
+
+      getMockHandler('error')(new CustomEvent('error', { detail: err }));
+
+      expect(sentryMetrics.captureException).toHaveBeenCalledWith(err);
+      expect(sentryMetrics.captureException.mock.calls[0]).toHaveLength(1);
+    });
+
+    it.each([
+      ['open', (c: PairingChannelClient) => c.open(SERVER, CHAN, VALID_KEY)],
+      ['create', (c: PairingChannelClient) => c.create(SERVER)],
+    ] as const)(
+      'tags a mid-flow drop after %s with the socket close reason',
+      async (method, run) => {
+        const sentryMetrics = require('@fxa/shared/sentry-browser');
+        buildSocketIn(method === 'open' ? 'connect' : 'create', () =>
+          Promise.resolve(mockChannel)
+        );
+        await run(client);
+        const err = new Error('WebSocket unexpectedly closed');
+
+        FakeNativeSocket.instances[0].drop(4000);
+        getMockHandler('error')(new CustomEvent('error', { detail: err }));
+
+        expect(sentryMetrics.captureException).toHaveBeenCalledWith(err, {
+          'pairing.close_reason': 'server_closed',
+        });
+      }
+    );
+  });
+
+  describe('resumed event from socket', () => {
+    it('reports one message with the attempt count', async () => {
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
+      buildSocketIn('connect', () => Promise.resolve(mockChannel));
+      await client.open(SERVER, CHAN, VALID_KEY);
+
+      FakeNativeSocket.instances[0].drop(1006);
+      FakeNativeSocket.instances[1].greet();
+
+      expect(sentryMetrics.captureMessage.mock.calls).toEqual([
+        ['Pairing socket resumed', 'info', { 'pairing.resume_attempts': 1 }],
+      ]);
+    });
+
+    it('stops listening once the client closes', async () => {
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
+      buildSocketIn('connect', () => Promise.resolve(mockChannel));
+      await client.open(SERVER, CHAN, VALID_KEY);
+      // A null _connection makes close() skip the bundle, so the socket lives on.
+      mockChannel._connection = null;
+      await client.close();
+
+      FakeNativeSocket.instances[0].drop(1006);
+      FakeNativeSocket.instances[1].greet();
+
+      expect(sentryMetrics.captureMessage).not.toHaveBeenCalled();
+    });
   });
 
   describe('close event from channel', () => {
@@ -510,7 +741,7 @@ describe('PairingChannelClient', () => {
     });
 
     it('ignores a socket close that follows beforeunload', () => {
-      const sentryMetrics = require('fxa-shared/sentry/browser');
+      const sentryMetrics = require('@fxa/shared/sentry-browser');
       window.dispatchEvent(new Event('beforeunload'));
 
       getMockHandler('error')(

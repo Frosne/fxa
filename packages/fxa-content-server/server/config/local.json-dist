@@ -44,13 +44,11 @@
   },
   "proxy_settings": true,
   "static_directory": "app",
-  "page_template_subdirectory": "src",
   "subscriptions": {
     "enabled": true
   },
   "allowed_metrics_flow_cors_origins": ["http://localhost:8001", "http://localhost:8080"],
   "allowed_parent_origins": ["http://localhost:8080"],
-  "sourceMapType": "cheap-source-map",
   "csp": {
     "enabled": false,
     "reportUri": "/_/csp-violation"
@@ -63,27 +61,23 @@
       "expiresInMinutes": 5
     }
   },
-  "showReactApp": {
-    "simpleRoutes": true,
-    "signUpRoutes": true,
-    "emailFirstRoutes": true,
-    "pairRoutes": true
-  },
   "featureFlags": {
     "recoveryCodeSetupOnSyncSignIn": true,
     "showLocaleToggle": true,
+    "unifiedFooter": true,
     "paymentsNextSubscriptionManagement": true,
     "passkeysEnabled": true,
     "passkeyRegistrationEnabled": true,
     "passkeyAuthenticationEnabled": true,
     "passkeyPasswordlessSyncEnabled": true,
-    "passwordlessEnabled": true
+    "passwordlessEnabled": true,
+    "novaDesignSystem": true,
+    "syncDataDeletionEnabled": true
   },
   "darkMode": {
     "enabled": true
   },
   "rolloutRates": {
-    "keyStretchV2": 1,
-    "generalizedReactApp": 0
+    "keyStretchV2": 1
   }
 }

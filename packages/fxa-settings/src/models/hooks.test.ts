@@ -7,7 +7,12 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { ReactNode, createElement } from 'react';
 import * as Sentry from '@sentry/browser';
 
-import { useClientInfoState, useCmsInfoState } from './hooks';
+import { LocalizationProvider, ReactLocalization } from '@fluent/react';
+import {
+  useClientInfoState,
+  useCmsInfoState,
+  useFtlMsgResolver,
+} from './hooks';
 import { AppContext } from './contexts/AppContext';
 
 // Mock all external dependencies before importing the hook
@@ -534,6 +539,55 @@ describe('useCmsInfoState', () => {
       customization: 'english-selected-test',
     });
   });
+
+  describe('CMS colors', () => {
+    const cmsConfig = {
+      shared: {
+        buttonColor: '#4845D2',
+        headlineTextColor: '#FF0000',
+        illustrationsTheme: { primary: '#00FF00' },
+        logoUrl: 'https://example.com/logo.svg',
+      },
+    };
+
+    beforeEach(() => {
+      mockUrlQueryData.get.mockImplementation((key: string) =>
+        key === 'client_id' ? '1234567890abcdef' : null
+      );
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: jest.fn().mockResolvedValue(cmsConfig),
+      });
+    });
+
+    afterEach(() => {
+      delete document.documentElement.dataset.theme;
+    });
+
+    it('keeps CMS colors without the Nova theme', async () => {
+      const { result } = renderHook(() => useCmsInfoState(), {
+        wrapper: MockAppProvider,
+      });
+
+      await waitFor(() => expect(result.current.data).toBeDefined());
+      expect(result.current.data?.cmsInfo).toEqual(cmsConfig);
+    });
+
+    it('drops CMS colors under the Nova theme', async () => {
+      document.documentElement.dataset.theme = 'nova';
+      const { result } = renderHook(() => useCmsInfoState(), {
+        wrapper: MockAppProvider,
+      });
+
+      await waitFor(() => expect(result.current.data).toBeDefined());
+      expect(result.current.data?.cmsInfo?.shared).toEqual({
+        buttonColor: undefined,
+        headlineTextColor: undefined,
+        illustrationsTheme: undefined,
+        logoUrl: 'https://example.com/logo.svg',
+      });
+    });
+  });
 });
 
 describe('useClientInfoState', () => {
@@ -544,7 +598,7 @@ describe('useClientInfoState', () => {
     jest.useFakeTimers();
 
     const { UrlQueryData } = require('../lib/model-data');
-    mockUrlQueryData = { get: jest.fn() };
+    mockUrlQueryData = { get: jest.fn(), pathName: '/' };
     UrlQueryData.mockImplementation(() => mockUrlQueryData);
 
     const { isHexadecimal, length } = require('class-validator');
@@ -565,7 +619,7 @@ describe('useClientInfoState', () => {
 
   afterEach(() => {
     jest.useRealTimers();
-  })
+  });
 
   it('populates clientInfo from the fetch response', async () => {
     mockUrlQueryData.get.mockImplementation((key: string) =>
@@ -607,7 +661,14 @@ describe('useClientInfoState', () => {
     expect(result.current.data).toBeUndefined();
     expect(Sentry.captureException).toHaveBeenCalledWith(fetchError, {
       tags: { area: 'useClientInfoState.fetch', clientId: '1234567890abcdef' },
-      extra: { "code": undefined, "errno": undefined, "message": "Network error", "statusCode": undefined, mounted:true, attempt:3 },
+      extra: {
+        code: undefined,
+        errno: undefined,
+        message: 'Network error',
+        statusCode: undefined,
+        mounted: true,
+        attempt: 3,
+      },
     });
   });
 
@@ -628,7 +689,20 @@ describe('useClientInfoState', () => {
     expect(result.current.error?.message).toMatch(/403/);
     expect(Sentry.captureException).toHaveBeenCalledWith(
       expect.objectContaining({ message: expect.stringMatching(/403/) }),
-      expect.objectContaining({ tags: { area: 'useClientInfoState.fetch', clientId: '1234567890abcdef' }, extra: {"code": undefined, "errno": undefined, "message": "Failed to fetch client info: 403", "statusCode": undefined, mounted:true, attempt:3} })
+      expect.objectContaining({
+        tags: {
+          area: 'useClientInfoState.fetch',
+          clientId: '1234567890abcdef',
+        },
+        extra: {
+          code: undefined,
+          errno: undefined,
+          message: 'Failed to fetch client info: 403',
+          statusCode: undefined,
+          mounted: true,
+          attempt: 3,
+        },
+      })
     );
   });
 
@@ -643,7 +717,9 @@ describe('useClientInfoState', () => {
       (_url: string, opts: { signal: AbortSignal }) =>
         new Promise((_resolve, reject) => {
           opts.signal.addEventListener('abort', () =>
-            reject(opts.signal.reason ?? new DOMException('aborted', 'AbortError'))
+            reject(
+              opts.signal.reason ?? new DOMException('aborted', 'AbortError')
+            )
           );
         })
     );
@@ -710,6 +786,24 @@ describe('useClientInfoState', () => {
     expect(settledEmptyRenders).not.toContain(true);
   });
 
+  it('resolves the clientId from an /oauth/success/:clientId pathname', async () => {
+    mockUrlQueryData.get.mockReturnValue(null);
+    mockUrlQueryData.pathName = '/oauth/success/1234567890abcdef';
+
+    const { result } = renderHook(() => useClientInfoState(), {
+      wrapper: MockAppProvider,
+    });
+
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      'http://localhost:9000/v1/oauth/client/1234567890abcdef',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(result.current.error).toBeUndefined();
+    expect(result.current.data?.clientInfo.clientId).toBe('1234567890abcdef');
+  });
+
   it('surfaces an Invalid clientId error and does not fetch when client_id is missing', async () => {
     mockUrlQueryData.get.mockReturnValue(null);
     const { isHexadecimal, length } = require('class-validator');
@@ -728,5 +822,30 @@ describe('useClientInfoState', () => {
     expect(result.current.error).toBeInstanceOf(Error);
     expect(result.current.error?.message).toBe('Invalid clientId');
     expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
+});
+
+describe('useFtlMsgResolver', () => {
+  it('returns the same instance across re-renders', () => {
+    const l10n = new ReactLocalization([]);
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(
+        AppContext.Provider,
+        {
+          value: {
+            config: { ...mockConfig, l10n: { strict: false } } as any,
+            account: undefined,
+          },
+        },
+        createElement(LocalizationProvider, { l10n, children })
+      );
+
+    const { result, rerender } = renderHook(() => useFtlMsgResolver(), {
+      wrapper,
+    });
+    const first = result.current;
+    rerender();
+
+    expect(result.current).toBe(first);
   });
 });

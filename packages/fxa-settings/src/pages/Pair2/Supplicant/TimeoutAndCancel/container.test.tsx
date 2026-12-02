@@ -12,6 +12,7 @@ import { Integration, PairingSupplicantIntegration } from '../../../../models';
 
 const TIMEOUT_HEADING = 'Looks like we timed out';
 const CANCELED_HEADING = 'Cancelled';
+const SIGNED_IN_HEADING = 'This device is already signed in';
 
 type MockSupplicantIntegration = PairingSupplicantIntegration & {
   destroy: jest.Mock;
@@ -66,8 +67,23 @@ describe('Pair2/Supplicant/TimeoutAndCancel container', () => {
     );
   });
 
-  // Timeout is the safe default; a failure is likelier to arrive without state.
-  it('falls back to the timeout variant when no reason was given', () => {
+  it('renders the signed-in variant when the browser already had an account', () => {
+    renderWithReason('signed_in', integration);
+
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+      SIGNED_IN_HEADING
+    );
+  });
+
+  it('shows the timeout card for a reason it does not know', () => {
+    renderWithReason('not-a-reason', integration);
+
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+      TIMEOUT_HEADING
+    );
+  });
+
+  it('shows the timeout card when no reason was given', () => {
     renderWithReason(undefined, integration);
 
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(

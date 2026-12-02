@@ -8,6 +8,20 @@ import { getFtlBundle, testL10n } from 'fxa-react/lib/test-utils';
 import { renderWithLocalizationProvider } from 'fxa-react/lib/test-utils/localizationProvider';
 import { PairingInterruptionReason } from '.';
 import { Subject } from './mocks';
+import GleanMetrics from '../../../../lib/glean';
+
+jest.mock('../../../../lib/glean', () => ({
+  __esModule: true,
+  default: {
+    dtmMobile: {
+      timeoutView: jest.fn(),
+    },
+  },
+}));
+
+beforeEach(() => {
+  jest.clearAllMocks();
+});
 
 const VARIANTS: Array<{
   reason: PairingInterruptionReason;
@@ -29,6 +43,14 @@ const VARIANTS: Array<{
       'pair2-supplicant-timeout-and-cancel-canceled-description',
     description:
       'To connect a device anytime, visit firefox.com/pair on your computer.',
+  },
+  {
+    reason: 'signed_in',
+    heading: 'This device is already signed in',
+    descriptionFtlId:
+      'pair2-supplicant-timeout-and-cancel-signed-in-description',
+    description:
+      'To connect to your desktop account, sign out of Firefox on this device, then visit firefox.com/pair on your computer to complete sign in.',
   },
 ];
 
@@ -106,7 +128,7 @@ describe('Pair2/Supplicant/TimeoutAndCancel page', () => {
         ]);
       });
 
-      // Both states are dead ends by design — the user restarts from their
+      // Every state is a dead end by design — the user restarts from their
       // computer. Fail loudly if an unwired action is ever added here.
       it('renders no action', () => {
         renderWithLocalizationProvider(<Subject {...{ reason }} />);
@@ -119,19 +141,16 @@ describe('Pair2/Supplicant/TimeoutAndCancel page', () => {
   );
 
   it('shows different copy for each state', () => {
-    const { unmount } = renderWithLocalizationProvider(
-      <Subject reason="timeout" />
-    );
-    const timedOutHeading = screen.getByRole('heading', {
-      level: 1,
-    }).textContent;
-    unmount();
+    const headings = VARIANTS.map(({ reason }) => {
+      const { unmount } = renderWithLocalizationProvider(
+        <Subject {...{ reason }} />
+      );
+      const heading = screen.getByRole('heading', { level: 1 }).textContent;
+      unmount();
+      return heading;
+    });
 
-    renderWithLocalizationProvider(<Subject reason="canceled" />);
-
-    expect(screen.getByRole('heading', { level: 1 }).textContent).not.toEqual(
-      timedOutHeading
-    );
+    expect(new Set(headings).size).toEqual(VARIANTS.length);
   });
 
   it('renders the card on a white page background', () => {
@@ -141,5 +160,39 @@ describe('Pair2/Supplicant/TimeoutAndCancel page', () => {
     // the colour the phone shows. The designs call for white, not the default
     // grey the desktop cards sit on.
     expect(screen.getByTestId('app')).toHaveClass('bg-white');
+  });
+
+  // The automatic view event cannot tell the states apart — they share a
+  // route — so the reason has to come from the component.
+  it.each(VARIANTS.map(({ reason }) => reason))(
+    'emits a view event carrying the reason (%s)',
+    (reason) => {
+      renderWithLocalizationProvider(<Subject {...{ reason }} />);
+
+      expect(GleanMetrics.dtmMobile.timeoutView).toHaveBeenCalledWith({
+        event: { reason },
+      });
+    }
+  );
+
+  // Reporting these as a timeout would overstate how often pairing times out.
+  it('shows the timeout card but reports unknown when nothing said why', () => {
+    renderWithLocalizationProvider(<Subject reason="unknown" />);
+
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+      'Looks like we timed out'
+    );
+    expect(GleanMetrics.dtmMobile.timeoutView).toHaveBeenCalledWith({
+      event: { reason: 'unknown' },
+    });
+  });
+
+  it('sends the failure cause with the timeout view event', () => {
+    renderWithLocalizationProvider(
+      <Subject reason="timeout" cause="peer_closed" />
+    );
+    expect(GleanMetrics.dtmMobile.timeoutView).toHaveBeenCalledWith({
+      event: { reason: 'timeout', cause: 'peer_closed' },
+    });
   });
 });

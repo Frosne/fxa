@@ -54,6 +54,7 @@ const SigninTokenCode = ({
     verificationReason,
     showInlineRecoveryKeySetup,
     isPasswordlessOtpSignin,
+    isSignInWithThirdPartyAuth,
   } = signinState;
 
   const [localizedErrorBannerMessage, setLocalizedErrorBannerMessage] =
@@ -190,6 +191,7 @@ const SigninTokenCode = ({
           handleFxaOAuthLogin: true,
           performNavigation: !integration.isFirefoxMobileClient(),
           isPasswordlessOtpSignin,
+          isSignInWithThirdPartyAuth,
           authClient,
         };
 
@@ -233,6 +235,7 @@ const SigninTokenCode = ({
       verificationReason,
       showInlineRecoveryKeySetup,
       isPasswordlessOtpSignin,
+      isSignInWithThirdPartyAuth,
       onSessionVerified,
       startThrottle,
       authClient,
@@ -240,13 +243,20 @@ const SigninTokenCode = ({
   );
 
   const cmsInfo = integration?.getCmsInfo();
-  const title = cmsInfo?.SigninTokenCodePage?.pageTitle;
+  const cmsPageTitle = cmsInfo?.SigninTokenCodePage?.pageTitle;
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'signin-token-code-page-title',
+    'Confirm sign-in with email code'
+  );
   const splitLayout = cmsInfo?.SigninTokenCodePage?.splitLayout;
   const additionalAccessibilityInfo =
     cmsInfo?.shared.additionalAccessibilityInfo;
 
   return (
-    <AppLayout {...{ cmsInfo, title, splitLayout, setCurrentSplitLayout }}>
+    <AppLayout
+      {...{ cmsInfo, cmsPageTitle, splitLayout, setCurrentSplitLayout }}
+      title={localizedPageTitle}
+    >
       <CardHeader
         headingText="Enter confirmation code"
         headingAndSubheadingFtlId="signin-token-code-heading-2"
@@ -309,7 +319,7 @@ const SigninTokenCode = ({
         }}
       />
 
-      <div className="animate-delayed-fade-in opacity-0 mt-5 text-grey-500 text-xs inline-flex gap-1">
+      <div className="animate-delayed-fade-in opacity-0 mt-5 text-grey-500 nova:text-deemphasized text-xs inline-flex gap-1">
         <FtlMsg id="signin-token-code-code-expired">
           <p>Code expired?</p>
         </FtlMsg>

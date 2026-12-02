@@ -6,6 +6,12 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { renderWithLocalizationProvider } from 'fxa-react/lib/test-utils/localizationProvider';
 import Banner from './index';
 import { BannerProps } from './interfaces';
+import GleanMetrics from '../../lib/glean';
+
+jest.mock('../../lib/glean', () => ({
+  __esModule: true,
+  default: { banner: { view: jest.fn() } },
+}));
 
 describe('Banner Component', () => {
   const getDefaultProps = (type: BannerProps['type'] = 'info') => {
@@ -42,6 +48,33 @@ describe('Banner Component', () => {
       expect(screen.getByText('Heading')).toBeInTheDocument();
       expect(screen.getByText('This is a description')).toBeInTheDocument();
     });
+  });
+
+  describe('live region', () => {
+    it.each([
+      ['success', 'status'],
+      ['error', 'alert'],
+    ] as const)(
+      'inserts the %s banner empty, then adds its content',
+      (type, role) => {
+        const observer = new MutationObserver(() => {});
+        observer.observe(document.body, { childList: true, subtree: true });
+        render(<Banner {...getDefaultProps(type)} />);
+        const records = observer.takeRecords();
+        observer.disconnect();
+
+        const liveRegion = screen.getByRole(role);
+        const insertedAt = records.findIndex((r) =>
+          Array.from(r.addedNodes).includes(liveRegion)
+        );
+        const contentAddedAt = records.findIndex(
+          (r) => r.target === liveRegion && r.addedNodes.length > 0
+        );
+        expect(insertedAt).toBeGreaterThanOrEqual(0);
+        expect(contentAddedAt).toBeGreaterThan(insertedAt);
+        expect(liveRegion).toHaveTextContent('Heading');
+      }
+    );
   });
 
   describe('dismiss button', () => {
@@ -92,6 +125,37 @@ describe('Banner Component', () => {
         'data-glean-id',
         'link-glean-id'
       );
+    });
+  });
+
+  describe('view metrics', () => {
+    beforeEach(() => {
+      jest.clearAllMocks();
+    });
+
+    it('records a banner view on mount when gleanId is set', () => {
+      render(
+        <Banner {...getDefaultProps()} gleanId="passkey_signin_trouble" />
+      );
+      expect(GleanMetrics.banner.view).toHaveBeenCalledTimes(1);
+      expect(GleanMetrics.banner.view).toHaveBeenCalledWith({
+        event: { reason: 'passkey_signin_trouble' },
+      });
+    });
+
+    it('records no banner view without gleanId', () => {
+      render(<Banner {...getDefaultProps()} />);
+      expect(GleanMetrics.banner.view).not.toHaveBeenCalled();
+    });
+
+    it('still renders when the view call throws', () => {
+      (GleanMetrics.banner.view as jest.Mock).mockImplementationOnce(() => {
+        throw new Error('glean failed');
+      });
+      render(
+        <Banner {...getDefaultProps()} gleanId="passkey_signin_trouble" />
+      );
+      expect(screen.getByText('Heading')).toBeInTheDocument();
     });
   });
 });

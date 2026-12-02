@@ -7,8 +7,10 @@ import * as Sentry from '@sentry/node';
 import { NotifierService } from '@fxa/shared/notifier';
 import { Firestore } from '@google-cloud/firestore';
 import {
+  BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Inject,
   Post,
@@ -20,21 +22,26 @@ import { Request } from 'express';
 import { ConfigService } from '@nestjs/config';
 import { SentryTraced } from '@sentry/nestjs';
 import {
+  AttachedSession,
   ClientFormatter,
   ConnectedServicesFactory,
   SessionToken,
-} from 'fxa-shared/connected-services';
-import { AttachedSession } from 'fxa-shared/connected-services/models/AttachedSession';
+} from '@fxa/accounts/connected-services';
 import {
   Account,
   Email,
   getAccountCustomerByUid,
-} from 'fxa-shared/db/models/auth';
+} from '@fxa/shared/db/mysql/legacy/models/auth';
 import {
   SecurityEventNames,
   SECURITY_EVENTS_LIMIT,
-} from 'fxa-shared/db/models/auth/security-event';
-import { AdminPanelFeature } from '@fxa/shared/guards';
+} from '@fxa/shared/db/mysql/legacy/models/auth/security-event';
+import {
+  AdminPanelFeature,
+  AdminPanelGuard,
+  GuardEnv,
+  USER_GROUP_HEADER,
+} from '@fxa/shared/guards';
 import { MozLoggerService } from '@fxa/shared/mozlog';
 import { ReasonForDeletion } from '@fxa/shared/cloud-tasks';
 import { CurrentUser } from '../../auth/auth-header.decorator';
@@ -48,7 +55,7 @@ import {
 } from '../../backend/cloud-tasks.service';
 import { FirestoreService } from '../../backend/firestore.service';
 import { ProfileClient } from '@fxa/profile/client';
-import { AppConfig } from '../../config';
+import config, { AppConfig } from '../../config';
 import { DatabaseService } from '../../database/database.service';
 import { uuidTransformer } from '../../database/transformers';
 import {
@@ -60,17 +67,31 @@ import { BounceType, BounceSubType } from '../model/email-bounces.model';
 import { BasketService } from '../../newsletters/basket.service';
 import { FidoMdsService } from '../../backend/fido-mds.service';
 import { SubscriptionsService } from '../../subscriptions/subscriptions.service';
+import { AccountStateService } from './account-state.service';
 import {
   AccountAuthorization,
   AccountDeleteResponse,
   AccountDeleteStatus,
   AccountDeleteTaskStatus,
+  AccountDisableResponse,
+  AccountDisableStatus,
   AccountResetResponse,
   AccountResetStatus,
   Passkey,
 } from '../../types';
 import { CartManager } from '@fxa/payments/cart';
 import { randomBytes } from 'node:crypto';
+
+const ADMIN_PANEL_SECURITY_EVENTS = new Map<
+  SecurityEventNames,
+  AdminPanelFeature
+>([
+  ['account.passkey.removed', AdminPanelFeature.RemovePasskeys],
+  ['account.two_factor_removed', AdminPanelFeature.Remove2FA],
+  ['emails.clearBounces', AdminPanelFeature.ClearEmailBounces],
+]);
+
+const guard = new AdminPanelGuard(config.get('guard.env') as GuardEnv);
 
 const ACCOUNT_COLUMNS = [
   'uid',
@@ -155,10 +176,6 @@ export class AccountController {
     ) as AppConfig['clientFormatter'];
   }
 
-  private get ipHmacKey() {
-    return this.configService.get('ipHmacKey') as AppConfig['ipHmacKey'];
-  }
-
   constructor(
     private log: MozLoggerService,
     private db: DatabaseService,
@@ -172,7 +189,8 @@ export class AccountController {
     @Inject(FirestoreService) private firestore: Firestore,
     @Inject(CloudTasksService) private cloudTask: CloudTasks,
     @Inject(ProfileClient) private profileClient: ProfileClient,
-    private mds: FidoMdsService
+    private mds: FidoMdsService,
+    private accountState: AccountStateService
   ) {}
 
   /**
@@ -266,25 +284,29 @@ export class AccountController {
     this.eventLogging.onAccountSearch('email', autoCompleted === 'true');
     this.log.info('accountByEmail', { email, user });
 
-    let account = await this.db.account
-      .query()
-      .select(ACCOUNT_COLUMNS.map((c) => 'accounts.' + c))
-      .innerJoin('emails', 'emails.uid', 'accounts.uid')
-      .where('emails.normalizedEmail', email.toLocaleLowerCase())
-      .first();
-
-    if (!account) {
-      account = await this.db.account
+    // The address can be a current email of one account and the signup
+    // email of another (removed, then reused). Return both.
+    const normalizedEmail = email.toLocaleLowerCase();
+    const [byCurrentEmail, bySignupEmail] = await Promise.all([
+      this.db.account
         .query()
         .select(ACCOUNT_COLUMNS.map((c) => 'accounts.' + c))
-        .where('accounts.normalizedEmail', email.toLocaleLowerCase())
-        .first();
+        .innerJoin('emails', 'emails.uid', 'accounts.uid')
+        .where('emails.normalizedEmail', normalizedEmail)
+        .first(),
+      this.db.account
+        .query()
+        .select(ACCOUNT_COLUMNS.map((c) => 'accounts.' + c))
+        .where('accounts.normalizedEmail', normalizedEmail)
+        .first(),
+    ]);
+
+    const accounts: Account[] = byCurrentEmail ? [byCurrentEmail] : [];
+    if (bySignupEmail && bySignupEmail.uid !== byCurrentEmail?.uid) {
+      accounts.push(bySignupEmail);
     }
 
-    if (!account) {
-      return false;
-    }
-    return this.resolveAccountData(account);
+    return Promise.all(accounts.map((a) => this.resolveAccountData(a)));
   }
 
   @Features(AdminPanelFeature.AccountSearch)
@@ -488,7 +510,7 @@ export class AccountController {
 
     if (deleted) {
       try {
-        await this.recordAdminSecurityEvent(
+        await this.accountState.writeSecurityEvent(
           uid,
           'account.passkey.wrap_deleted',
           req
@@ -510,7 +532,7 @@ export class AccountController {
     this.eventLogging.onEvent(EventNames.UnverifyEmail);
     const result = await this.db.emails
       .query()
-      .where('normalizedEmail', 'like', `${email.toLowerCase()}%`)
+      .where('normalizedEmail', email.toLowerCase())
       .update({
         isVerified: false,
         verifiedAt: null as any,
@@ -523,46 +545,7 @@ export class AccountController {
   @Post('disable')
   public async disableAccount(@Body('uid') uid: string, @Req() req: Request) {
     this.eventLogging.onEvent(EventNames.DisableLogin);
-    const uidBuffer = uuidTransformer.to(uid);
-    // Revoke before flagging: a revocation failure then leaves the account
-    // enabled and retryable, rather than disabled with live credentials
-    // that a later enable would reactivate.
-    await this.db.revokeAccountTokens(uid);
-    const result = await this.db.account
-      .query()
-      .update({ disabledAt: Date.now() })
-      .where('uid', uidBuffer);
-    if (!result) {
-      return false;
-    }
-
-    await this.recordAccountStateChange(uid, 'account.disable', req);
-    return true;
-  }
-
-  // Best effort: the account state is already written, so a failed audit
-  // event, cache clear or notification must not fail the completed action.
-  private async recordAccountStateChange(
-    uid: string,
-    event: SecurityEventNames,
-    req: Request
-  ) {
-    const results = await Promise.allSettled([
-      this.recordAdminSecurityEvent(uid, event, req),
-      this.profileClient.deleteCache(uid),
-      this.notifier.send({
-        event: 'profileDataChange',
-        data: {
-          ts: Date.now() / 1000,
-          uid,
-        },
-      }),
-    ]);
-    for (const result of results) {
-      if (result.status === 'rejected') {
-        Sentry.captureException(result.reason, { extra: { uid, event } });
-      }
-    }
+    return this.accountState.disable(uid, req);
   }
 
   @Features(AdminPanelFeature.EnableAccount)
@@ -578,7 +561,7 @@ export class AccountController {
       return false;
     }
 
-    await this.recordAccountStateChange(uid, 'account.enable', req);
+    await this.accountState.recordStateChange(uid, 'account.enable', req);
     return true;
   }
 
@@ -653,17 +636,26 @@ export class AccountController {
   @AuditLog()
   @Post('unsubscribe-mailing-lists')
   public async unsubscribeFromMailingLists(@Body('uid') uid: string) {
-    const account = await this.db.account
-      .query()
-      .select('email')
-      .where({ uid: uuidTransformer.to(uid) })
-      .first();
+    const uidBuffer = uuidTransformer.to(uid);
+    const [account, primary] = await Promise.all([
+      this.db.account.query().select('email').where({ uid: uidBuffer }).first(),
+      this.db.emails
+        .query()
+        .select('email')
+        .where({ uid: uidBuffer, isPrimary: true })
+        .first(),
+    ]);
 
     if (!account) {
       return false;
     }
 
-    const token = await this.basketService.getUserToken(account.email);
+    // Basket moves its record on primaryEmailChanged, so try the primary first.
+    const primaryEmail = primary?.email ?? account.email;
+    let token = await this.basketService.getUserToken(primaryEmail);
+    if (!token && primaryEmail !== account.email) {
+      token = await this.basketService.getUserToken(account.email);
+    }
     if (!token) {
       return false;
     }
@@ -677,24 +669,28 @@ export class AccountController {
     return success;
   }
 
-  @Features(AdminPanelFeature.AccountSearch)
+  @Features(
+    AdminPanelFeature.Remove2FA,
+    AdminPanelFeature.ClearEmailBounces,
+    AdminPanelFeature.RemovePasskeys
+  )
+  @AuditLog()
   @Post('record-security-event')
   public async recordAdminSecurityEvent(
     @Body('uid') uid: string,
     @Body('name') name: SecurityEventNames,
     @Req() req: Request
   ) {
-    const result = await this.db.securityEvents.create({
-      uid,
-      name,
-      ipAddr: (req.headers['x-forwarded-for'] as string) || req.ip || '',
-      ipHmacKey: this.ipHmacKey,
-      additionalInfo: {
-        userAgent: req.headers['user-agent'],
-        adminPanelAction: true,
-      },
-    });
-    return !!result;
+    const feature = ADMIN_PANEL_SECURITY_EVENTS.get(name);
+    if (!feature) {
+      throw new BadRequestException('Unsupported security event name');
+    }
+    // @Features passes when any one feature matches, so check the one this name needs.
+    const group = guard.getBestGroup(req.get(USER_GROUP_HEADER) || '');
+    if (!guard.allow(feature, group)) {
+      throw new ForbiddenException();
+    }
+    return this.accountState.writeSecurityEvent(uid, name, req);
   }
 
   @Features(AdminPanelFeature.DeleteAccount)
@@ -780,6 +776,32 @@ export class AccountController {
     return Promise.all(promises);
   }
 
+  /** Finds an account by email or uid; a malformed uid finds nothing. */
+  private async findAccountByLocator(
+    locator: string
+  ): Promise<Account | undefined> {
+    if (/@/.test(locator)) {
+      return this.db.account
+        .query()
+        .select(ACCOUNT_COLUMNS.map((c) => 'accounts.' + c))
+        .innerJoin('emails', 'emails.uid', 'accounts.uid')
+        .where('emails.normalizedEmail', locator.toLocaleLowerCase())
+        .first();
+    }
+
+    let uidBuffer;
+    try {
+      uidBuffer = uuidTransformer.to(locator);
+    } catch (err) {
+      Sentry.captureException(err, { extra: { locator } });
+      return undefined;
+    }
+    return this.db.account
+      .query()
+      .select(ACCOUNT_COLUMNS)
+      .findOne({ uid: uidBuffer });
+  }
+
   @Features(AdminPanelFeature.AccountReset)
   @AuditLog()
   @Post('reset')
@@ -800,32 +822,7 @@ export class AccountController {
     for (const locator of locatorList) {
       this.log.info('resetAccounts', { locator, user });
 
-      let account: Account | undefined;
-      if (/@/.test(locator)) {
-        account = await this.db.account
-          .query()
-          .select(ACCOUNT_COLUMNS.map((c) => 'accounts.' + c))
-          .innerJoin('emails', 'emails.uid', 'accounts.uid')
-          .where('emails.normalizedEmail', locator.toLocaleLowerCase())
-          .first();
-      } else if (/.*/.test(locator)) {
-        const uidBuffer = (() => {
-          try {
-            return uuidTransformer.to(locator);
-          } catch (err) {
-            Sentry.captureException(err, { extra: { locator } });
-          }
-          return null;
-        })();
-
-        if (uidBuffer) {
-          account = await this.db.account
-            .query()
-            .select(ACCOUNT_COLUMNS)
-            .findOne({ uid: uidBuffer });
-        }
-      }
-
+      const account = await this.findAccountByLocator(locator);
       if (!account) {
         status.push({ locator, status: AccountResetStatus.NoAccount });
       } else {
@@ -850,7 +847,7 @@ export class AccountController {
           account.emails = await Email.findByUid(account.uid);
           await this.emailService.sendPasswordChangeRequired(account);
 
-          await this.recordAdminSecurityEvent(
+          await this.accountState.writeSecurityEvent(
             account.uid,
             'account.must_reset' as SecurityEventNames,
             req
@@ -872,6 +869,47 @@ export class AccountController {
         );
       } catch (err) {
         Sentry.captureException(err);
+      }
+    }
+
+    return status;
+  }
+
+  @Features(AdminPanelFeature.BulkDisableAccounts)
+  @AuditLog()
+  @Post('bulk-disable')
+  public async disableAccounts(
+    @Body('locators') locators: string | string[],
+    @CurrentUser() user: string,
+    @Req() req: Request
+  ) {
+    this.eventLogging.onEvent(EventNames.DisableAccounts);
+
+    const locatorList = Array.isArray(locators) ? locators : [locators];
+    if (locatorList.length > 1000) {
+      throw new BadRequestException('Provide at most 1000 account locators.');
+    }
+
+    const status: AccountDisableResponse[] = [];
+    for (const locator of locatorList) {
+      this.log.info('disableAccounts', { locator, user });
+
+      try {
+        const account = await this.findAccountByLocator(locator);
+        if (!account) {
+          status.push({ locator, status: AccountDisableStatus.NoAccount });
+          continue;
+        }
+        const disabled = await this.accountState.disable(account.uid, req);
+        status.push({
+          locator,
+          status: disabled
+            ? AccountDisableStatus.Success
+            : AccountDisableStatus.NoAccount,
+        });
+      } catch (err) {
+        Sentry.captureException(err);
+        status.push({ locator, status: AccountDisableStatus.Failure });
       }
     }
 
@@ -1126,12 +1164,14 @@ export class AccountController {
           }
         );
       },
+      // The admin panel never needs the raw sessionTokenId; redact it at the
+      // source so it cannot leak into the response.
+      serializeSessionTokenId: () => '[REDACTED]',
     });
 
     return (await factory.build('', 'en'))
       .sort((a, b) => (b.lastAccessTime || 0) - (a.lastAccessTime || 0))
       .map((x) => {
-        if (x.sessionTokenId) x.sessionTokenId = '[REDACTED]';
         if (x.refreshTokenId) x.refreshTokenId = '[REDACTED]';
         return x;
       });

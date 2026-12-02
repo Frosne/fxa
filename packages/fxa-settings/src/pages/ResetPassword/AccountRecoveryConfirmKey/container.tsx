@@ -6,9 +6,13 @@ import React, { useState } from 'react';
 import { useLocation } from 'react-router';
 import base32Decode from 'base32-decode';
 
-import { decryptRecoveryKeyData } from 'fxa-auth-client/lib/recoveryKey';
-import { useAccount, useConfig } from '../../../models';
 import {
+  decryptRecoveryKeyData,
+  getRecoveryKeyIdByUid,
+} from 'fxa-auth-client/lib/recoveryKey';
+import { useConfig } from '../../../models';
+import {
+  useAuthClient,
   useFtlMsgResolver,
   useSensitiveDataClient,
 } from '../../../models/hooks';
@@ -28,7 +32,7 @@ const AccountRecoveryConfirmKeyContainer = ({
 }) => {
   const [errorMessage, setErrorMessage] = useState('');
   const [isSubmitDisabled, setIsSubmitDisabled] = useState(true);
-  const account = useAccount();
+  const authClient = useAuthClient();
   const config = useConfig();
   const ftlMsgResolver = useFtlMsgResolver();
   const location = useLocation();
@@ -70,15 +74,14 @@ const AccountRecoveryConfirmKeyContainer = ({
     fetchedAccountResetToken: string,
     recoveryKey: string
   ) => {
-    // TODO in FXA-9672: do not use Account model in reset password pages
-    const { recoveryData, recoveryKeyId } = await account.getRecoveryKeyBundle(
-      fetchedAccountResetToken,
-      recoveryKey,
-      uid
-    );
-
     const decodedRecoveryKey = base32Decode(recoveryKey, 'Crockford');
     const uint8RecoveryKey = new Uint8Array(decodedRecoveryKey);
+    const recoveryKeyId = await getRecoveryKeyIdByUid(uint8RecoveryKey, uid);
+
+    const { recoveryData } = await authClient.getRecoveryKey(
+      fetchedAccountResetToken,
+      recoveryKeyId
+    );
 
     const { kB } = await decryptRecoveryKeyData(
       uint8RecoveryKey,
@@ -106,12 +109,11 @@ const AccountRecoveryConfirmKeyContainer = ({
     try {
       let fetchedAccountResetToken = accountResetToken;
       if (!fetchedAccountResetToken) {
-        // TODO in FXA-9672: do not use Account model in reset password pages
-        fetchedAccountResetToken = await account.passwordForgotVerifyCode(
-          token,
+        const verifyCodeResult = await authClient.passwordForgotVerifyCode(
           code,
-          true
+          token
         );
+        fetchedAccountResetToken = verifyCodeResult.accountResetToken;
         setAccountResetToken(fetchedAccountResetToken);
       }
       await getRecoveryBundleAndNavigate(fetchedAccountResetToken, recoveryKey);

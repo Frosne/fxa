@@ -10,11 +10,13 @@ import {
   useFtlMsgResolver,
   useSensitiveDataClient,
 } from '../../../models';
-import { AuthUiErrors } from '../../../lib/auth-errors/auth-errors';
 import { useFinishOAuthFlowHandler } from '../../../lib/oauth/hooks';
 import { useSigninAvatar } from '../useSigninAvatar';
 import { useNavigateWithQuery } from '../../../lib/hooks';
-import { getLocalizedErrorMessage } from '../../../lib/error-utils';
+import {
+  getLocalizedErrorMessage,
+  isIncorrectPassword,
+} from '../../../lib/error-utils';
 import GleanMetrics from '../../../lib/glean';
 import OAuthDataError from '../../../components/OAuthDataError';
 import AppLayout from '../../../components/AppLayout';
@@ -55,6 +57,7 @@ const SigninPasskeyFallbackContainer = ({
   const email = signinState?.email;
   const uid = signinState?.uid;
   const passkeySurface = location.state?.passkeySurface ?? 'emailfirst';
+  const passkeyFallbackCause = location.state?.passkeyFallbackCause;
   const metricsContext = useMemo(
     () => queryParamsToMetricsContext(flowQueryParams),
     [flowQueryParams]
@@ -85,11 +88,11 @@ const SigninPasskeyFallbackContainer = ({
         ));
       } catch (err) {
         const errno = (err as { errno?: number })?.errno;
-        const isIncorrectPassword =
-          errno === AuthUiErrors.INCORRECT_PASSWORD.errno;
         GleanMetrics.passkeyEnterPassword.submitFrontendError({
           event: {
-            reason: isIncorrectPassword ? 'incorrect_password' : 'server_error',
+            reason: isIncorrectPassword(errno)
+              ? 'incorrect_password'
+              : 'server_error',
           },
         });
         return {
@@ -168,6 +171,7 @@ const SigninPasskeyFallbackContainer = ({
   );
 
   const missingSigninState = !sessionToken || !email || !uid;
+  const cmsInfo = integration.getCmsInfo();
 
   useEffect(() => {
     if (!oAuthDataError && missingSigninState) {
@@ -180,7 +184,7 @@ const SigninPasskeyFallbackContainer = ({
   }
 
   if (missingSigninState) {
-    return <AppLayout loading />;
+    return <AppLayout loading cmsInfo={cmsInfo} />;
   }
 
   return (
@@ -191,6 +195,8 @@ const SigninPasskeyFallbackContainer = ({
         avatarData,
         avatarLoading,
         passkeySurface,
+        cmsInfo,
+        passkeyFallbackCause,
       }}
     />
   );

@@ -5,13 +5,13 @@
 const hex = (v) => (Buffer.isBuffer(v) ? v.toString('hex') : v);
 
 const { config } = require('../../../config');
-const encrypt = require('fxa-shared/auth/encrypt');
+const encrypt = require('@fxa/shared/crypto');
 const mysql = require('./mysql');
 const redis = require('./redis');
 const AccessToken = require('./accessToken');
-const { SHORT_ACCESS_TOKEN_TTL_IN_MS } = require('fxa-shared/oauth/constants');
+const { SHORT_ACCESS_TOKEN_TTL_IN_MS } = require('@fxa/accounts/oauth');
 const RefreshTokenMetadata = require('./refreshTokenMetadata');
-const { ConnectedServicesDb } = require('fxa-shared/connected-services');
+const { ConnectedServicesDb } = require('@fxa/accounts/connected-services');
 const resolveScopesForService = require('./resolve-scopes-for-service');
 
 const JWT_ACCESS_TOKENS_ENABLED = config.get(
@@ -55,6 +55,14 @@ const EXCHANGE_ALLOWED_CLIENTS_FOR_SERVICE = new Map(
     service,
     new Set((clientIds || []).map((c) => c.toLowerCase())),
   ])
+);
+
+// clientId -> service for clients that sign in without their service's
+// canonical scope. Bandaid; see oauthServer.exchange.serviceForClient.
+const EXCHANGE_SERVICE_FOR_CLIENT = new Map(
+  Object.entries(config.get('oauthServer.exchange.serviceForClient') || {}).map(
+    ([clientId, service]) => [clientId.toLowerCase(), service]
+  )
 );
 
 // `/oauth/authorization` scope resolution: per-service base scope set,
@@ -321,9 +329,7 @@ class OauthDB extends ConnectedServicesDb {
   }
 
   // Upserts a consent row for each scope under (uid, service, clientId) in a
-  // single atomic statement. When the dualWriteV2 flag is on, the row is also
-  // written to accountAuthorizations_v2 (FXA-14169); the v2 write is isolated
-  // so it never affects the v1 write.
+  // single atomic statement.
   async recordSignInConsents({ uid, scopes, service, clientId, now }) {
     await this.ready();
     await this.mysql._upsertAccountConsents(
@@ -331,8 +337,7 @@ class OauthDB extends ConnectedServicesDb {
       scopes,
       service,
       clientId,
-      now || Date.now(),
-      config.get('oauthServer.accountAuthorizations.dualWriteV2')
+      now || Date.now()
     );
   }
 
@@ -343,8 +348,7 @@ class OauthDB extends ConnectedServicesDb {
     const row = await this.mysql._findAccountConsentForSignIn(
       uid,
       scope,
-      service,
-      config.get('oauthServer.accountAuthorizations.readV2')
+      service
     );
     return !!row;
   }
@@ -373,8 +377,7 @@ class OauthDB extends ConnectedServicesDb {
     const hasConsent = await this.mysql._hasConsentForScope(
       uid,
       scope,
-      service,
-      config.get('oauthServer.accountAuthorizations.readV2')
+      service
     );
     if (hasConsent) {
       return { result: EXCHANGE_DECISION.ALLOWED, service };
@@ -403,22 +406,14 @@ class OauthDB extends ConnectedServicesDb {
   // Used for the browser-service grain of the first-authorization signal.
   async hasConsentForService(uid, service) {
     await this.ready();
-    return this.mysql._hasConsentForService(
-      uid,
-      service,
-      config.get('oauthServer.accountAuthorizations.readV2')
-    );
+    return this.mysql._hasConsentForService(uid, service);
   }
 
   // True iff the user has any prior consent for this client (any scope/service).
   // Used for the web-RP grain of the first-authorization signal.
   async hasConsentForClient(uid, clientId) {
     await this.ready();
-    return this.mysql._hasConsentForClient(
-      uid,
-      clientId,
-      config.get('oauthServer.accountAuthorizations.readV2')
-    );
+    return this.mysql._hasConsentForClient(uid, clientId);
   }
 
   async deleteAllConsentsForUser(uid) {
@@ -502,6 +497,19 @@ class OauthDB extends ConnectedServicesDb {
   // Returns undefined for scopes that no service owns.
   getServiceForCanonicalScope(scope) {
     return EXCHANGE_SCOPE_TO_SERVICE.get(scope);
+  }
+
+  // Bandaid (FXA-14724, removal FXA-14813). Service a client's sign-ins are
+  // attributed to when none of the requested scopes is canonical. Only
+  // services present in serviceScopes are returned, so a mapping to a service
+  // not yet configured is inert.
+  getFallbackServiceForClient(clientId) {
+    const service = EXCHANGE_SERVICE_FOR_CLIENT.get(
+      (clientId || '').toLowerCase()
+    );
+    return service && EXCHANGE_KNOWN_SERVICES.has(service)
+      ? service
+      : undefined;
   }
 
   // Server-side scope resolution when scope is missing, service is present,

@@ -43,7 +43,7 @@ const SigninCached = ({
   finishOAuthFlowHandler,
   localizedSuccessBannerHeading,
   localizedSuccessBannerDescription,
-  isSignedIntoFirefox = false,
+  hasBrowserAccount = false,
   setCurrentSplitLayout,
   onSessionExpired,
   supportsKeysOptionalLogin,
@@ -70,7 +70,7 @@ const SigninCached = ({
     legalTerms,
     cmsInfo,
     cachedPageCms,
-    title,
+    cmsPageTitle,
     splitLayout,
     additionalAccessibilityInfo,
     localizedBannerError,
@@ -86,7 +86,7 @@ const SigninCached = ({
   // the Sync scope is not requested, so Mobile cannot use another account because
   // they cannot sign in without Sync.
   const hideAccountSwitchLink =
-    isSignedIntoFirefox &&
+    hasBrowserAccount &&
     integration.isFirefoxClient() &&
     !!integration.getService();
 
@@ -214,8 +214,16 @@ const SigninCached = ({
     authClient,
   ]);
 
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'signin-cached-page-title',
+    'Sign in'
+  );
+
   return (
-    <AppLayout {...{ cmsInfo, title, splitLayout, setCurrentSplitLayout }}>
+    <AppLayout
+      {...{ cmsInfo, cmsPageTitle, splitLayout, setCurrentSplitLayout }}
+      title={localizedPageTitle}
+    >
       {(localizedSuccessBannerHeading || localizedSuccessBannerDescription) && (
         <Banner
           type="success"

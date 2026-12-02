@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import React, { useLayoutEffect } from 'react';
+import React, { createContext, useLayoutEffect } from 'react';
 import mozLogo from '@fxa/shared/assets/images/moz-logo-bw-rgb.svg';
 import LinkExternal from 'fxa-react/components/LinkExternal';
 import { useLocalization } from '@fluent/react';
@@ -11,16 +11,16 @@ import classNames from 'classnames';
 import { RelierCmsInfo } from '../../models/integrations';
 import { LocaleToggle } from '../LocaleToggle';
 import { DarkModeToggle } from '../DarkModeToggle';
+import UnifiedFooter from '../Footer';
 import { useConfig } from '../../models/hooks';
 import { CardLoadingSpinner } from '../CardLoadingSpinner';
 
-type AppLayoutProps = {
-  // TODO: FXA-6803 - the title prop should be made mandatory
-  // the string should be localized
+type AppLayoutBaseProps = {
   /**
-   * `title` takes precedence over the `cmsInfo.shared.pageTitle` if both are present.
+   * A relying party's page-level CMS title. Takes precedence over
+   * `cmsInfo.shared.pageTitle`, which takes precedence over `title`.
    */
-  title?: string;
+  cmsPageTitle?: string;
   children?: React.ReactNode;
   widthClass?: string;
   cmsInfo?: RelierCmsInfo;
@@ -47,8 +47,22 @@ type AppLayoutProps = {
   setCurrentSplitLayout?: (value: boolean) => void;
 };
 
+type AppLayoutProps = AppLayoutBaseProps &
+  (
+    | { loading: true; title?: string }
+    | {
+        loading?: boolean;
+        /** Localized page title, shown before the product name in the tab. */
+        title: string;
+      }
+  );
+
+/** True inside `AppLayout`, which owns the page title. */
+export const AppLayoutContext = createContext(false);
+
 export const AppLayout = ({
   title,
+  cmsPageTitle,
   children,
   widthClass,
   cmsInfo,
@@ -72,24 +86,37 @@ export const AppLayout = ({
   }, [splitLayout, setCurrentSplitLayout]);
 
   const cmsBackgrounds = cmsInfo?.shared?.backgrounds;
-  const cmsPageTitle = cmsInfo?.shared?.pageTitle;
   const cmsHeaderLogoUrl = cmsInfo?.shared?.headerLogoUrl;
   const cmsHeaderLogoAltText = cmsInfo?.shared?.headerLogoAltText;
 
-  const overrideTitle = title ? title : cmsPageTitle;
+  const pageTitle = cmsPageTitle || cmsInfo?.shared?.pageTitle || title;
 
   const favicon = cmsInfo?.shared?.favicon;
 
   const showLocaleToggle = config.featureFlags?.showLocaleToggle;
   const showDarkModeToggle = config.darkMode?.enabled;
+  const unifiedFooter = config.featureFlags?.unifiedFooter;
+
+  // The mobile pairing screens carry their own Firefox lockup instead of the
+  // Mozilla logo header, and their loading states match.
+  const isMobilePairingScreen =
+    window.location.pathname?.startsWith('/pair/supplicant') ?? false;
+
+  // Pairing pages are for mobile, so they offer no locale or theme choice.
+  const pathname = window.location.pathname;
+  const showFooter = pathname !== '/pair' && !pathname?.startsWith('/pair/');
 
   return (
-    <>
-      <Head {...{ title: overrideTitle, favicon }} />
+    <AppLayoutContext.Provider value={true}>
+      <Head {...{ title: pageTitle, favicon }} />
       <div
         className={classNames(
           'flex min-h-screen flex-col items-center dark:bg-grey-900',
           whiteBackground && 'bg-white',
+          // Transparent so the body background (bg-canvas) shows through; CMS backgrounds set their own.
+          !whiteBackground &&
+            !cmsBackgrounds?.defaultLayout &&
+            'nova:bg-transparent',
           cmsBackgrounds?.defaultLayout &&
             'mobileLandscape:[background:var(--cms-bg)]',
           splitLayout && 'mobileLandscape:relative'
@@ -104,46 +131,48 @@ export const AppLayout = ({
         data-testid="app"
       >
         <div id="body-top" className="w-full hidden mobileLandscape:block" />
-        <header
-          className={classNames(
-            'w-full px-6 py-4 mobileLandscape:py-6',
-            cmsBackgrounds?.header &&
-              'mobileLandscape:[background:var(--cms-header-bg)]',
-            // Absolute position so the background-image can optionally show through.
-            splitLayout && !cmsBackgrounds?.header && 'desktop:absolute'
-          )}
-          style={
-            cmsBackgrounds?.header
-              ? ({
-                  '--cms-header-bg': cmsBackgrounds.header,
-                } as React.CSSProperties)
-              : undefined
-          }
-        >
-          <LinkExternal
-            rel="author"
-            href="https://www.mozilla.org/about/?utm_source=firefox-accounts&amp;utm_medium=Referral"
-            className="mobileLandscape:inline-block"
-          >
-            {cmsHeaderLogoUrl ? (
-              <img
-                src={cmsHeaderLogoUrl}
-                alt={cmsHeaderLogoAltText || 'logo'}
-                className="h-auto w-[140px] mx-0"
-              />
-            ) : (
-              <img
-                src={mozLogo}
-                alt={l10n.getString(
-                  'app-footer-mozilla-logo-label',
-                  null,
-                  'Mozilla logo'
-                )}
-                className="h-auto w-[140px] mx-0 dark:invert"
-              />
+        {!isMobilePairingScreen && (
+          <header
+            className={classNames(
+              'w-full px-6 py-4 mobileLandscape:py-6',
+              cmsBackgrounds?.header &&
+                'mobileLandscape:[background:var(--cms-header-bg)]',
+              // Absolute position so the background-image can optionally show through.
+              splitLayout && !cmsBackgrounds?.header && 'desktop:absolute'
             )}
-          </LinkExternal>
-        </header>
+            style={
+              cmsBackgrounds?.header
+                ? ({
+                    '--cms-header-bg': cmsBackgrounds.header,
+                  } as React.CSSProperties)
+                : undefined
+            }
+          >
+            <LinkExternal
+              rel="author"
+              href="https://www.mozilla.org/about/?utm_source=firefox-accounts&amp;utm_medium=Referral"
+              className="mobileLandscape:inline-block"
+            >
+              {cmsHeaderLogoUrl ? (
+                <img
+                  src={cmsHeaderLogoUrl}
+                  alt={cmsHeaderLogoAltText || 'logo'}
+                  className="h-auto w-[140px] mx-0"
+                />
+              ) : (
+                <img
+                  src={mozLogo}
+                  alt={l10n.getString(
+                    'app-footer-mozilla-logo-label',
+                    null,
+                    'Mozilla logo'
+                  )}
+                  className="h-auto w-[140px] mx-0 dark:invert"
+                />
+              )}
+            </LinkExternal>
+          </header>
+        )}
 
         {!splitLayout ? (
           <>
@@ -173,20 +202,23 @@ export const AppLayout = ({
                 )}
               </section>
             </main>
-            {(showLocaleToggle || showDarkModeToggle) && (
-              <footer className="w-full py-2 px-4 mobileLandscape:mx-8 mobileLandscape:pb-4 flex text-grey-400 dark:text-grey-300">
-                {showLocaleToggle && (
-                  <div className="w-full mobileLandscape:w-auto flex items-center mobileLandscape:ms-10">
-                    <LocaleToggle />
-                  </div>
-                )}
-                {showDarkModeToggle && (
-                  <div className="w-full mobileLandscape:w-auto flex items-center mobileLandscape:ms-10">
-                    <DarkModeToggle />
-                  </div>
-                )}
-              </footer>
-            )}
+            {unifiedFooter && showFooter && <UnifiedFooter />}
+            {!unifiedFooter &&
+              showFooter &&
+              (showLocaleToggle || showDarkModeToggle) && (
+                <footer className="w-full py-2 px-4 mobileLandscape:mx-8 mobileLandscape:pb-4 flex text-grey-400 dark:text-grey-300 nova:text-deemphasized">
+                  {showLocaleToggle && (
+                    <div className="w-full mobileLandscape:w-auto flex items-center mobileLandscape:ms-10">
+                      <LocaleToggle />
+                    </div>
+                  )}
+                  {showDarkModeToggle && (
+                    <div className="w-full mobileLandscape:w-auto flex items-center mobileLandscape:ms-10">
+                      <DarkModeToggle />
+                    </div>
+                  )}
+                </footer>
+              )}
           </>
         ) : (
           <div className="flex flex-col desktop:flex-row w-full flex-1">
@@ -211,7 +243,7 @@ export const AppLayout = ({
                   : undefined
               }
             />
-            <div className="mobileLandscape:items-center desktop:bg-white desktop:dark:bg-grey-800 desktop:ml-auto flex flex-col flex-1">
+            <div className="mobileLandscape:items-center desktop:bg-white desktop:nova:bg-box desktop:ml-auto flex flex-col flex-1">
               <main className="flex justify-center mobileLandscape:items-center flex-1">
                 {loading ? (
                   <section>
@@ -223,24 +255,29 @@ export const AppLayout = ({
                   </section>
                 )}
               </main>
-              <footer className="w-full py-2 px-6 tablet:px-10 flex text-grey-400 dark:text-grey-300">
-                {showLocaleToggle && (
-                  <div className="w-full mobileLandscape:w-auto flex items-center">
-                    <LocaleToggle />
-                  </div>
-                )}
-                {showDarkModeToggle && (
-                  <div className="w-full mobileLandscape:w-auto flex items-center mobileLandscape:ms-10">
-                    <DarkModeToggle />
-                  </div>
-                )}
-              </footer>
+              {unifiedFooter && showFooter && (
+                <UnifiedFooter className="desktop:bg-transparent" />
+              )}
+              {!unifiedFooter && showFooter && (
+                <footer className="w-full py-2 px-6 tablet:px-10 flex text-grey-400 dark:text-grey-300 nova:text-deemphasized">
+                  {showLocaleToggle && (
+                    <div className="w-full mobileLandscape:w-auto flex items-center">
+                      <LocaleToggle />
+                    </div>
+                  )}
+                  {showDarkModeToggle && (
+                    <div className="w-full mobileLandscape:w-auto flex items-center mobileLandscape:ms-10">
+                      <DarkModeToggle />
+                    </div>
+                  )}
+                </footer>
+              )}
             </div>
           </div>
         )}
       </div>
       <div id="body-bottom" className="w-full block mobileLandscape:hidden" />
-    </>
+    </AppLayoutContext.Provider>
   );
 };
 

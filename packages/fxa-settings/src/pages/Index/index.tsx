@@ -88,6 +88,13 @@ export const Index = ({
 
   const authInProgress = isSubmitting || passkey.isLoading;
 
+  const showPasskeyBanner = showPasskeySignin && !!passkey.banner;
+  useEffect(() => {
+    if (showPasskeyBanner) {
+      setSuccessBannerMessage('');
+    }
+  }, [showPasskeyBanner, setSuccessBannerMessage]);
+
   const legalTerms = integration.getLegalTerms();
 
   const emailEngageEventEmitted = useRef(false);
@@ -122,10 +129,8 @@ export const Index = ({
       emailEngageEventEmitted.current = true;
     }
 
-    if (errorBannerMessage || successBannerMessage) {
-      // TODO improve this, needs height or some animation, FXA-9143
+    if (errorBannerMessage) {
       setErrorBannerMessage('');
-      setSuccessBannerMessage('');
     }
     if (tooltipErrorMessage) {
       setTooltipErrorMessage('');
@@ -140,12 +145,22 @@ export const Index = ({
   });
 
   const cmsInfo = integration.getCmsInfo();
-  const title = cmsInfo?.EmailFirstPage?.pageTitle;
+  const cmsPageTitle = cmsInfo?.EmailFirstPage?.pageTitle;
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'index-page-title',
+    'Sign in or create an account'
+  );
   const splitLayout = cmsInfo?.EmailFirstPage?.splitLayout;
 
   return (
     <AppLayout
-      {...{ cmsInfo, title, splitLayout, setCurrentSplitLayout }}
+      {...{
+        cmsInfo,
+        cmsPageTitle,
+        splitLayout,
+        setCurrentSplitLayout,
+      }}
+      title={localizedPageTitle}
       loading={passkey.isNavigating}
     >
       {cmsInfo ? (
@@ -247,7 +262,7 @@ export const Index = ({
       </form>
 
       {isSync && (
-        <p className="mt-5 text-xs text-grey-500">
+        <p className="mt-5 text-xs text-grey-500 nova:text-deemphasized">
           <FtlMsg id="index-account-info">
             A Mozilla account also unlocks access to more privacy-protecting
             products from Mozilla.

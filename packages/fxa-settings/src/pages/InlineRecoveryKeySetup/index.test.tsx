@@ -7,6 +7,17 @@ import { renderWithLocalizationProvider } from 'fxa-react/lib/test-utils/localiz
 import { Subject } from './mocks';
 import { Constants } from '../../lib/constants';
 import * as ReactUtils from '../../../../fxa-react/lib/utils';
+import GleanMetrics from '../../lib/glean';
+
+jest.mock('../../lib/glean', () => ({
+  __esModule: true,
+  default: { recoveryKey: { downloadView: jest.fn(), hintView: jest.fn() } },
+}));
+
+const mockNavigateWithQuery = jest.fn();
+jest.mock('../../lib/hooks/useNavigateWithQuery', () => ({
+  useNavigateWithQuery: () => mockNavigateWithQuery,
+}));
 
 function mockReactUtilsModule() {
   jest.spyOn(ReactUtils, 'hardNavigate').mockImplementation(() => {});
@@ -15,6 +26,7 @@ function mockReactUtilsModule() {
 describe('InlineRecoveryKeySetup', () => {
   beforeEach(() => {
     localStorage.clear();
+    mockNavigateWithQuery.mockClear();
     mockReactUtilsModule();
   });
 
@@ -54,6 +66,9 @@ describe('InlineRecoveryKeySetup', () => {
     screen.getByRole('heading', {
       name: 'Places to store your key:',
     });
+    expect(GleanMetrics.recoveryKey.downloadView).toHaveBeenCalledWith({
+      event: { flow: 'inline' },
+    });
   });
   it('renders as expected, step 3', () => {
     renderWithLocalizationProvider(<Subject currentStep={3} />);
@@ -64,6 +79,9 @@ describe('InlineRecoveryKeySetup', () => {
     screen.getByRole('heading', {
       name: 'Add a hint to help find your key',
     });
+    expect(GleanMetrics.recoveryKey.hintView).toHaveBeenCalledWith({
+      event: { flow: 'inline' },
+    });
   });
 
   it('clicks `do it later` navigates to `pair`', async () => {
@@ -71,7 +89,8 @@ describe('InlineRecoveryKeySetup', () => {
     await act(async () => {
       fireEvent.click(await screen.findByText('Do it later'));
     });
-    expect(ReactUtils.hardNavigate).toHaveBeenCalledWith('/pair', {}, true);
+    expect(mockNavigateWithQuery).toHaveBeenCalledWith('/pair');
+    expect(ReactUtils.hardNavigate).not.toHaveBeenCalled();
     expect(
       localStorage.getItem(
         Constants.DISABLE_PROMO_ACCOUNT_RECOVERY_KEY_DO_IT_LATER

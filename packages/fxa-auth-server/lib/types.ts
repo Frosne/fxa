@@ -5,7 +5,7 @@ import { AuthCredentials, Request, RequestApplicationState } from '@hapi/hapi';
 import { Token } from 'typedi';
 import { Logger } from 'mozlog';
 import { ConfigType } from '../config';
-import { PasswordForgotToken } from 'fxa-shared/db/models/auth';
+import { PasswordForgotToken } from '@fxa/shared/db/mysql/legacy/models/auth';
 
 /**
  * Auth-Server specific interfaces to use objects.
@@ -97,6 +97,7 @@ export interface AuthRequest extends Request {
   setMetricsFlowCompleteSignal: any;
   emitMetricsEvent: any;
   stashMetricsContext: any;
+  getStashedMetricsContext: any;
   propagateMetricsContext: any;
   gatherMetricsContext: any;
 }
@@ -114,7 +115,9 @@ export interface AuthLogger extends Logger {
   notifyAttachedServices(
     serviceName: string,
     request: AuthRequest,
-    data: Record<string, any>
+    data: Record<string, any>,
+    // Called once the SNS publish settles; the returned promise does not wait for it.
+    onSent?: (err?: Error | null) => void
   ): Promise<void>;
 
   activityEvent(data: Record<string, any>): void;

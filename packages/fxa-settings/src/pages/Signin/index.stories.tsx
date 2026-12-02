@@ -65,6 +65,20 @@ export const NonCachedSyncBrowserServiceAccountHasPassword: Story = {
   name: 'Non-Cached > Sync browser service > Account has password',
 };
 
+// set_password sends an account that already has a password here, e.g. from
+// /pair or Firefox's "turn on Sync" without the Sync key; the submit button
+// reads "Start syncing".
+export const NonCachedSyncBrowserServiceSentFromSetPassword: Story = {
+  ...story({
+    serviceName: MozServices.FirefoxSync,
+    hasLinkedAccount: true,
+    hasPassword: true,
+    integration: createMockSigninOAuthNativeSyncIntegration(),
+    locationState: { origin: 'post-verify-set-password' },
+  }),
+  name: 'Non-Cached > Sync browser service > Sent from set_password',
+};
+
 export const NonCachedSyncBrowserServicePasswordlessAccount: Story = {
   ...story({
     serviceName: MozServices.FirefoxSync,
@@ -163,6 +177,7 @@ export const CachedNonSyncBrowserServiceWithPasswordlessCapabilitySignedIntoDesk
       }),
       supportsKeysOptionalLogin: true,
       isSignedIntoFirefox: true,
+      hasBrowserAccount: true,
     }),
     name: 'Cached > Non-Sync browser service > Browser has Sync keys optional capability > Account is signed into Firefox Desktop',
   };
@@ -194,6 +209,7 @@ export const CachedNonSyncBrowserServiceMobileAuthorizationFlow: Story = {
     }),
     supportsKeysOptionalLogin: false,
     isSignedIntoFirefox: true,
+    hasBrowserAccount: true,
   }),
   name: 'Cached > Non-Sync browser service > Browser does not have keys optional capability > Account is signed into Firefox Mobile',
 };
@@ -275,6 +291,7 @@ export const CachedSignedIntoFirefoxMobileWithService: Story = {
   ...story({
     sessionToken: MOCK_SESSION_TOKEN,
     isSignedIntoFirefox: true,
+    hasBrowserAccount: true,
     integration: createMockSigninOAuthNativeIntegration({
       service: OAuthNativeServices.Vpn,
       isSync: false,

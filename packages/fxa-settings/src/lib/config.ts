@@ -77,7 +77,6 @@ export interface Config {
     redirectUri: string;
     authorizationEndpoint: string;
   };
-  brandMessagingMode?: string;
   glean: {
     enabled: boolean;
     applicationId: string;
@@ -89,23 +88,32 @@ export interface Config {
     debugViewTag: string;
   };
   redirectAllowlist: string[];
-  showReactApp: {
-    signUpRoutes: boolean;
-    emailFirstRoutes: boolean;
-    pairRoutes: boolean;
-  };
   pairing: {
     browserBuild: 'firefox' | 'fenix';
     /** iOS URL scheme the pairing hand-off opens. See `pairing.ios_url_scheme`. */
     iosUrlScheme: string;
-    /**
-     * Whether a pairing QR scanned outside Firefox on iOS is handed off to the
-     * Firefox app. See `pairing.ios_handoff`.
-     */
-    iosHandoff: boolean;
     clients: string[];
     serverBaseUri: string;
     version: number;
+    /**
+     * Minutes within which a TOTP code this browser verified lets a 2FA
+     * account start a pairing without entering one again.
+     */
+    totpMaxAgeMinutes: number;
+    /** Minutes a v2 pairing page waits before it times out. */
+    qrTimeoutMinutes: number;
+    /**
+     * Lowest Firefox major version, per platform, that takes the v2 flow. A
+     * platform left out defers to the `pairingVersion` the browser reports in
+     * fxa_status. Setting `ios` is also what lets a pairing QR scanned outside
+     * Firefox on iOS hand the pair URL itself to the Firefox app; unset, the
+     * hand-off opens the connect hint page instead. See `pairing.v2_min_version`.
+     */
+    v2MinVersion: {
+      ios?: number;
+      android?: number;
+      desktop?: number;
+    };
   };
   mobileStoreLinks: {
     ios: string;
@@ -113,18 +121,20 @@ export interface Config {
   };
   rolloutRates?: {
     keyStretchV2?: number;
-    generalizedReactApp?: number;
   };
   featureFlags?: {
     keyStretchV2?: boolean;
     recoveryCodeSetupOnSyncSignIn?: boolean;
     showLocaleToggle?: boolean;
+    unifiedFooter?: boolean;
     paymentsNextSubscriptionManagement?: boolean;
     passkeysEnabled?: boolean;
     passkeyRegistrationEnabled?: boolean;
     passkeyAuthenticationEnabled?: boolean;
     passkeyPasswordlessSyncEnabled?: boolean;
     passwordlessEnabled?: boolean;
+    novaDesignSystem?: boolean;
+    syncDataDeletionEnabled?: boolean;
   };
   darkMode?: {
     enabled?: boolean;
@@ -138,6 +148,8 @@ export interface Config {
     l10nEnabled: boolean;
   };
   servicesWithEmailVerification: string[];
+  // Set by the content-server 404 and 500 handlers
+  errorPage?: 404 | 500;
 }
 
 export function getDefault() {
@@ -209,7 +221,6 @@ export function getDefault() {
       redirectUri: '',
       authorizationEndpoint: '',
     },
-    brandMessagingMode: 'prelaunch',
     glean: {
       enabled: false,
       applicationId: 'accounts_frontend_dev',
@@ -221,18 +232,15 @@ export function getDefault() {
       debugViewTag: '',
     },
     redirectAllowlist: ['localhost'],
-    showReactApp: {
-      signUpRoutes: false,
-      emailFirstRoutes: false,
-      pairRoutes: false,
-    },
     pairing: {
       browserBuild: 'firefox',
       iosUrlScheme: 'firefox',
-      iosHandoff: false,
       clients: [],
       serverBaseUri: 'wss://channelserver.services.mozilla.com',
       version: 1,
+      totpMaxAgeMinutes: 5,
+      qrTimeoutMinutes: 5,
+      v2MinVersion: {},
     },
     mobileStoreLinks: {
       ios: 'https://apps.apple.com/app/firefox-private-safe-browser/id989804926',
@@ -242,8 +250,10 @@ export function getDefault() {
     featureFlags: {
       recoveryCodeSetupOnSyncSignIn: false,
       showLocaleToggle: false,
+      unifiedFooter: false,
       paymentsNextSubscriptionManagement: false,
       passwordlessEnabled: false,
+      novaDesignSystem: false,
     },
     darkMode: {
       enabled: false,

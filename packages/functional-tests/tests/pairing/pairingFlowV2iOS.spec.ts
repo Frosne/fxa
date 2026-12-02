@@ -39,7 +39,7 @@
  *
  * Local target only, gated behind IOS_PAIRING_V2_ENABLED, and skipped by default in every
  * case. Prerequisites: the FxA stack
- * started with PAIRING_VERSION=2 and PAIRING_IOS_HANDOFF=true, a booted Simulator, a
+ * started with PAIRING_VERSION=2 and PAIRING_V2_MIN_VERSION_IOS=0, a booted Simulator, a
  * firefox-ios checkout built with `build-for-testing` for the SyncIntegrationTestPlan, and
  * Firefox Nightly for the authority (or FIREFOX_BINARY at a v2-capable build).
  */
@@ -57,6 +57,7 @@ import {
   extractChannelIdV2,
   waitForUrlContaining,
   waitForUrlContainingAny,
+  getServedPairingVersion,
 } from '../../lib/pairing-helpers';
 
 const ELIGIBLE_ENTRYPOINT_QS =
@@ -152,8 +153,9 @@ const DELIVERIES = [
  * Render `/pair` as a non-Firefox phone would and return the hand-off link it offers.
  *
  * The iOS descriptor makes `detectDevice` report iOS. The card renders only once `fxa_status`
- * goes unanswered, which is a timeout rather than a reply, so it is absent on first paint —
- * and only where the stack serves `PAIRING_IOS_HANDOFF=true`.
+ * goes unanswered, which is a timeout rather than a reply, so it is absent on first paint.
+ * The link carries the pair URL only where the stack serves an iOS minimum
+ * (`PAIRING_V2_MIN_VERSION_IOS`); without one it opens the connect hint page instead.
  */
 async function readHandoffDeepLink(
   browser: Browser,
@@ -188,7 +190,7 @@ test.describe.serial('v2 iOS pairing flow', () => {
 
   let supplicant: IOSSupplicant | undefined;
 
-  test.beforeEach(async ({}, testInfo) => {
+  test.beforeEach(async ({ browser, target }, testInfo) => {
     if (!process.env.IOS_PAIRING_V2_ENABLED) {
       testInfo.skip(
         true,
@@ -199,6 +201,13 @@ test.describe.serial('v2 iOS pairing flow', () => {
       testInfo.skip(
         true,
         'Firefox Nightly not found — install it, or set FIREFOX_BINARY to a v2-capable build'
+      );
+    }
+    const servedVersion = await getServedPairingVersion(browser, target);
+    if (servedVersion !== 2) {
+      testInfo.skip(
+        true,
+        `Needs the stack to serve config.pairing.version=2 (serving ${servedVersion})`
       );
     }
     supplicant = new IOSSupplicant();

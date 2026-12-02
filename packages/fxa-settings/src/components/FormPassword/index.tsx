@@ -4,9 +4,11 @@
 
 import { Localized } from '@fluent/react';
 import React, { useCallback, useState } from 'react';
-import { ReactComponent as ValidIcon } from './valid.svg';
-import { ReactComponent as InvalidIcon } from './invalid.svg';
-import { ReactComponent as UnsetIcon } from './unset.svg';
+import { ReactComponent as ValidIconLegacy } from './valid.svg';
+import { ReactComponent as InvalidIconLegacy } from './invalid.svg';
+import { ReactComponent as UnsetIconLegacy } from './unset.svg';
+import { ReactComponent as CheckmarkCircleFill } from '../Icons/nova/checkmark-circle-fill.min.svg';
+import { ReactComponent as CriticalFill } from '../Icons/nova/critical-fill.min.svg';
 import { UseFormReturn, ValidateResult } from 'react-hook-form';
 import LinkExternal from 'fxa-react/components/LinkExternal';
 import InputPassword from '../InputPassword';
@@ -14,6 +16,21 @@ import PasswordValidator from '../../lib/password-validator';
 import { SETTINGS_PATH } from '../../constants';
 import { logViewEvent, settingsViewName } from '../../lib/metrics';
 import { useNavigate } from 'react-router';
+import { sized, withNova } from '../../lib/nova';
+
+// Unset reuses the valid glyph, deemphasized, so it keeps the same footprint.
+const ValidIcon = withNova(
+  ValidIconLegacy,
+  sized(CheckmarkCircleFill, 'nova:text-icon-success', 16)
+);
+const InvalidIcon = withNova(
+  InvalidIconLegacy,
+  sized(CriticalFill, 'nova:text-icon-critical', 16)
+);
+const UnsetIcon = withNova(
+  UnsetIconLegacy,
+  sized(CheckmarkCircleFill, 'nova:text-deemphasized', 16)
+);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyFormReturn = UseFormReturn<any>;
@@ -36,6 +53,7 @@ type FormPasswordProps = {
     React.SetStateAction<string | undefined>
   >;
   onFocusMetricsEvent?: string;
+  onFirstFocus?: () => void;
   loading: boolean;
 };
 
@@ -69,6 +87,7 @@ export const FormPassword = ({
   currentPasswordErrorText,
   setCurrentPasswordErrorText,
   onFocusMetricsEvent,
+  onFirstFocus,
   loading,
 }: FormPasswordProps) => {
   // Eagerly read formState properties so react-hook-form's Proxy subscribes
@@ -85,8 +104,11 @@ export const FormPassword = ({
   const [hasFocused, setHasFocused] = useState(false);
 
   const onFocus = () => {
-    if (!hasFocused && onFocusMetricsEvent) {
-      logViewEvent(settingsViewName, onFocusMetricsEvent);
+    if (!hasFocused) {
+      if (onFocusMetricsEvent) {
+        logViewEvent(settingsViewName, onFocusMetricsEvent);
+      }
+      onFirstFocus?.();
       setHasFocused(true);
     }
   };
@@ -97,7 +119,7 @@ export const FormPassword = ({
         <h2>Password requirements</h2>
       </Localized>
       <ul
-        className="text-grey-400 dark:text-grey-200 text-xs m-3 list-inside"
+        className="text-deemphasized text-xs m-3 list-inside"
         data-testid="change-password-requirements"
       >
         <li data-testid="change-password-length">
@@ -187,7 +209,9 @@ export const FormPassword = ({
             label="Enter new password"
             className="mb-2"
             errorText={newPasswordErrorText}
-            onFocusCb={onFocusMetricsEvent ? onFocus : undefined}
+            onFocusCb={
+              onFocusMetricsEvent || onFirstFocus ? onFocus : undefined
+            }
             onChange={() => {
               if (newPasswordErrorText) {
                 setNewPasswordErrorText(undefined);
@@ -220,7 +244,9 @@ export const FormPassword = ({
           <InputPassword
             label="Confirm new password"
             onChange={() => trigger(['newPassword', 'confirmPassword'])}
-            onFocusCb={onFocusMetricsEvent ? onFocus : undefined}
+            onFocusCb={
+              onFocusMetricsEvent || onFirstFocus ? onFocus : undefined
+            }
             registration={register('confirmPassword', {
               required: true,
               validate: (value: string) => value === getValues().newPassword,

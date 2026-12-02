@@ -11,12 +11,13 @@ const flowMetrics = require('../flow-metrics');
 const logFlowEvent = require('../flow-event').logFlowEvent;
 const logger = require('../logging/log')('server.get-metrics-flow');
 const geodbConfig = config.get('geodb');
-const geodb = require('fxa-geodb')(geodbConfig);
-const remoteAddress =
-  require('fxa-shared/express/remote-address').remoteAddress(
-    config.get('clientAddressDepth')
-  );
-const geolocate = require('fxa-shared/express/geo-locate').geolocate(geodb)(
+const geodb = require('@fxa/shared/geodb').createGeoDBLookup(
+  geodbConfig.dbPath
+);
+const remoteAddress = require('@fxa/shared/express').remoteAddress(
+  config.get('clientAddressDepth')
+);
+const geolocate = require('@fxa/shared/express').geolocate(geodb)(
   remoteAddress
 )(logger);
 const { v4: uuidv4 } = require('uuid');
@@ -117,8 +118,7 @@ module.exports = function (config, glean) {
 
     metricsData.flowId = flowId;
     metricsData.location = geodbConfig.enabled ? geolocate(req) : {};
-    // Amplitude-specific device id, like the client-side equivalent
-    // created in app/scripts/lib/app-start.js. Transient for now,
+    // Amplitude-specific device id. Transient for now,
     // but will become persistent in due course.
     const deviceId = (metricsData.deviceId = uuidv4().replace(/-/g, ''));
 

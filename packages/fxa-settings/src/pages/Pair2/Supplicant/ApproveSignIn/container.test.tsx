@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { screen, waitFor } from '@testing-library/react';
+import { act, configure, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { renderWithLocalizationProvider } from 'fxa-react/lib/test-utils/localizationProvider';
 import { MemoryRouter } from 'react-router';
@@ -16,6 +16,7 @@ import {
   SupplicantState,
 } from '../../../../models';
 import { navigateWithQuery } from '../../../../lib/utilities';
+import { getDefault } from '../../../../lib/config';
 
 jest.mock('../../../../lib/utilities', () => ({
   ...jest.requireActual('../../../../lib/utilities'),
@@ -23,7 +24,7 @@ jest.mock('../../../../lib/utilities', () => ({
 }));
 
 type MockSupplicantIntegration = PairingSupplicantIntegration & {
-  destroy: jest.Mock;
+  cancel: jest.Mock;
 };
 
 /**
@@ -34,21 +35,23 @@ type MockSupplicantIntegration = PairingSupplicantIntegration & {
 function mockSupplicantIntegration({
   remoteMetadata = MOCK_METADATA_WITH_DEVICE_NAME as RemoteMetadata | null,
   canceledByAuthority = false,
+  state = SupplicantState.WaitingForAuthority,
 } = {}): MockSupplicantIntegration {
   const integration = Object.create(
     PairingSupplicantIntegration.prototype
   ) as MockSupplicantIntegration;
 
-  // Both are getters on the prototype, so they cannot be assigned.
+  // These are getters on the prototype, so they cannot be assigned.
   Object.defineProperty(integration, 'remoteMetadata', {
     get: () => remoteMetadata,
   });
   Object.defineProperty(integration, 'canceledByAuthority', {
     get: () => canceledByAuthority,
   });
+  Object.defineProperty(integration, 'state', { get: () => state });
 
   return Object.assign(integration, {
-    destroy: jest.fn().mockResolvedValue(undefined),
+    cancel: jest.fn().mockResolvedValue(undefined),
     onStateChange: null,
   });
 }
@@ -96,14 +99,14 @@ describe('Pair2/Supplicant/ApproveSignIn container', () => {
     );
   });
 
-  it('blames a timeout when the flow fails on its own', () => {
+  it('reports an unknown reason when the flow fails on its own', () => {
     renderContainer();
 
     emitState(integration, SupplicantState.Failed);
 
     expect(navigateWithQuery).toHaveBeenCalledWith(
       '/pair/supplicant/timeout_and_cancel',
-      { state: { reason: 'timeout' } },
+      { state: { reason: 'unknown' } },
       true
     );
   });
@@ -123,18 +126,80 @@ describe('Pair2/Supplicant/ApproveSignIn container', () => {
     );
   });
 
+  // In v2 the authority can approve before this page subscribes.
+  it('navigates to the success screen when pairing completed before it mounted', () => {
+    integration = mockSupplicantIntegration({
+      state: SupplicantState.Complete,
+    });
+    renderContainer();
+
+    expect(navigateWithQuery).toHaveBeenCalledWith(
+      '/pair/supplicant/sync_success',
+      {},
+      true
+    );
+  });
+
+  it('leaves for the timeout screen when pairing failed before it mounted', () => {
+    integration = mockSupplicantIntegration({ state: SupplicantState.Failed });
+    renderContainer();
+
+    expect(navigateWithQuery).toHaveBeenCalledWith(
+      '/pair/supplicant/timeout_and_cancel',
+      { state: { reason: 'unknown' } },
+      true
+    );
+  });
+
+  it('names the cancel when the authority cancelled before it mounted', () => {
+    integration = mockSupplicantIntegration({
+      state: SupplicantState.Failed,
+      canceledByAuthority: true,
+    });
+    renderContainer();
+
+    expect(navigateWithQuery).toHaveBeenCalledWith(
+      '/pair/supplicant/timeout_and_cancel',
+      { state: { reason: 'canceled' } },
+      true
+    );
+  });
+
+  // The app root is StrictMode, which runs the mount effect twice in development.
+  it('navigates once under StrictMode when pairing completed before it mounted', () => {
+    integration = mockSupplicantIntegration({
+      state: SupplicantState.Complete,
+    });
+    configure({ reactStrictMode: true });
+    try {
+      renderContainer();
+    } finally {
+      configure({ reactStrictMode: false });
+    }
+
+    expect(navigateWithQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for the authority when it has not approved yet', () => {
+    renderContainer();
+
+    expect(navigateWithQuery).not.toHaveBeenCalled();
+  });
+
   describe('cancel', () => {
     const clickCancel = async () => {
       const user = userEvent.setup();
       await user.click(screen.getByRole('button', { name: 'Cancel' }));
     };
 
-    it('closes the channel before leaving for the cancel screen', async () => {
+    // The authority is left waiting on this channel, so it has to be told the
+    // pairing is over rather than left to infer it from the channel closing.
+    it('cancels the pairing before leaving for the cancel screen', async () => {
       renderContainer();
 
       await clickCancel();
 
-      await waitFor(() => expect(integration.destroy).toHaveBeenCalled());
+      await waitFor(() => expect(integration.cancel).toHaveBeenCalled());
       expect(navigateWithQuery).toHaveBeenCalledWith(
         '/pair/supplicant/timeout_and_cancel',
         { state: { reason: 'canceled' } },
@@ -146,7 +211,7 @@ describe('Pair2/Supplicant/ApproveSignIn container', () => {
     // keep them on a screen that is waiting on a pairing they cancelled.
     it('still leaves for the cancel screen when the channel cannot be closed', async () => {
       const err = new Error('channel server unreachable');
-      integration.destroy.mockRejectedValue(err);
+      integration.cancel.mockRejectedValue(err);
       renderContainer();
 
       await clickCancel();
@@ -187,6 +252,28 @@ describe('Pair2/Supplicant/ApproveSignIn container', () => {
 
     expect(() => renderContainer()).toThrow(
       'Invalid integration state. Remote meta data should be populated.'
+    );
+  });
+
+  // Neither device can tell an expired channel from a closed one, so a page
+  // that idles is the only timeout either side can report as one.
+  it('leaves for the timeout screen after idling for the pairing timeout', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(integration, 'destroy').mockResolvedValue(undefined);
+    renderContainer();
+
+    await act(() =>
+      jest.advanceTimersByTimeAsync(
+        getDefault().pairing.qrTimeoutMinutes * 60 * 1000
+      )
+    );
+    jest.useRealTimers();
+
+    expect(integration.destroy).toHaveBeenCalled();
+    expect(navigateWithQuery).toHaveBeenCalledWith(
+      '/pair/supplicant/timeout_and_cancel',
+      { state: { reason: 'timeout' } },
+      true
     );
   });
 });

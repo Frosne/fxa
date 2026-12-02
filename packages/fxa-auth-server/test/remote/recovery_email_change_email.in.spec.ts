@@ -12,7 +12,7 @@ const Client = require('../client')();
 const jwt = require('jsonwebtoken');
 const tokens = require('../../lib/tokens')({ trace: function () {} });
 const { setupAccountDatabase } = require('@fxa/shared/db/mysql/account');
-const { email: emailHelper } = require('fxa-shared');
+const { normalizeEmail } = require('@fxa/shared/email');
 const baseConfig = require('../../config').default.getProperties();
 
 async function generateMfaJwt(client: any) {
@@ -182,7 +182,7 @@ describe.each(testVersions)(
             .insertInto('emails')
             .values({
               email: someEmail,
-              normalizedEmail: emailHelper.helpers.normalizeEmail(someEmail),
+              normalizedEmail: normalizeEmail(someEmail),
               uid: Buffer.from(client.uid, 'hex'),
               emailCode: Buffer.from(
                 crypto.randomBytes(16).toString('hex'),
@@ -261,6 +261,29 @@ describe.each(testVersions)(
             expect(res).toBeTruthy();
           }
         }
+      });
+
+      it('returns 120 then 103 on reauth with a wrong password, before and after the signup email retry', async () => {
+        const mfaJwt = await generateMfaJwt(client);
+        await client.setPrimaryEmail(mfaJwt, secondEmail);
+        const wrongAuthPW = Buffer.alloc(32);
+
+        await expect(
+          client.api.sessionReauth(
+            client.sessionToken,
+            secondEmail,
+            wrongAuthPW
+          )
+        ).rejects.toMatchObject({ code: 400, errno: 120, email });
+
+        await expect(
+          client.api.sessionReauth(
+            client.sessionToken,
+            secondEmail,
+            wrongAuthPW,
+            { originalLoginEmail: secondEmail }
+          )
+        ).rejects.toMatchObject({ code: 400, errno: 103 });
       });
 
       it('can change password', async () => {

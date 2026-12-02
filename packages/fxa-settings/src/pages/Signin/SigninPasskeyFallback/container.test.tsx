@@ -13,7 +13,12 @@ import * as SigninUtilsModule from '../utils';
 import { Integration, IntegrationType } from '../../../models';
 import { MozServices } from '../../../lib/types';
 import { AuthUiErrors } from '../../../lib/auth-errors/auth-errors';
-import { MOCK_EMAIL, MOCK_SESSION_TOKEN, MOCK_UID } from '../../mocks';
+import {
+  MOCK_CMS_INFO,
+  MOCK_EMAIL,
+  MOCK_SESSION_TOKEN,
+  MOCK_UID,
+} from '../../mocks';
 import SigninPasskeyFallbackContainer from './container';
 import GleanMetrics from '../../../lib/glean';
 import { queryParamsToMetricsContext } from '../../../lib/metrics';
@@ -29,6 +34,7 @@ jest.mock('../../../lib/glean', () => ({
       submit: jest.fn(),
       submitFrontendError: jest.fn(),
       success: jest.fn(),
+      wrapUnusableBannerView: jest.fn(),
     },
     passkey: {
       authSuccess: jest.fn(),
@@ -164,6 +170,16 @@ describe('SigninPasskeyFallback container', () => {
           MOCK_EMAIL
         );
       });
+    });
+
+    it('passes the CMS info from the integration to the page', async () => {
+      const { findByRole } = render({
+        ...createMockSyncIntegration(),
+        getCmsInfo: () => MOCK_CMS_INFO,
+      } as unknown as Integration);
+      expect(await findByRole('button', { name: 'Continue' })).toHaveClass(
+        'cta-primary-cms'
+      );
     });
 
     it('falls back to localStorage when router state is empty', async () => {
@@ -366,6 +382,19 @@ describe('SigninPasskeyFallback container', () => {
       });
     });
 
+    it('passes the router-state fallback cause to the page', async () => {
+      mockLocationState = {
+        passkeySurface: 'signin',
+        passkeyFallbackCause: 'no_prf',
+      };
+      render();
+      await waitFor(() => {
+        expect(
+          GleanMetrics.passkeyEnterPassword.wrapUnusableBannerView
+        ).toHaveBeenCalledWith({ event: { reason: 'no_prf' } });
+      });
+    });
+
     it('tags the enter-password view and success events with the router-state surface', async () => {
       const { getByTestId } = render();
       await waitFor(() => {
@@ -384,20 +413,31 @@ describe('SigninPasskeyFallback container', () => {
       ).not.toHaveBeenCalled();
     });
 
-    it('fires submit_frontend_error with reason=incorrect_password on INCORRECT_PASSWORD errno', async () => {
-      mockSessionReauth.mockRejectedValueOnce({
-        errno: AuthUiErrors.INCORRECT_PASSWORD.errno,
-        message: 'Incorrect password',
-      });
-      const { getByTestId } = render();
-      submitPassword(getByTestId);
-      await waitFor(() => {
+    it.each([
+      { name: 'INCORRECT_PASSWORD', error: AuthUiErrors.INCORRECT_PASSWORD },
+      {
+        name: 'INCORRECT_EMAIL_CASE',
+        error: AuthUiErrors.INCORRECT_EMAIL_CASE,
+      },
+    ])(
+      'fires submit_frontend_error with reason=incorrect_password on $name errno',
+      async ({ error }) => {
+        mockSessionReauth.mockRejectedValueOnce({
+          errno: error.errno,
+          message: error.message,
+        });
+        const { getByTestId } = render();
+        submitPassword(getByTestId);
+        await waitFor(() => {
+          expect(
+            GleanMetrics.passkeyEnterPassword.submitFrontendError
+          ).toHaveBeenCalledWith({ event: { reason: 'incorrect_password' } });
+        });
         expect(
-          GleanMetrics.passkeyEnterPassword.submitFrontendError
-        ).toHaveBeenCalledWith({ event: { reason: 'incorrect_password' } });
-      });
-      expect(GleanMetrics.passkeyEnterPassword.success).not.toHaveBeenCalled();
-    });
+          GleanMetrics.passkeyEnterPassword.success
+        ).not.toHaveBeenCalled();
+      }
+    );
 
     it('fires submit_frontend_error with reason=server_error on other errnos', async () => {
       mockSessionReauth.mockRejectedValueOnce({

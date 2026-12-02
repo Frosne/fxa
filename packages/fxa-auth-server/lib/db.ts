@@ -4,11 +4,12 @@
 import crypto from 'crypto';
 import {
   filterExpiredTokens,
+  findUnlistedCachedSessionTokenIds,
   mergeCachedSessionTokens,
   mergeDeviceAndSessionToken,
   mergeDevicesAndSessionTokens,
-} from 'fxa-shared/connected-services';
-import { setupAuthDatabase } from 'fxa-shared/db';
+} from '@fxa/accounts/connected-services';
+import { setupAuthDatabase } from '@fxa/shared/db/mysql/legacy';
 import {
   Account,
   BaseToken,
@@ -25,8 +26,8 @@ import {
   RecoveryKey,
   SecurityEvent,
   TotpToken,
-} from 'fxa-shared/db/models/auth';
-import { normalizeEmail } from 'fxa-shared/email/helpers';
+} from '@fxa/shared/db/mysql/legacy/models/auth';
+import { normalizeEmail } from '@fxa/shared/email';
 import { Knex } from 'knex';
 import { StatsD } from 'hot-shots';
 import { Container } from 'typedi';
@@ -36,9 +37,10 @@ import {
   verificationMethodToNumber,
   verificationMethodToString,
   VerificationMethod,
-} from 'fxa-shared/db/models/auth/session-token';
-import { uuidTransformer } from 'fxa-shared/db/transformers';
+} from '@fxa/shared/db/mysql/legacy/models/auth/session-token';
+import { uuidTransformer } from '@fxa/shared/db/mysql/legacy/transformers';
 import { ReasonForDeletion } from '@fxa/shared/cloud-tasks';
+import { createServerDeletionRequestPing } from './metrics/glean/server-deletion-request';
 
 function resolveMetrics(): StatsD | undefined {
   return Container.has(StatsD) ? Container.get(StatsD) : undefined;
@@ -82,6 +84,9 @@ export const createDB = (
     config.tokenLifetimes.sessionTokenWithoutDevice;
   const { enabled: TOKEN_PRUNING_ENABLED, maxAge: TOKEN_PRUNING_MAX_AGE } =
     config.tokenPruning;
+  const ORPHAN_CLEANUP_ENABLED =
+    config.redis?.sessionTokens?.pruneSessionTokensServerSide !== false;
+  const submitServerDeletionRequest = createServerDeletionRequestPing(config);
 
   // Configure the shared model's expiry from the server's config
   if (MAX_AGE_SESSION_TOKEN_WITHOUT_DEVICE) {
@@ -181,11 +186,7 @@ export const createDB = (
       const { id } = sessionToken;
 
       // Ensure there are no clashes with zombie tokens left behind in Redis
-      try {
-        await this.deleteSessionTokenFromRedis(uid, id);
-      } catch (unusedErr) {
-        // Ignore errors deleting the token.
-      }
+      await this.deleteSessionTokenFromRedis(uid, id);
       await RawSessionToken.create(sessionToken);
 
       this.metrics?.increment('db.sessionToken.created');
@@ -210,11 +211,7 @@ export const createDB = (
       const { id } = sessionToken;
 
       // Ensure there are no clashes with zombie tokens left behind in Redis
-      try {
-        await this.deleteSessionTokenFromRedis(uid, id);
-      } catch (unusedErr) {
-        // Ignore errors deleting the token.
-      }
+      await this.deleteSessionTokenFromRedis(uid, id);
       await RawSessionToken.createVerified(sessionToken);
 
       this.metrics?.increment('db.sessionToken.created', { method: 'passkey' });
@@ -316,6 +313,14 @@ export const createDB = (
 
       const [mysqlSessionTokens, redisSessionTokens = {}] =
         await Promise.all(promises);
+
+      // Not awaited: the response is built from MySQL and never shows orphaned
+      // entries, so a slow Redis should not slow this read.
+      this.pruneOrphanedCachedSessionTokens(
+        uid,
+        mysqlSessionTokens,
+        redisSessionTokens
+      ).catch(() => {});
 
       // for each db session token, if there is a matching redis token
       // overwrite the properties of the db token with the redis token values
@@ -515,6 +520,22 @@ export const createDB = (
         }
 
         this.metrics?.increment('db.devices.retrieve', { result: 'error' });
+        throw err;
+      }
+    }
+
+    async deviceCount(uid: string): Promise<number> {
+      log.trace('DB.deviceCount', { uid });
+      try {
+        const count = await Device.countByUid(uid);
+        this.metrics?.increment('db.deviceCount.retrieve', {
+          result: 'success',
+        });
+        return count;
+      } catch (err) {
+        this.metrics?.increment('db.deviceCount.retrieve', {
+          result: 'error',
+        });
         throw err;
       }
     }
@@ -763,6 +784,15 @@ export const createDB = (
 
       let t;
       if (onlyUpdateLastAccessTime) {
+        const minIntervalSeconds =
+          config.lastAccessTimeUpdates?.minIntervalSeconds;
+        if (
+          minIntervalSeconds > 0 &&
+          !(await this.redis.claimLastAccessTimeWrite(id, minIntervalSeconds))
+        ) {
+          this.metrics?.increment('db.touchSessionToken.throttled');
+          return;
+        }
         t = {
           lastAccessTime: token.lastAccessTime,
           id,
@@ -817,6 +847,48 @@ export const createDB = (
       await this.touchSessionToken(sessionToken, geo);
       await RawSessionToken.update({ id, ...sessionToken });
       this.metrics?.increment('db.sessionToken.update');
+    }
+
+    /**
+     * Removes cached entries whose session token no longer exists in MySQL.
+     * redis.pruneSessionTokens skips when busy or on a write conflict, so
+     * each read of the account's sessions retries what it left behind.
+     */
+    async pruneOrphanedCachedSessionTokens(
+      uid: string,
+      mysqlSessionTokens: { tokenId?: string }[],
+      redisSessionTokens: Record<string, unknown>
+    ) {
+      const unlisted = findUnlistedCachedSessionTokenIds(
+        mysqlSessionTokens,
+        redisSessionTokens
+      );
+      if (
+        !this.redis ||
+        !TOKEN_PRUNING_ENABLED ||
+        !ORPHAN_CLEANUP_ENABLED ||
+        unlisted.length === 0
+      ) {
+        return;
+      }
+      try {
+        const existing = new Set(
+          await RawSessionToken.existingTokenIds(unlisted)
+        );
+        const orphaned = unlisted.filter((id) => !existing.has(id));
+        if (orphaned.length === 0) {
+          return;
+        }
+        this.metrics?.increment(
+          'db.sessions.orphanedRedisTokens',
+          orphaned.length
+        );
+        await this.redis.pruneSessionTokens(uid, orphaned);
+      } catch (err) {
+        // The next read retries, so do not fail the session read.
+        this.metrics?.increment('db.sessions.orphanedRedisTokens.error');
+        log.error('DB.pruneOrphanedCachedSessionTokens', { uid, err });
+      }
     }
 
     async pruneSessionTokens(uid: string, sessionTokens: any) {
@@ -939,6 +1011,9 @@ export const createDB = (
       const { uid } = authToken;
 
       log.info('DB.deleteAccount', { uid });
+      // Every path that removes an account row calls this method, so
+      // telemetry deletion request ping needs to be sent here.
+      submitServerDeletionRequest(uid);
       if (this.redis) {
         await this.redis.del(uid);
       }
@@ -1143,9 +1218,7 @@ export const createDB = (
     }
 
     async securityEvent(event: any) {
-      log.trace('DB.securityEvent', {
-        securityEvent: event,
-      });
+      log.trace('DB.securityEvent', { uid: event.uid, name: event.name });
 
       const payload = {
         ...event,
@@ -1582,7 +1655,13 @@ export const createDB = (
         return;
       }
 
-      return this.redis.pruneSessionTokens(uid, [id]);
+      try {
+        await this.redis.pruneSessionTokens(uid, [id]);
+      } catch (err) {
+        // Redis cleanup is best-effort; sessions() ignores Redis entries without a MySQL token.
+        log.error('DB.deleteSessionTokenFromRedis', { uid, err });
+        this.metrics?.increment('db.sessionToken.redisPruneFailed');
+      }
     }
   }
 

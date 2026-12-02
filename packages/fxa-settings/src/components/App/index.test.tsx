@@ -32,10 +32,11 @@ import { firefox } from '../../lib/channels/firefox';
 import GleanMetrics from '../../lib/glean';
 import config from '../../lib/config';
 import { currentAccount } from '../../lib/cache';
+import Storage from '../../lib/storage';
 import { MozServices } from '../../lib/types';
 import mockUseFxAStatus from '../../lib/hooks/useFxAStatus/mocks';
 import { useFxAStatus } from '../../lib/hooks';
-import sentryMetrics from 'fxa-shared/sentry/browser';
+import sentryMetrics from '@fxa/shared/sentry-browser';
 import { flushL10nErrorReports } from '../../lib/l10n-error-reporter';
 import { OAuthError, OAUTH_ERRORS } from '../../lib/oauth';
 
@@ -44,7 +45,7 @@ jest.mock('../../lib/hooks/useFxAStatus', () => ({
   useFxAStatus: jest.fn(),
 }));
 
-jest.mock('fxa-shared/sentry/browser', () => ({
+jest.mock('@fxa/shared/sentry-browser', () => ({
   __esModule: true,
   default: {
     enable: jest.fn(),
@@ -71,6 +72,23 @@ jest.mock('../../lib/channels/firefox', () => ({
   firefox: {
     requestSignedInUser: jest.fn(),
   },
+}));
+
+// Probe for the flags App derives from firefox.requestSignedInUser; the real
+// page is lazy-loaded and needs far more context than these tests care about.
+jest.mock('../../pages/Signin/container', () => ({
+  __esModule: true,
+  default: ({
+    isSignedIntoFirefox,
+    hasBrowserAccount,
+  }: {
+    isSignedIntoFirefox?: boolean;
+    hasBrowserAccount?: boolean;
+  }) => (
+    <div data-testid="signin-probe">
+      {`signedIn=${!!isSignedIntoFirefox} hasAccount=${!!hasBrowserAccount}`}
+    </div>
+  ),
 }));
 
 const mockSessionToken = jest.fn();
@@ -123,6 +141,7 @@ jest.mock('../../lib/glean', () => ({
   default: {
     initialize: jest.fn(),
     getEnabled: jest.fn(),
+    setEnabled: jest.fn(),
     useGlean: jest.fn().mockReturnValue({ enabled: true }),
     accountPref: { view: jest.fn(), promoVpnView: jest.fn() },
     emailFirst: { view: jest.fn(), engage: jest.fn() },
@@ -301,6 +320,151 @@ describe('glean', () => {
   });
 });
 
+describe('metrics when signed out', () => {
+  let flowInit: jest.SpyInstance;
+  let legacySetEnabled: jest.SpyInstance;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    flowInit = jest.spyOn(Metrics, 'init');
+    legacySetEnabled = jest.spyOn(Metrics, 'setEnabled');
+    (useFxAStatus as jest.Mock).mockReturnValue(mockUseFxAStatus());
+    (useIntegration as jest.Mock).mockReturnValue({
+      isSync: jest.fn(),
+      isDesktopSync: jest.fn(),
+      isFirefoxClientServiceRelay: jest.fn(),
+      getServiceName: jest.fn(),
+      getClientId: jest.fn(),
+      getCmsInfo: jest.fn(),
+      getLegalTerms: jest.fn(),
+      data: {},
+    });
+    (useInitialMetricsQueryState as jest.Mock).mockReturnValue({
+      loading: false,
+    });
+    (useLocalSignedInQueryState as jest.Mock).mockReturnValue({
+      data: { isSignedIn: false },
+    });
+  });
+
+  afterEach(() => {
+    flowInit.mockRestore();
+    legacySetEnabled.mockRestore();
+    (useFxAStatus as jest.Mock).mockReset();
+    (useIntegration as jest.Mock).mockReset();
+    (useInitialMetricsQueryState as jest.Mock).mockReset();
+    (useLocalSignedInQueryState as jest.Mock).mockReset();
+    (currentAccount as jest.Mock).mockReset();
+    (GleanMetrics.getEnabled as jest.Mock).mockReset();
+    localStorage.clear();
+  });
+
+  async function renderApp() {
+    await act(async () => {
+      renderWithLocalizationProvider(
+        <MemoryRouter>
+          <AppContext.Provider
+            value={{ ...mockAppContext(), ...createAppContext() }}
+          >
+            <App flowQueryParams={updatedFlowQueryParams} />
+          </AppContext.Provider>
+        </MemoryRouter>
+      );
+    });
+  }
+
+  it('does not initialize metrics when the stored account opted out', async () => {
+    (currentAccount as jest.Mock).mockReturnValue({
+      uid: 'abc123',
+      metricsEnabled: false,
+    });
+
+    await renderApp();
+
+    expect(GleanMetrics.initialize).not.toHaveBeenCalled();
+    expect(flowInit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: 'there is no stored account', stored: undefined },
+    {
+      name: 'the stored account opted in',
+      stored: { uid: 'abc123', metricsEnabled: true },
+    },
+    {
+      name: 'the stored account has no metrics pref',
+      stored: { uid: 'abc123' },
+    },
+  ])('initializes metrics when $name', async ({ stored }) => {
+    (currentAccount as jest.Mock).mockReturnValue(stored);
+
+    await renderApp();
+
+    expect(GleanMetrics.initialize).toHaveBeenCalled();
+    expect(flowInit).toHaveBeenCalledWith(true, updatedFlowQueryParams);
+  });
+
+  it('disables Glean when the user switches to a stored account that opted out', async () => {
+    (GleanMetrics.getEnabled as jest.Mock).mockReturnValue(true);
+    (currentAccount as jest.Mock).mockReturnValue({
+      uid: 'abc123',
+      metricsEnabled: true,
+    });
+    await renderApp();
+    expect(GleanMetrics.setEnabled).not.toHaveBeenCalled();
+    expect(legacySetEnabled).not.toHaveBeenCalled();
+
+    (currentAccount as jest.Mock).mockReturnValue({
+      uid: 'def456',
+      metricsEnabled: false,
+    });
+    act(() => {
+      Storage.factory('localStorage').set('currentAccountUid', 'def456');
+    });
+
+    expect(GleanMetrics.setEnabled).toHaveBeenCalledWith(false);
+    expect(legacySetEnabled).toHaveBeenCalledWith(false);
+  });
+
+  it('keeps metrics on when a signed-out user signs in before metrics data loads', async () => {
+    (GleanMetrics.getEnabled as jest.Mock).mockReturnValue(true);
+    (currentAccount as jest.Mock).mockReturnValue({
+      uid: 'abc123',
+      metricsEnabled: true,
+    });
+    await renderApp();
+
+    (useLocalSignedInQueryState as jest.Mock).mockReturnValue({
+      data: { isSignedIn: true },
+    });
+    await act(async () => {
+      Storage.factory('localStorage').set('currentAccountUid', 'abc123');
+    });
+
+    expect(GleanMetrics.setEnabled).not.toHaveBeenCalled();
+    expect(legacySetEnabled).not.toHaveBeenCalled();
+  });
+
+  it('disables Glean when the stored account opts out without a uid change', async () => {
+    (GleanMetrics.getEnabled as jest.Mock).mockReturnValue(true);
+    (currentAccount as jest.Mock).mockReturnValue({
+      uid: 'abc123',
+      metricsEnabled: true,
+    });
+    await renderApp();
+    expect(GleanMetrics.setEnabled).not.toHaveBeenCalled();
+
+    const optedOut = { uid: 'abc123', metricsEnabled: false };
+    (currentAccount as jest.Mock).mockReturnValue(optedOut);
+    act(() => {
+      Storage.factory('localStorage').set('accounts', { abc123: optedOut });
+    });
+
+    expect(GleanMetrics.setEnabled).toHaveBeenCalledWith(false);
+    expect(legacySetEnabled).toHaveBeenCalledWith(false);
+  });
+});
+
 describe('sentry', () => {
   const mockIntegration = {
     isSync: jest.fn(),
@@ -424,6 +588,7 @@ describe('loading spinner states', () => {
   });
 
   it('when signed in status has not been set yet', async () => {
+    (isProbablyFirefox as jest.Mock).mockReturnValueOnce(true);
     (useInitialMetricsQueryState as jest.Mock).mockReturnValueOnce({
       loading: false,
     });
@@ -508,6 +673,99 @@ describe('AuthAndAccountSetupRoutes', () => {
     expect(useFxAStatus).toHaveBeenCalledTimes(1);
     expect(useFxAStatus).toHaveBeenCalledWith(mockIntegration, {
       pathname: '/',
+    });
+  });
+
+  it('reports an unverified browser account without treating it as signed in', async () => {
+    (isProbablyFirefox as jest.Mock).mockReturnValueOnce(true);
+
+    (useIntegration as jest.Mock).mockReturnValue({
+      type: IntegrationType.OAuthNative,
+      getServiceName: () => MozServices.FirefoxSync,
+      getClientId: () => undefined,
+      isSync: () => true,
+      isDesktopSync: () => false,
+      isFirefoxClientServiceRelay: () => false,
+      isFirefoxDesktopClient: () => true,
+      getCmsInfo: jest.fn(),
+      getLegalTerms: jest.fn(),
+      data: {
+        context: {},
+      },
+    });
+
+    (firefox.requestSignedInUser as jest.Mock).mockImplementationOnce(
+      async () => {
+        return {
+          email: 'test@mozilla.com',
+          uid: '123',
+          sessionToken: '123',
+          verified: false,
+        };
+      }
+    );
+    (useInitialMetricsQueryState as jest.Mock).mockReturnValue({
+      loading: false,
+    });
+    (useLocalSignedInQueryState as jest.Mock).mockReturnValue({
+      data: { isSignedIn: false },
+    });
+
+    renderWithRouter(
+      <AppContext.Provider
+        value={{ ...mockAppContext(), ...createAppContext() }}
+      >
+        <App flowQueryParams={updatedFlowQueryParams} />
+      </AppContext.Provider>,
+      { route: '/signin' }
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('signin-probe')).toHaveTextContent(
+        'signedIn=false hasAccount=true'
+      );
+    });
+  });
+
+  it('reports no browser account when Firefox does not answer fxa_status', async () => {
+    (isProbablyFirefox as jest.Mock).mockReturnValueOnce(true);
+
+    (useIntegration as jest.Mock).mockReturnValue({
+      type: IntegrationType.OAuthNative,
+      getServiceName: () => MozServices.FirefoxSync,
+      getClientId: () => undefined,
+      isSync: () => true,
+      isDesktopSync: () => false,
+      isFirefoxClientServiceRelay: () => false,
+      isFirefoxDesktopClient: () => true,
+      getCmsInfo: jest.fn(),
+      getLegalTerms: jest.fn(),
+      data: {
+        context: {},
+      },
+    });
+
+    (firefox.requestSignedInUser as jest.Mock).mockResolvedValueOnce(undefined);
+    (useInitialMetricsQueryState as jest.Mock).mockReturnValue({
+      loading: false,
+    });
+    (useLocalSignedInQueryState as jest.Mock).mockReturnValue({
+      data: { isSignedIn: false },
+    });
+
+    renderWithRouter(
+      <AppContext.Provider
+        value={{ ...mockAppContext(), ...createAppContext() }}
+      >
+        <App flowQueryParams={updatedFlowQueryParams} />
+      </AppContext.Provider>,
+      { route: '/signin' }
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('signin-probe')).toHaveTextContent(
+        'signedIn=false hasAccount=false'
+      );
     });
   });
 });
@@ -722,6 +980,49 @@ describe('SettingsRoutes', () => {
       expect(ReactUtils.hardNavigate).not.toHaveBeenCalled();
     });
     expect(screen.getByTestId('settings-profile')).toBeInTheDocument();
+  });
+
+  it('renders the full-screen LoadingSpinner while Settings code loads', () => {
+    (useLocalSignedInQueryState as jest.Mock).mockReturnValue({
+      data: { isSignedIn: true },
+    });
+
+    const testingLibrary = require('@testing-library/react');
+    try {
+      jest.isolateModules(() => {
+        // A second React or Testing Library copy breaks hooks.
+        jest.doMock('react', () => React);
+        jest.doMock('@testing-library/react', () => testingLibrary);
+        jest.doMock('../Settings', () => ({
+          __esModule: true,
+          default: () => {
+            throw new Promise(() => {});
+          },
+        }));
+        const { default: IsolatedApp } = require('.');
+        const {
+          renderWithRouter: isolatedRender,
+        } = require('../../models/mocks');
+
+        isolatedRender(
+          <AppContext.Provider
+            value={mockAppContext({
+              account: { ...MOCK_ACCOUNT } as unknown as Account,
+            })}
+          >
+            <IsolatedApp flowQueryParams={updatedFlowQueryParams} />
+          </AppContext.Provider>,
+          { route: settingsPath }
+        );
+      });
+    } finally {
+      jest.dontMock('react');
+      jest.dontMock('@testing-library/react');
+      jest.dontMock('../Settings');
+    }
+
+    expect(screen.getByTestId('loading-spinner')).toHaveClass('h-screen');
+    expect(screen.queryByTestId('app')).toBeNull();
   });
 });
 

@@ -19,6 +19,7 @@ import jsQR from 'jsqr';
 import UPNG from 'upng-js';
 import { Browser, expect, Page, TestInfo } from '@playwright/test';
 import { ConfigPage } from '../pages/config';
+import AuthClient from '../../fxa-auth-client/lib/client';
 import { BaseTarget } from './targets/base';
 import { MarionetteClient } from './marionette';
 import {
@@ -30,43 +31,6 @@ import {
   TIMEOUTS,
 } from './pairing-constants';
 import { getTotpCode } from './totp';
-
-/**
- * Check whether React pairing routes are enabled (showReactApp.pairRoutes).
- * When enabled, the Backbone /pair/* routes are deregistered and only React
- * (fxa-settings) serves them.
- *
- * Reuses the shared ConfigPage helper, which opens a real Playwright page and
- * reads the fxa-config meta tag. This matters for stage and production,
- * which are behind Fastly's Next-Gen WAF: a plain fetch() receives the
- * JavaScript "Client Challenge" interstitial instead of the real HTML. A
- * browser page executes the challenge and then renders the real page with
- * the meta tag.
- *
- * Callers should invoke this from `test.beforeAll` so it runs once per
- * worker; pair-route rollout is stable for the lifetime of a test run.
- */
-export async function isPairRoutesReact(
-  browser: Browser,
-  target: BaseTarget
-): Promise<boolean> {
-  // Mirror playwright.config.ts's `use.extraHTTPHeaders` so requests made from
-  // this helper also carry the WAF bypass token in CI. Without this, the WAF
-  // serves its JS interstitial and the fxa-config meta tag never renders.
-  const extraHTTPHeaders: Record<string, string> = {};
-  target.ciHeader?.forEach((value, key) => {
-    extraHTTPHeaders[key] = value;
-  });
-  const context = await browser.newContext({ extraHTTPHeaders });
-  const page = await context.newPage();
-  try {
-    const configPage = new ConfigPage(page, target);
-    const config = await configPage.getConfig();
-    return config?.showReactApp?.pairRoutes === true;
-  } finally {
-    await context.close();
-  }
-}
 
 /**
  * Generic polling helper with exponential backoff.
@@ -196,8 +160,7 @@ export async function signInAuthorityViaMarionette(
   contentServerUrl: string,
   email: string,
   password: string,
-  totpSecret?: string,
-  useReact = false
+  totpSecret?: string
 ): Promise<void> {
   // Navigating to /pair is enough to start a Sync sign-in: the page sends
   // fxaccounts:oauth_flow_begin over the web channel, Firefox answers with the
@@ -205,7 +168,7 @@ export async function signInAuthorityViaMarionette(
   // them. Building that URL here from a chrome-context beginOAuthFlow() call
   // duplicated what the page does, and was the only part of this flow that
   // needed chrome privileges.
-  const signinUrl = `${contentServerUrl}/pair${useReact ? '?showReactApp=true' : ''}`;
+  const signinUrl = `${contentServerUrl}/pair`;
 
   try {
     await client.setContext('content');
@@ -269,10 +232,9 @@ export async function signInAuthorityViaMarionette(
     }
 
     // Handle intermediary pages (e.g. inline_recovery_key_setup).
-    // The "Do it later" button calls hardNavigate('/pair', {}, true) which
-    // navigates after a 200ms setTimeout. Use the data-glean-id selector
-    // for reliability, then fall back to direct navigation if the click
-    // doesn't trigger the React handler.
+    // The "Do it later" button soft-navigates to /pair with the current query
+    // string. Use the data-glean-id selector for reliability, then fall back to
+    // direct navigation if the click doesn't trigger the React handler.
     const postTotpUrl = await client.getUrl();
     if (postTotpUrl.includes('inline_recovery_key_setup')) {
       await client.executeScript(`
@@ -390,8 +352,7 @@ export async function startPairingFlow(
  */
 export function buildSupplicantUrl(
   contentServerUrl: string,
-  pairUrl: string,
-  useReact = false
+  pairUrl: string
 ): string {
   // Parse and validate channel params from the QR URL fragment first
   const fragment = pairUrl.split('#')[1];
@@ -438,8 +399,7 @@ export function buildSupplicantUrl(
     channel_key: channelKey,
   });
 
-  const reactSuffix = useReact ? '&showReactApp=true' : '';
-  return `${contentServerUrl}/pair/supp?${queryParams}${reactSuffix}#${hashParams}`;
+  return `${contentServerUrl}/pair/supp?${queryParams}#${hashParams}`;
 }
 
 /**
@@ -459,7 +419,9 @@ export function extractChannelId(pairUrl: string): string {
 
 /**
  * Drive a signed-in Marionette authority through the v2 entrypoint to the
- * scan_qr page and return the encoded pairing URL from the rendered QR.
+ * scan_qr page and return the encoded pairing URL from the rendered QR. For a
+ * 2FA account, call {@link openPairingV2Entrypoint}, enter the code, then
+ * {@link readV2QrFromScanQr}.
  *
  * v2 has no chrome-side pairing flow (contrast v1 `startPairingFlow`, which calls
  * `FxAccountsPairingFlow.start()`). The authority mints the channel in web
@@ -479,10 +441,26 @@ export async function startPairingFlowV2(
   contentServerUrl: string,
   eligibleEntrypointQs: string
 ): Promise<string> {
+  await openPairingV2Entrypoint(client, contentServerUrl, eligibleEntrypointQs);
+  return readV2QrFromScanQr(client);
+}
+
+/** Navigate a signed-in Marionette authority to the v2 pairing entrypoint. */
+export async function openPairingV2Entrypoint(
+  client: MarionetteClient,
+  contentServerUrl: string,
+  eligibleEntrypointQs: string
+): Promise<void> {
   await client.setContext('content');
   await client.navigate(
     `${contentServerUrl}/connect_another_device?${eligibleEntrypointQs}&v=2`
   );
+}
+
+/** Wait for scan_qr and return the pairing URL decoded from its QR. */
+export async function readV2QrFromScanQr(
+  client: MarionetteClient
+): Promise<string> {
   await waitForUrlContaining(client, '/pair/authority/scan_qr');
 
   // Decode the QR the page actually renders, rather than reading the value
@@ -537,7 +515,7 @@ export function extractChannelIdV2(pairUrl: string): string {
  * pairing approval page.
  *
  * Centralises construction that was previously duplicated in both test
- * cases and adds optional React query params.
+ * cases.
  */
 export function buildAuthorityOAuthUrl(
   contentServerUrl: string,
@@ -545,8 +523,7 @@ export function buildAuthorityOAuthUrl(
     email: string;
     uid: string;
     channelId: string;
-  },
-  useReact = false
+  }
 ): string {
   const oauthParams = new URLSearchParams({
     client_id: PAIRING_CLIENT_ID,
@@ -556,8 +533,7 @@ export function buildAuthorityOAuthUrl(
     channel_id: params.channelId,
     redirect_uri: PAIRING_REDIRECT_URI,
   });
-  const reactSuffix = useReact ? '&showReactApp=true' : '';
-  return `${contentServerUrl}/oauth?${oauthParams}${reactSuffix}`;
+  return `${contentServerUrl}/oauth?${oauthParams}`;
 }
 
 /**
@@ -668,31 +644,39 @@ export async function setInputValueByScript(
 }
 
 /**
- * Programmatically enable TOTP on an account using the auth client API.
+ * Programmatically enable TOTP on an account through the MFA JWT routes.
  * Returns the hex-encoded secret for later code generation.
  */
 export async function enableTotpOnAccount(
-  authClient: {
-    createTotpToken: (
-      sessionToken: string,
-      options: object
-    ) => Promise<{ secret: string }>;
-    verifyTotpSetupCode: (
-      sessionToken: string,
-      code: string
-    ) => Promise<{ success: boolean }>;
-    completeTotpSetup: (
-      sessionToken: string,
-      options?: object
-    ) => Promise<{ success: boolean }>;
-  },
-  sessionToken: string
+  authClient: AuthClient,
+  jwt: string
 ): Promise<string> {
-  const { secret } = await authClient.createTotpToken(sessionToken, {});
+  const { secret } = await authClient.createTotpTokenWithJwt(jwt);
   const code = await getTotpCode(secret);
-  await authClient.verifyTotpSetupCode(sessionToken, code);
-  await authClient.completeTotpSetup(sessionToken);
+  await authClient.verifyTotpSetupCodeWithJwt(jwt, code);
+  await authClient.completeTotpSetupWithJwt(jwt);
   return secret;
+}
+
+/**
+ * Drop the record of when this browser last verified a TOTP code, so the
+ * pairing authority asks for one again. Signing in with TOTP records that
+ * moment, and a code verified within `pairing.totp_max_age_minutes` skips the
+ * pairing prompt, so a spec that signs in and then expects the prompt has to
+ * age the record first. Runs against the content-server origin.
+ */
+export async function forgetTotpVerification(
+  client: MarionetteClient
+): Promise<void> {
+  await client.setContext('content');
+  await client.executeScript(`
+    var key = '__fxa_storage.accounts';
+    var accounts = JSON.parse(localStorage.getItem(key) || '{}');
+    Object.keys(accounts).forEach(function (uid) {
+      delete accounts[uid].totpVerifiedAt;
+    });
+    localStorage.setItem(key, JSON.stringify(accounts));
+  `);
 }
 
 /**
@@ -731,16 +715,14 @@ export function sleep(ms: number): Promise<void> {
  */
 export async function verifyPairChoiceScreen(
   client: MarionetteClient,
-  contentServerUrl: string,
-  useReact = false
+  contentServerUrl: string
 ): Promise<void> {
   await client.setContext('content');
 
   // Ensure we are on /pair
   const url = await client.getUrl();
   if (!url.includes('/pair')) {
-    const reactSuffix = useReact ? '?showReactApp=true' : '';
-    await client.navigate(`${contentServerUrl}/pair${reactSuffix}`);
+    await client.navigate(`${contentServerUrl}/pair`);
   }
 
   // Verify the choice screen header
@@ -848,7 +830,7 @@ export async function completeSupplicantApproval(
   const finalAuthUrl = await waitForUrlContaining(
     client,
     'pair/auth/complete',
-    TIMEOUTS.AUTHORITY_COMPLETE
+    TIMEOUTS.PAIR_V2_HANDSHAKE
   );
   expect(finalAuthUrl).not.toContain('pair/failure');
 }
@@ -876,8 +858,9 @@ export async function setPairingVersion(
  *
  * The value comes from convict (`PAIRING_VERSION`) and is baked into the page
  * at server boot, so a test cannot change it. Tests that need version 2 read
- * it to decide whether to run. Uses a real page for the same WAF reason as
- * `isPairRoutesReact`; defaults to 1 when the config omits the value.
+ * it to decide whether to run. Uses a real page, because Fastly's WAF serves
+ * a JavaScript challenge to a plain fetch(); defaults to 1 when the config
+ * omits the value.
  */
 export async function getServedPairingVersion(
   browser: Browser,

@@ -11,6 +11,8 @@ import {
 import {
   PairingChannelClient,
   PairingChannelIncomingMessage,
+  PairingFailureCause,
+  toFailureCause,
   toRemoteMetadata,
 } from '../../lib/channels/pairing-channel';
 import { firefox } from '../../lib/channels/firefox';
@@ -18,6 +20,7 @@ import { RemoteMetadata } from '../../lib/types';
 import config from '../../lib/config';
 import { detectDevice, Devices } from '../../lib/utilities';
 import { OAuthNativeClients } from '@fxa/accounts/oauth';
+import * as Sentry from '@sentry/browser';
 
 /** Redirect URI used by OAuth WebChannel reliers (matches Backbone Constants.OAUTH_WEBCHANNEL_REDIRECT) */
 const OAUTH_WEBCHANNEL_REDIRECT =
@@ -34,14 +37,6 @@ export function isChannelComplete(channelId: string): boolean {
     );
   } catch {
     return false;
-  }
-}
-
-export function clearChannelComplete(channelId: string): void {
-  try {
-    sessionStorage.removeItem(PAIR_COMPLETE_STORAGE_PREFIX + channelId);
-  } catch {
-    // sessionStorage may be unavailable (private mode, quota, SSR).
   }
 }
 
@@ -104,6 +99,7 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
   private _oauthCode: string | null = null;
   private _error: Error | { errno: number; message: string } | null = null;
   private _canceledByAuthority = false;
+  private _failureCause: PairingFailureCause | undefined;
   private _email = '';
   private _deviceName = '';
   private _channelId: string | null = null;
@@ -181,6 +177,10 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
     return this._canceledByAuthority;
   }
 
+  get failureCause(): PairingFailureCause | undefined {
+    return this._failureCause;
+  }
+
   /** Email address sent by the authority in pair:auth:metadata. */
   get email(): string {
     return this._email;
@@ -224,11 +224,22 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
     return new Error(String(err));
   }
 
-  private fail(err: unknown): void {
+  private fail(err: unknown, cause: PairingFailureCause = 'error'): void {
     if (PairingSupplicantIntegration.TERMINAL_STATES.has(this._state)) {
       return;
     }
+    this._failureCause = cause;
     this._error = this.normalizeError(err);
+    // Captured for the breadcrumbs leading up to the failure, which telemetry
+    // does not carry.
+    Sentry.captureMessage('Pairing supplicant failed', {
+      level: 'warning',
+      tags: {
+        'pairing.failure_cause': cause,
+        'pairing.state': this._state,
+        'pairing.canceled_by_peer': this._canceledByAuthority,
+      },
+    });
     this.setState(SupplicantState.Failed);
     this.onError?.(this._error);
   }
@@ -265,6 +276,7 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
     this._channelId = channelId;
     this._version = version;
     this._canceledByAuthority = false;
+    this._failureCause = undefined;
     const channel = new PairingChannelClient();
     this._channel = channel;
 
@@ -295,7 +307,7 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
       // way out. fail() still has to run for the config and already-connected
       // errors, which reject before open() dispatches any `error` event.
       if (!channel.isUnloading && !this.isPostCompletionReconnect()) {
-        this.fail(err);
+        this.fail(err, toFailureCause(channel.closeReason));
       }
     }
   }
@@ -418,7 +430,10 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
    */
   private handleAuthCancel = () => {
     this._canceledByAuthority = true;
-    this.fail(new Error('Pairing was canceled on the other device'));
+    this.fail(
+      new Error('Pairing was canceled on the other device'),
+      'peer_closed'
+    );
   };
 
   /** True when a close/error during connect is the FXA-13616 reload, not a real failure. */
@@ -442,13 +457,18 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
     // fxa status is also missing the value.
     if (!clientId) {
       const deviceType = detectDevice();
-      if (deviceType === Devices.FIREFOX_ANDROID) {
+      // Firefox for Android with "Desktop site" on sends a desktop user agent;
+      // only its fxa_status answer, which lacks `pairing`, says it is a phone.
+      const isDesktopModePhone =
+        deviceType === Devices.FIREFOX_DESKTOP &&
+        firefox.canApprovePairing === false;
+      if (deviceType === Devices.FIREFOX_ANDROID || isDesktopModePhone) {
         clientId = OAuthNativeClients.Fenix;
       }
       if (deviceType === Devices.FIREFOX_IOS) {
         clientId = OAuthNativeClients.FirefoxIOS;
       }
-      if (deviceType === Devices.FIREFOX_DESKTOP) {
+      if (deviceType === Devices.FIREFOX_DESKTOP && !isDesktopModePhone) {
         clientId = OAuthNativeClients.FirefoxDesktop;
       }
     }
@@ -465,10 +485,15 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
     if (this.isPostCompletionReconnect()) {
       return;
     }
-    this.fail({
-      errno: 1006,
-      message: 'Connection to remote device closed, please try again',
-    });
+    // Only the peer's TLS close_notify reaches here as a `close`; a socket
+    // that died arrives as an `error`.
+    this.fail(
+      {
+        errno: 1006,
+        message: 'Connection to remote device closed, please try again',
+      },
+      'peer_closed'
+    );
   };
 
   private handleChannelError = (event: Event) => {
@@ -477,7 +502,10 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
     if (this.isPostCompletionReconnect()) {
       return;
     }
-    this.fail((event as CustomEvent).detail);
+    this.fail(
+      (event as CustomEvent).detail,
+      toFailureCause(this._channel?.closeReason)
+    );
   };
 
   // TODO: Remove after v1 is deprecated
@@ -614,6 +642,25 @@ export class PairingSupplicantIntegration extends OAuthWebIntegration {
       scope,
       state,
     };
+  }
+
+  /**
+   * Ends the flow at the supplicant user's request.
+   *
+   * A channel the user closed and one that expired look identical from the
+   * other end, so the authority is told before the channel goes away —
+   * otherwise its dead-end screen blames a timeout for a pairing this user
+   * deliberately stopped.
+   */
+  async cancel(): Promise<void> {
+    try {
+      await this._channel?.send('pair:supp:cancel', {});
+    } catch (err) {
+      // The notice is a courtesy to the other device. A channel that will not
+      // carry it still has to be torn down.
+      Sentry.captureException(err);
+    }
+    await this.destroy();
   }
 
   async destroy(): Promise<void> {

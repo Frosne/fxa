@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { createMock } from '@golevelup/ts-jest';
+import { createMock, DeepMocked } from '@golevelup/ts-jest';
 import { PasskeyService } from '@fxa/accounts/passkey';
 import type { Schema } from 'joi';
 import { StatsD } from 'hot-shots';
@@ -20,6 +20,7 @@ const {
 } = require('@fxa/shared/cloud-tasks');
 
 const crypto = require('crypto');
+const dns = require('dns');
 const { AppError: error } = require('@fxa/accounts/errors');
 const log = require('../log');
 const otplib = require('otplib');
@@ -27,8 +28,7 @@ const { Container } = require('typedi');
 const { CapabilityService } = require('../payments/capability');
 const { AccountEventsManager } = require('../account-events');
 const { AccountDeleteManager } = require('../account-delete');
-const { normalizeEmail } = require('fxa-shared').email.helpers;
-const { MozillaSubscriptionTypes } = require('fxa-shared/subscriptions/types');
+const { normalizeEmail } = require('@fxa/shared/email');
 const {
   PlaySubscriptions,
 } = require('../payments/iap/google-play/subscriptions');
@@ -46,11 +46,11 @@ const { FxaMailer } = require('../senders/fxa-mailer');
 const { RecoveryPhoneService } = require('@fxa/accounts/recovery-phone');
 const { BackupCodeManager } = require('@fxa/accounts/two-factor');
 
-// Dynamic mock for fxa-shared/db/models/auth — changed per-test via makeRoutes
+// Dynamic mock for @fxa/shared/db/mysql/legacy/models/auth — changed per-test via makeRoutes
 // eslint-disable-next-line no-var
 var fxaSharedDbModelsOverride: any = {};
-jest.mock('fxa-shared/db/models/auth', () => {
-  const actual = jest.requireActual('fxa-shared/db/models/auth');
+jest.mock('@fxa/shared/db/mysql/legacy/models/auth', () => {
+  const actual = jest.requireActual('@fxa/shared/db/mysql/legacy/models/auth');
   return new Proxy(actual, {
     get: (target: any, prop: string) =>
       fxaSharedDbModelsOverride && prop in fxaSharedDbModelsOverride
@@ -61,46 +61,6 @@ jest.mock('fxa-shared/db/models/auth', () => {
 
 // Don't mock utils/otp — let it use the real implementation so hasTotpToken
 // delegates to db.totpToken and generateOtpCode uses real otplib
-
-// Mock the OAuth client module to prevent real DB connections
-jest.mock('../oauth/client', () => {
-  const actual = jest.requireActual('../oauth/client');
-  return {
-    ...actual,
-    getClientById: jest.fn().mockResolvedValue({
-      id: 'mock-client',
-      name: 'mock',
-      canGrant: false,
-      publicClient: true,
-      allowedScopes: 'profile',
-    }),
-  };
-});
-
-// Mock generateAccessToken to prevent oauth/db from connecting to MySQL
-jest.mock('../oauth/grant', () => {
-  const actual = jest.requireActual('../oauth/grant');
-  return {
-    ...actual,
-    generateAccessToken: jest.fn().mockResolvedValue({
-      token: Buffer.alloc(32),
-      type: 'bearer',
-    }),
-  };
-});
-
-// Dynamic mock for ../oauth/jwt — finish_setup tests need to stub verify()
-// eslint-disable-next-line no-var
-var oauthJwtOverride: any = null;
-jest.mock('../oauth/jwt', () => {
-  const actual = jest.requireActual('../oauth/jwt');
-  return {
-    __esModule: true,
-    get default() {
-      return oauthJwtOverride || actual.default || actual;
-    },
-  };
-});
 
 const glean = mocks.mockGlean();
 const profile = mocks.mockProfile();
@@ -151,6 +111,12 @@ const mockGetAccountCustomerByUid = jest.fn().mockResolvedValue({
   stripeCustomerId: 'customer123',
 });
 
+const mockAuthServerCacheRedis = {
+  get: async () => null,
+  del: async () => 0,
+  set: jest.fn().mockResolvedValue('OK'),
+};
+
 const makeRoutes = function (options: any = {}, requireMocks: any = {}) {
   Container.set(CapabilityService, options.capabilityService || {});
   const config = options.config || {};
@@ -186,15 +152,13 @@ const makeRoutes = function (options: any = {}, requireMocks: any = {}) {
     check: () => Promise.resolve(true),
     checkAuthenticated: () => Promise.resolve(true),
   };
-  // Set up fxa-shared/db/models/auth mock with per-call overrides
+  // Set up @fxa/shared/db/mysql/legacy/models/auth mock with per-call overrides
   fxaSharedDbModelsOverride = {
     getAccountCustomerByUid: mockGetAccountCustomerByUid,
     EmailBlocklist: { findMatchingRegex: jest.fn().mockResolvedValue(null) },
     DomainBlocklist: { findMatchingDomain: jest.fn().mockResolvedValue(null) },
-    ...((requireMocks || {})['fxa-shared/db/models/auth'] || {}),
+    ...((requireMocks || {})['@fxa/shared/db/mysql/legacy/models/auth'] || {}),
   };
-  // Set up ../oauth/jwt mock if provided in requireMocks
-  oauthJwtOverride = (requireMocks || {})['../oauth/jwt'] || null;
 
   const signinUtils =
     options.signinUtils ||
@@ -264,10 +228,8 @@ const makeRoutes = function (options: any = {}, requireMocks: any = {}) {
     available: jest.fn().mockResolvedValue(false),
   });
 
-  const authServerCacheRedis = options.authServerCacheRedis || {
-    get: async () => null,
-    del: async () => 0,
-  };
+  const authServerCacheRedis =
+    options.authServerCacheRedis || mockAuthServerCacheRedis;
 
   return accountRoutes(
     log,
@@ -315,10 +277,14 @@ describe('/account/reset', () => {
     clientAddress: any,
     mailer: any,
     fxaMailer: any,
-    oauth: any;
+    oauth: any,
+    mockPasskeyService: DeepMocked<PasskeyService>;
 
   beforeEach(() => {
     uid = crypto.randomBytes(16).toString('hex');
+    mockPasskeyService = createMock<PasskeyService>();
+    mockPasskeyService.hasPasskeyWraps.mockResolvedValue(false);
+    Container.set(PasskeyService, mockPasskeyService);
     mockLog = createMock<AuthLoggerType>();
     mockMetricsContext = mocks.mockMetricsContext();
     mockRequest = mocks.mockRequest({
@@ -379,6 +345,10 @@ describe('/account/reset', () => {
     glean.resetPassword.accountReset.mockReset();
     glean.resetPassword.createNewSuccess.mockReset();
     glean.resetPassword.recoveryKeyCreatePasswordSuccess.mockReset();
+  });
+
+  afterEach(() => {
+    Container.remove(PasskeyService);
   });
 
   describe('reset account with account recovery key', () => {
@@ -486,6 +456,80 @@ describe('/account/reset', () => {
 
       // Token is not verified with TOTP-2FA method (AAL2) if account does not have TOTP
       expect(mockDB.verifyTokensWithMethod).toHaveBeenCalledTimes(0);
+    });
+  });
+
+  describe('passkey wraps', () => {
+    const securityEventNames = () =>
+      mockDB.securityEvent.mock.calls.map(([event]: any) => event.name);
+
+    beforeEach(() => {
+      mockPasskeyService.hasPasskeyWraps.mockResolvedValue(true);
+    });
+
+    it('records no wrap_invalidated when a recovery key keeps kB', async () => {
+      mockRequest.payload.wrapKb = hexString(32);
+      mockRequest.payload.recoveryKeyId = hexString(16);
+
+      await runTest(route, mockRequest);
+
+      expect(mockPasskeyService.hasPasskeyWraps).not.toHaveBeenCalled();
+      expect(securityEventNames()).toEqual(['account.reset']);
+    });
+
+    it('records no wrap_invalidated when no passkey has a wrap', async () => {
+      mockPasskeyService.hasPasskeyWraps.mockResolvedValue(false);
+
+      await runTest(route, mockRequest);
+
+      expect(securityEventNames()).toEqual(['account.reset']);
+    });
+
+    it('records wrap_invalidated when kB changes and a passkey had a wrap', async () => {
+      await runTest(route, mockRequest);
+
+      expect(mockPasskeyService.hasPasskeyWraps).toHaveBeenCalledWith(uid);
+      expect(securityEventNames()).toEqual([
+        'account.passkey.wrap_invalidated',
+        'account.reset',
+      ]);
+    });
+
+    it('still resets, logging the error, when the passkey lookup fails', async () => {
+      const err = new Error('db is down');
+      mockPasskeyService.hasPasskeyWraps.mockRejectedValue(err);
+
+      const res: any = await runTest(route, mockRequest);
+
+      expect(res.sessionToken).toBeTruthy();
+      expect(mockDB.resetAccount).toHaveBeenCalledTimes(1);
+      expect(mockLog.error).toHaveBeenCalledWith(
+        'Account.reset.hasPasskeyWraps',
+        { err }
+      );
+      expect(securityEventNames()).toEqual(['account.reset']);
+    });
+
+    it('still resets, logging the error, when the wrap_invalidated write fails', async () => {
+      const err = new Error('statsd is down');
+      const recordSecurityEvent = jest.fn((_db: any, { name }: any) =>
+        name === 'account.passkey.wrap_invalidated'
+          ? Promise.reject(err)
+          : Promise.resolve()
+      );
+      Container.set(AccountEventsManager, { recordSecurityEvent });
+
+      const res: any = await runTest(route, mockRequest);
+
+      expect(res.sessionToken).toBeTruthy();
+      expect(mockLog.error).toHaveBeenCalledWith(
+        'Account.reset.wrapInvalidated',
+        { err }
+      );
+      expect(recordSecurityEvent.mock.calls.map(([, e]) => e.name)).toEqual([
+        'account.passkey.wrap_invalidated',
+        'account.reset',
+      ]);
     });
   });
 
@@ -627,6 +671,49 @@ describe('/account/reset', () => {
       await expect(runTest(route, mockRequest)).rejects.toMatchObject({
         errno: 138,
       });
+    });
+  });
+
+  describe('reset account without account recovery key', () => {
+    it('sends the password reset email', async () => {
+      await runTest(route, mockRequest);
+
+      expect(fxaMailer.sendPasswordResetEmail).toHaveBeenCalledTimes(1);
+      expect(fxaMailer.sendPasswordResetEmail).toHaveBeenCalledWith(
+        expect.objectContaining({ to: TEST_EMAIL, uid })
+      );
+      expect(
+        fxaMailer.sendPasswordResetWithRecoveryKeyPromptEmail
+      ).not.toHaveBeenCalled();
+      expect(
+        fxaMailer.sendPasswordResetAccountRecoveryEmail
+      ).not.toHaveBeenCalled();
+    });
+
+    it('resolves and logs the error when the password reset email fails', async () => {
+      const err = new Error('mailer down');
+      fxaMailer.sendPasswordResetEmail.mockRejectedValueOnce(err);
+
+      await runTest(route, mockRequest);
+
+      expect(mockDB.resetAccount).toHaveBeenCalledTimes(1);
+      expect(mockLog.error).toHaveBeenCalledWith(
+        'mailer.sendPasswordResetEmail',
+        { err }
+      );
+    });
+
+    it('sends the recovery key prompt email when includeRecoveryKeyPrompt is true', async () => {
+      mockRequest.payload.includeRecoveryKeyPrompt = true;
+      await runTest(route, mockRequest);
+
+      expect(
+        fxaMailer.sendPasswordResetWithRecoveryKeyPromptEmail
+      ).toHaveBeenCalledTimes(1);
+      expect(
+        fxaMailer.sendPasswordResetWithRecoveryKeyPromptEmail
+      ).toHaveBeenCalledWith(expect.objectContaining({ to: TEST_EMAIL, uid }));
+      expect(fxaMailer.sendPasswordResetEmail).not.toHaveBeenCalled();
     });
   });
 
@@ -1019,6 +1106,12 @@ describe('/account/create', () => {
       expect(args[0].uaDeviceType).toBe('tablet');
       expect(args[0].uaFormFactor).toBe('iPad');
 
+      // New accounts are always unverified, and the session stays unverified
+      // until the user confirms with the emailed code.
+      const accountArgs = mockDB.createAccount.mock.calls[0][0];
+      expect(accountArgs.emailVerified).toBe(false);
+      expect(args[0].tokenVerificationId).toBe(accountArgs.emailCode);
+
       expect(mockLog.notifier.send).toHaveBeenCalledTimes(2);
       let eventData = mockLog.notifier.send.mock.calls[0][0];
       expect(eventData.event).toBe('login');
@@ -1371,7 +1464,7 @@ describe('/account/create', () => {
     const accountRoutes = makeRoutes(
       { log: mockLog, db: mockDB },
       {
-        'fxa-shared/db/models/auth': {
+        '@fxa/shared/db/mysql/legacy/models/auth': {
           EmailBlocklist: {
             findMatchingRegex: jest.fn().mockResolvedValue(blockedRegex),
           },
@@ -1411,7 +1504,7 @@ describe('/account/create', () => {
     const accountRoutes = makeRoutes(
       { log: mockLog, db: mockDB },
       {
-        'fxa-shared/db/models/auth': {
+        '@fxa/shared/db/mysql/legacy/models/auth': {
           EmailBlocklist: {
             findMatchingRegex: jest.fn().mockResolvedValue(null),
           },
@@ -1422,217 +1515,6 @@ describe('/account/create', () => {
       }
     );
     const route = getRoute(accountRoutes, '/account/create');
-
-    statsd.increment.mockClear();
-
-    await expect(runTest(route, mockRequest)).rejects.toMatchObject({
-      errno: error.ERRNO.REQUEST_BLOCKED,
-    });
-
-    expect(statsd.increment).toHaveBeenCalledWith('account.create.blocked', {
-      blocker: 'domain',
-    });
-    expect(mockLog.info).toHaveBeenCalledWith(
-      'account.create.blocked',
-      expect.objectContaining({
-        domain: blockedDomain,
-        blocker: 'domain',
-      })
-    );
-  });
-});
-
-describe('/account/stub', () => {
-  function setup(extraConfig?: any) {
-    const config = {
-      securityHistory: {
-        enabled: true,
-      },
-      ...extraConfig,
-    };
-    const mockLog = log('ERROR', 'test');
-    mockLog.activityEvent = jest.fn(() => {
-      return Promise.resolve();
-    });
-    mockLog.flowEvent = jest.fn(() => {
-      return Promise.resolve();
-    });
-    mockLog.error = jest.fn();
-    mockLog.notifier.send = jest.fn();
-
-    const mockMetricsContext = mocks.mockMetricsContext();
-    const email = Math.random() + '_stub@mozilla.com';
-    const mockRequest = mocks.mockRequest({
-      locale: 'en-GB',
-      log: mockLog,
-      metricsContext: mockMetricsContext,
-      payload: {
-        email,
-        clientId: '59cceb6f8c32317c',
-      },
-      uaBrowser: 'Firefox Mobile',
-      uaBrowserVersion: '9',
-      uaOS: 'iOS',
-      uaOSVersion: '11',
-      uaDeviceType: 'tablet',
-      uaFormFactor: 'iPad',
-    });
-    const clientAddress = mockRequest.app.clientAddress;
-    const emailCode = hexString(16);
-    const uid = crypto.randomBytes(16).toString('hex');
-    const mockDB = mocks.mockDB(
-      {
-        email,
-        emailCode,
-        emailVerified: false,
-        locale: 'en',
-        uaBrowser: 'Firefox',
-        uaBrowserVersion: 52,
-        uaOS: 'Mac OS X',
-        uaOSVersion: '10.10',
-        uid,
-        wrapWrapKb: 'wibble',
-      },
-      {
-        emailRecord: error.unknownAccount(),
-      }
-    );
-    const mockMailer = mocks.mockMailer();
-    installMockFxaMailer();
-    mocks.mockOAuthClientInfo();
-    const mockPush = mocks.mockPush();
-    const verificationReminders = mocks.mockVerificationReminders();
-    const subscriptionAccountReminders = mocks.mockVerificationReminders();
-    const accountRoutes = makeRoutes({
-      config,
-      db: mockDB,
-      log: mockLog,
-      mailer: mockMailer,
-      Password: function () {
-        return {
-          unwrap: function () {
-            return Promise.resolve('wibble');
-          },
-          verifyHash: function () {
-            return Promise.resolve('wibble');
-          },
-        };
-      },
-      push: mockPush,
-      verificationReminders,
-      subscriptionAccountReminders,
-    });
-    const route = getRoute(accountRoutes, '/account/stub');
-
-    return {
-      config,
-      clientAddress,
-      email,
-      emailCode,
-      mockDB,
-      mockLog,
-      mockMailer,
-      mockMetricsContext,
-      mockRequest,
-      route,
-      uid,
-      verificationReminders,
-      subscriptionAccountReminders,
-    };
-  }
-
-  it('creates an account', () => {
-    const { route, mockRequest, uid } = setup();
-    return runTest(route, mockRequest, (response: any) => {
-      expect(response.uid).toBe(uid);
-      expect(response.access_token).toBeTruthy();
-    });
-  });
-
-  it('can refuse new account creations for selected OAuth clients', async () => {
-    const { mockRequest, route } = setup({
-      oauth: {
-        disableNewConnectionsForClients: ['d15ab1edd15ab1ed'],
-      },
-    });
-
-    mockRequest.payload.clientId = 'd15ab1edd15ab1ed';
-
-    await expect(runTest(route, mockRequest)).rejects.toMatchObject({
-      errno: error.ERRNO.DISABLED_CLIENT_ID,
-      output: { statusCode: 503 },
-    });
-  });
-
-  it('rejects creating an account with an invalid email domain', async () => {
-    const { route, mockRequest } = setup();
-    mockRequest.payload.email = 'test@bad.domain';
-
-    await expect(runTest(route, mockRequest)).rejects.toMatchObject({
-      errno: error.ERRNO.ACCOUNT_CREATION_REJECTED,
-    });
-  });
-
-  it('rejects stub account creation when email matches the regex blocklist', async () => {
-    const { mockRequest, mockLog, mockDB } = setup();
-
-    mockLog.info = jest.fn();
-
-    const blockedRegex = '@blocked\\.example\\.com$';
-    const accountRoutes = makeRoutes(
-      { log: mockLog, db: mockDB },
-      {
-        'fxa-shared/db/models/auth': {
-          EmailBlocklist: {
-            findMatchingRegex: jest.fn().mockResolvedValue(blockedRegex),
-          },
-          DomainBlocklist: {
-            findMatchingDomain: jest.fn().mockResolvedValue(null),
-          },
-        },
-      }
-    );
-    const route = getRoute(accountRoutes, '/account/stub');
-
-    statsd.increment.mockClear();
-
-    await expect(runTest(route, mockRequest)).rejects.toMatchObject({
-      errno: error.ERRNO.REQUEST_BLOCKED,
-    });
-
-    expect(statsd.increment).toHaveBeenCalledWith('account.create.blocked', {
-      blocker: 'regex',
-    });
-    expect(mockLog.info).toHaveBeenCalledWith(
-      'account.create.blocked',
-      expect.objectContaining({
-        domain: expect.any(String),
-        blockedRegex,
-        blocker: 'regex',
-      })
-    );
-  });
-
-  it('rejects stub account creation when email domain matches the domain blocklist', async () => {
-    const { mockRequest, mockLog, mockDB } = setup();
-
-    mockLog.info = jest.fn();
-
-    const blockedDomain = 'blocked.example.com';
-    const accountRoutes = makeRoutes(
-      { log: mockLog, db: mockDB },
-      {
-        'fxa-shared/db/models/auth': {
-          EmailBlocklist: {
-            findMatchingRegex: jest.fn().mockResolvedValue(null),
-          },
-          DomainBlocklist: {
-            findMatchingDomain: jest.fn().mockResolvedValue(blockedDomain),
-          },
-        },
-      }
-    );
-    const route = getRoute(accountRoutes, '/account/stub');
 
     statsd.increment.mockClear();
 
@@ -1781,13 +1663,62 @@ describe('/account/status', () => {
     });
   });
 
-  it('returns invalid for an invalid email domain', async () => {
-    const { route, mockRequest } = setup();
-    mockRequest.payload.email = 'test@bad.domain';
+  describe('email domain check', () => {
+    const dnsError = (code: string) => Object.assign(new Error(code), { code });
+    const mockResolver = (
+      method: 'resolveMx' | 'resolve4',
+      result: unknown[] | Error
+    ) => {
+      const spy = jest.spyOn(dns.promises.Resolver.prototype, method);
+      if (result instanceof Error) {
+        spy.mockRejectedValue(result);
+      } else {
+        spy.mockResolvedValue(result as never);
+      }
+    };
 
-    return runTest(route, mockRequest, (response: any) => {
-      expect(response.invalidDomain).toBe(true);
+    afterEach(() => {
+      jest.restoreAllMocks();
     });
+
+    it.each([
+      {
+        name: 'an MX record is found',
+        mx: [{ exchange: 'mx.bad.domain', priority: 10 }],
+        a: ['192.0.2.1'],
+        invalidDomain: false,
+      },
+      {
+        name: 'only an A record is found',
+        mx: dnsError(dns.NOTFOUND),
+        a: ['192.0.2.1'],
+        invalidDomain: false,
+      },
+      {
+        name: 'no record is found',
+        mx: dnsError(dns.NOTFOUND),
+        a: dnsError(dns.NODATA),
+        invalidDomain: true,
+      },
+      {
+        name: 'the DNS query fails',
+        mx: dnsError(dns.SERVFAIL),
+        a: [],
+        invalidDomain: false,
+      },
+    ])(
+      'returns invalidDomain $invalidDomain when $name',
+      async ({ mx, a, invalidDomain }) => {
+        mockResolver('resolveMx', mx);
+        mockResolver('resolve4', a);
+        const { route, mockRequest } = setup();
+        mockRequest.payload.email = 'test@bad.domain';
+
+        return runTest(route, mockRequest, (response: any) => {
+          expect(response.invalidDomain).toBe(invalidDomain);
+        });
+      }
+    );
   });
 
   it('does not check domain if not requested to do so', async () => {
@@ -2072,144 +2003,6 @@ describe('/account/status', () => {
   });
 });
 
-describe('/account/finish_setup', () => {
-  function setup(options: any) {
-    const config = {
-      securityHistory: {
-        enabled: true,
-      },
-    };
-    const mockLog = log('ERROR', 'test');
-    mockLog.activityEvent = jest.fn(() => {
-      return Promise.resolve();
-    });
-    mockLog.flowEvent = jest.fn(() => {
-      return Promise.resolve();
-    });
-    mockLog.error = jest.fn();
-    mockLog.notifier.send = jest.fn();
-
-    const mockMetricsContext = mocks.mockMetricsContext();
-    const email = Math.random() + '_stub@mozilla.com';
-    const emailCode = hexString(16);
-    const uid = crypto.randomBytes(16).toString('hex');
-    const mockRequest = mocks.mockRequest({
-      locale: 'en-GB',
-      log: mockLog,
-      metricsContext: mockMetricsContext,
-      payload: {
-        token: 'a.test.token',
-        uid,
-      },
-      uaBrowser: 'Firefox Mobile',
-      uaBrowserVersion: '9',
-      uaOS: 'iOS',
-      uaOSVersion: '11',
-      uaDeviceType: 'tablet',
-      uaFormFactor: 'iPad',
-    });
-    const clientAddress = mockRequest.app.clientAddress;
-    const mockDB = mocks.mockDB(
-      {
-        email,
-        emailCode,
-        emailVerified: false,
-        locale: 'en',
-        uaBrowser: 'Firefox',
-        uaBrowserVersion: 52,
-        uaOS: 'Mac OS X',
-        uaOSVersion: '10.10',
-        uid,
-        authSalt: '',
-        wrapWrapKb: 'wibble',
-        verifierSetAt: options.verifierSetAt,
-      },
-      {
-        emailRecord: error.unknownAccount(),
-      }
-    );
-    const mockMailer = mocks.mockMailer();
-    const mockPush = mocks.mockPush();
-    const verificationReminders = mocks.mockVerificationReminders();
-    const subscriptionAccountReminders = mocks.mockVerificationReminders();
-    const accountRoutes = makeRoutes(
-      {
-        config,
-        db: mockDB,
-        log: mockLog,
-        mailer: mockMailer,
-        Password: function () {
-          return {
-            unwrap: function () {
-              return Promise.resolve('wibble');
-            },
-            verifyHash: function () {
-              return Promise.resolve('wibble');
-            },
-          };
-        },
-        push: mockPush,
-        verificationReminders,
-        subscriptionAccountReminders,
-      },
-      {
-        '../oauth/jwt': {
-          verify: jest.fn().mockReturnValue(Promise.resolve({ uid })),
-        },
-      }
-    );
-    const route = getRoute(accountRoutes, '/account/finish_setup');
-
-    return {
-      config,
-      clientAddress,
-      email,
-      emailCode,
-      mockDB,
-      mockLog,
-      mockMailer,
-      mockMetricsContext,
-      mockRequest,
-      route,
-      uid,
-      verificationReminders,
-      subscriptionAccountReminders,
-    };
-  }
-
-  it('succeeds when the account is a stub', () => {
-    const { route, mockRequest, mockDB, uid } = setup({
-      verifierSetAt: 0,
-    });
-    return runTest(route, mockRequest, (response: any) => {
-      expect(mockDB.verifyEmail).toHaveBeenCalledTimes(1);
-      expect(mockDB.resetAccount).toHaveBeenCalledTimes(1);
-      expect(response.sessionToken).toBeTruthy();
-      expect(response.uid).toBe(uid);
-    });
-  });
-
-  it('returns an unauthorized error when the account is already set up', async () => {
-    const { route, mockRequest } = setup({
-      verifierSetAt: Date.now(),
-    });
-    await expect(runTest(route, mockRequest)).rejects.toMatchObject({
-      errno: 110,
-    });
-  });
-
-  it('removes the reminder if it errors after account is verified', async () => {
-    const { route, mockRequest, subscriptionAccountReminders } = setup({
-      verifierSetAt: Date.now(),
-    });
-
-    await expect(runTest(route, mockRequest)).rejects.toMatchObject({
-      errno: 110,
-    });
-    expect(subscriptionAccountReminders.delete).toHaveBeenCalledTimes(1);
-  });
-});
-
 describe('/account/login', () => {
   const config: any = {
     securityHistory: {
@@ -2450,6 +2243,171 @@ describe('/account/login', () => {
 
     await expect(runTest(route, mockRequest)).rejects.toMatchObject({
       errno: error.ERRNO.ACCOUNT_DISABLED,
+    });
+  });
+
+  describe('with a Password spy', () => {
+    const verifyHash = jest.fn().mockResolvedValue('');
+    const Password = jest.fn(() => ({ verifyHash }));
+    const spyRoute = getRoute(
+      makeRoutes({
+        config,
+        customs: mockCustoms,
+        db: mockDB,
+        log: mockLog,
+        mailer: mockMailer,
+        push: mockPush,
+        cadReminders: mockCadReminders,
+        Password,
+      }),
+      '/account/login'
+    );
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('runs a dummy password hash for an unknown account', async () => {
+      mockDB.accountRecord = jest.fn(() =>
+        Promise.reject(error.unknownAccount())
+      );
+
+      await expect(runTest(spyRoute, mockRequest)).rejects.toMatchObject({
+        errno: error.ERRNO.ACCOUNT_UNKNOWN,
+      });
+      expect(Password).toHaveBeenCalledTimes(1);
+      expect(Password).toHaveBeenCalledWith(
+        mockRequest.payload.authPW,
+        '00'.repeat(32),
+        1
+      );
+      expect(verifyHash).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not hash when customs blocks the request', async () => {
+      jest
+        .spyOn(mockCustoms, 'check')
+        .mockRejectedValueOnce(error.tooManyRequests(60));
+
+      await expect(runTest(spyRoute, mockRequest)).rejects.toMatchObject({
+        errno: error.ERRNO.THROTTLED,
+      });
+      expect(Password).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('wrong password for an account whose signup email differs from the primary', () => {
+    const wrongPasswordRoute = getRoute(
+      makeRoutes({
+        checkPassword: () => Promise.resolve(false),
+        config,
+        customs: mockCustoms,
+        db: mockDB,
+        log: mockLog,
+        mailer: mockMailer,
+        push: mockPush,
+        cadReminders: mockCadReminders,
+      }),
+      '/account/login'
+    );
+    const defaultConsumeUnblockCode = mockDB.consumeUnblockCode;
+
+    beforeEach(() => {
+      mockDB.accountRecord = jest.fn(async () => ({
+        ...(await defaultEmailAccountRecord()),
+        email: 'signup@example.com',
+      }));
+    });
+
+    afterEach(() => {
+      delete mockRequest.payload.originalLoginEmail;
+      mockDB.consumeUnblockCode = defaultConsumeUnblockCode;
+    });
+
+    it('returns INCORRECT_EMAIL_CASE when originalLoginEmail is unset', async () => {
+      await expect(
+        runTest(wrongPasswordRoute, mockRequest)
+      ).rejects.toMatchObject({
+        errno: error.ERRNO.INCORRECT_EMAIL_CASE,
+      });
+    });
+
+    it('returns INCORRECT_PASSWORD when originalLoginEmail is set', async () => {
+      mockRequest.payload.originalLoginEmail = TEST_EMAIL;
+
+      await expect(
+        runTest(wrongPasswordRoute, mockRequest)
+      ).rejects.toMatchObject({
+        errno: error.ERRNO.INCORRECT_PASSWORD,
+      });
+      expect(statsd.increment).toHaveBeenCalledWith(
+        'account.password.signupSaltRetry.failed',
+        { route: 'login' }
+      );
+    });
+
+    it('does not reuse the consumed unblock code on the signup-email retry', async () => {
+      // Models the rate limiter at its boundary: a valid unblock code calls
+      // resetV2, which clears the ip_email and email blocks (rate-limit.ts unblock).
+      let blocked = true;
+      const unblockingCustoms = {
+        v2Enabled: () => true,
+        check: jest.fn(
+          async (_request: unknown, _email: unknown, action: string) => {
+            if (blocked && action === 'accountLogin') {
+              throw error.requestBlocked(true);
+            }
+          }
+        ),
+        checkAuthenticated: () => Promise.resolve(),
+        flag: () => Promise.resolve(),
+        resetV2: jest.fn(async () => {
+          blocked = false;
+        }),
+      };
+      mockDB.consumeUnblockCode = jest
+        .fn()
+        .mockResolvedValueOnce({ createdAt: Date.now() })
+        .mockRejectedValue(error.invalidUnblockCode());
+      const unblockRoute = getRoute(
+        makeRoutes({
+          checkPassword: () => Promise.resolve(false),
+          config,
+          customs: unblockingCustoms,
+          db: mockDB,
+          log: mockLog,
+          mailer: mockMailer,
+          push: mockPush,
+          cadReminders: mockCadReminders,
+        }),
+        '/account/login'
+      );
+      const loginRequest = (payload: Record<string, unknown>) =>
+        mocks.mockRequest({
+          log: mockLog,
+          metricsContext: mockMetricsContext,
+          payload: {
+            ...mockRequest.payload,
+            unblockCode: 'ABCD1234',
+            ...payload,
+          },
+          query: { keys: 'true' },
+        });
+
+      await expect(
+        runTest(unblockRoute, loginRequest({ email: TEST_EMAIL }))
+      ).rejects.toMatchObject({ errno: error.ERRNO.INCORRECT_EMAIL_CASE });
+      // SigninUnblock retries with the signup email and the same unblock code.
+      await expect(
+        runTest(
+          unblockRoute,
+          loginRequest({
+            email: 'signup@example.com',
+            originalLoginEmail: TEST_EMAIL,
+          })
+        )
+      ).rejects.toMatchObject({ errno: error.ERRNO.INCORRECT_PASSWORD });
+      expect(mockDB.consumeUnblockCode).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -2782,6 +2740,12 @@ describe('/account/login', () => {
           expect(token.tokenVerified).toBeTruthy();
         });
         expect(mockFxaMailer.sendNewDeviceLoginEmail).toHaveBeenCalledTimes(1);
+        expect(mockAuthServerCacheRedis.set).toHaveBeenCalledWith(
+          expect.stringMatching(/^newDeviceEmailSent:/),
+          '1',
+          'EX',
+          300
+        );
         expect(mockMailer.sendVerifyLoginEmail).toHaveBeenCalledTimes(0);
 
         expect(mockMetricsContext.setFlowCompleteSignal).toHaveBeenCalledTimes(
@@ -4162,10 +4126,10 @@ describe('/account/destroy', () => {
     glean.account.deleteComplete.mockReset();
   });
 
-  function buildRoute(subscriptionsEnabled = true) {
+  function buildRoute(subscriptionsEnabled = true, passwordMatches = true) {
     const accountRoutes = makeRoutes({
       checkPassword: function () {
-        return Promise.resolve(true);
+        return Promise.resolve(passwordMatches);
       },
       config: {
         subscriptions: {
@@ -4275,6 +4239,48 @@ describe('/account/destroy', () => {
     expect(glean.account.deleteComplete).not.toHaveBeenCalled();
   });
 
+  describe('wrong password when the request email differs from the signup email', () => {
+    beforeEach(() => {
+      mockRequest.payload.email = 'primary@example.com';
+    });
+
+    it('returns INCORRECT_EMAIL_CASE when originalLoginEmail is unset', async () => {
+      await expect(
+        runTest(buildRoute(true, false), mockRequest)
+      ).rejects.toMatchObject({
+        errno: error.ERRNO.INCORRECT_EMAIL_CASE,
+      });
+      expect(mockAccountQuickDelete).not.toHaveBeenCalled();
+    });
+
+    it('returns INCORRECT_PASSWORD when originalLoginEmail is set', async () => {
+      mockRequest.payload.originalLoginEmail = 'primary@example.com';
+
+      await expect(
+        runTest(buildRoute(true, false), mockRequest)
+      ).rejects.toMatchObject({
+        errno: error.ERRNO.INCORRECT_PASSWORD,
+      });
+      expect(mockAccountQuickDelete).not.toHaveBeenCalled();
+      expect(statsd.increment).toHaveBeenCalledWith(
+        'account.password.signupSaltRetry.failed',
+        { route: 'destroy' }
+      );
+    });
+
+    it('accepts originalLoginEmail in the payload schema', () => {
+      const { error: validationError } = (
+        buildRoute().options as any
+      ).validate.payload.validate({
+        email: 'primary@example.com',
+        authPW: new Array(65).join('f'),
+        originalLoginEmail: 'primary@example.com',
+      });
+
+      expect(validationError).toBeUndefined();
+    });
+  });
+
   it('should delete the passwordless account', () => {
     mockDB = { ...mocks.mockDB({ email, uid, verifierSetAt: 0 }) };
     mockRequest = mocks.mockRequest({
@@ -4337,31 +4343,15 @@ describe('/account', () => {
   const email = 'foo@example.com';
   const uid = crypto.randomBytes(16).toString('hex');
 
-  let log: any,
-    request: any,
-    mockCustomer: any,
-    mockWebSubscriptionsResponse: any,
-    mockStripeHelper: any,
-    mockPlaySubscriptions: any,
-    mockAppStoreSubscriptions: any,
-    mockOAuthClientInfoLocal: any,
-    mockFxaMailerLocal: any;
+  let log: any, request: any, mockStripeHelper: any;
 
-  function buildRoute(
-    subscriptionsEnabled = true,
-    playSubscriptionsEnabled = false,
-    appStoreSubscriptionsEnabled = false
-  ) {
+  function buildRoute() {
     const accountRoutes = makeRoutes({
       config: {
         subscriptions: {
-          enabled: subscriptionsEnabled,
-          playApiServiceAccount: {
-            enabled: playSubscriptionsEnabled,
-          },
-          appStore: {
-            enabled: appStoreSubscriptionsEnabled,
-          },
+          enabled: true,
+          playApiServiceAccount: { enabled: true },
+          appStore: { enabled: true },
         },
       },
       log: log,
@@ -4371,448 +4361,43 @@ describe('/account', () => {
     return getRoute(accountRoutes, '/account');
   }
 
-  const webSubscription: any = {
-    current_period_end: Date.now() + 60000,
-    current_period_start: Date.now() - 60000,
-    cancel_at_period_end: true,
-    end_at: null,
-    failure_code: 'expired_card',
-    failure_message: 'The card is expired',
-    latest_invoice: '628031D-0002',
-    plan_id: 'blee',
-    status: 'ok',
-    subscription_id: 'mngh',
-  };
-
   beforeEach(() => {
     log = createMock<AuthLoggerType>();
     request = mocks.mockRequest({
       credentials: { uid, email },
       log: log,
     });
-    mockCustomer = {
-      id: 1234,
-      subscriptions: ['fake'],
-    };
-    mockWebSubscriptionsResponse = [webSubscription];
     mockStripeHelper = mocks.mockStripeHelper([
       'fetchCustomer',
-      'subscriptionsToResponse',
       'removeFirestoreCustomer',
     ]);
-    mockFxaMailerLocal = installMockFxaMailer();
-    mockOAuthClientInfoLocal = mocks.mockOAuthClientInfo();
-    mockStripeHelper.fetchCustomer = jest.fn(
-      async (uid: any, email: any) => mockCustomer
-    );
-    mockStripeHelper.subscriptionsToResponse = jest.fn(
-      async (subscriptions: any) => mockWebSubscriptionsResponse
-    );
+    installMockFxaMailer();
+    mocks.mockOAuthClientInfo();
+    mockStripeHelper.fetchCustomer = jest.fn();
     mockStripeHelper.removeFirestoreCustomer = jest
       .fn()
       .mockResolvedValue(undefined);
     Container.set(CapabilityService, {});
   });
 
-  describe('web subscriptions', () => {
-    beforeEach(() => {
-      mockCustomer = {
-        id: 1234,
-        subscriptions: ['fake'],
-      };
-      mockWebSubscriptionsResponse = [webSubscription];
-      mockStripeHelper = mocks.mockStripeHelper([
-        'fetchCustomer',
-        'subscriptionsToResponse',
-      ]);
-      mockStripeHelper.fetchCustomer = jest.fn(
-        async (uid: any, email: any) => mockCustomer
-      );
-      mockStripeHelper.subscriptionsToResponse = jest.fn(
-        async (subscriptions: any) => mockWebSubscriptionsResponse
-      );
-      Container.set(CapabilityService, {});
-    });
-
-    it('should return formatted Stripe subscriptions when subscriptions are enabled', () => {
-      return runTest(buildRoute(), request, (result: any) => {
-        expect(log.begin).toHaveBeenCalledTimes(1);
-        expect(log.begin).toHaveBeenCalledWith('Account.get', request);
-        expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-        expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledWith(uid, [
-          'subscriptions',
-        ]);
-        expect(mockStripeHelper.subscriptionsToResponse).toHaveBeenCalledTimes(
-          1
-        );
-        expect(mockStripeHelper.subscriptionsToResponse).toHaveBeenCalledWith(
-          mockCustomer.subscriptions
-        );
-        expect(result.subscriptions).toEqual(mockWebSubscriptionsResponse);
-      });
-    });
-
-    it('should swallow unknownCustomer errors from stripe.customer', () => {
-      mockStripeHelper.fetchCustomer = jest.fn(() => {
-        throw error.unknownCustomer();
-      });
-
-      return runTest(buildRoute(), request, (result: any) => {
-        expect(result.subscriptions).toEqual([]);
-        expect(log.begin).toHaveBeenCalledTimes(1);
-        expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-        expect(mockStripeHelper.subscriptionsToResponse).toHaveBeenCalledTimes(
-          0
-        );
-      });
-    });
-
-    it('should propagate other errors from stripe.customer', async () => {
-      mockStripeHelper.fetchCustomer = jest.fn(() => {
-        throw error.unexpectedError();
-      });
-
-      let failed = false;
-      try {
-        await runTest(buildRoute(), request, () => {});
-      } catch (err: any) {
-        failed = true;
-        expect(err.errno).toBe(error.ERRNO.UNEXPECTED_ERROR);
-      }
-
-      expect(failed).toBe(true);
-    });
-
-    it('should not return stripe.customer result when subscriptions are disabled', () => {
-      return runTest(buildRoute(false), request, (result: any) => {
-        expect(result.subscriptions).toEqual([]);
-
-        expect(log.begin).toHaveBeenCalledTimes(1);
-        expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(0);
-      });
-    });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    Container.remove(PlaySubscriptions);
+    Container.remove(AppStoreSubscriptions);
   });
 
-  describe('Google Play subscriptions', () => {
-    const mockPlayStoreSubscriptionPurchase: any = {
-      kind: 'androidpublisher#subscriptionPurchase',
-      startTimeMillis: `${Date.now() - 10000}`,
-      expiryTimeMillis: `${Date.now() + 10000}`,
-      autoRenewing: true,
-      priceCurrencyCode: 'JPY',
-      priceAmountMicros: '99000000',
-      countryCode: 'JP',
-      developerPayload: '',
-      paymentState: 1,
-      orderId: 'GPA.3313-5503-3858-32549',
-      packageName: 'testPackage',
-      purchaseToken: 'testToken',
-      sku: 'sku',
-      verifiedAt: Date.now(),
-      isEntitlementActive: jest.fn().mockReturnValue(true),
-    };
+  it('does not read or return subscriptions', async () => {
+    const mockPlaySubscriptions = { getSubscriptions: jest.fn() };
+    const mockAppStoreSubscriptions = { getSubscriptions: jest.fn() };
+    Container.set(PlaySubscriptions, mockPlaySubscriptions);
+    Container.set(AppStoreSubscriptions, mockAppStoreSubscriptions);
 
-    const mockExtraStripeInfo = {
-      price_id: 'price_lol',
-      product_id: 'prod_lol',
-      product_name: 'LOL Product',
-    };
+    const result: any = await runTest(buildRoute(), request);
 
-    const mockAppendedPlayStoreSubscriptionPurchase = {
-      ...mockPlayStoreSubscriptionPurchase,
-      ...mockExtraStripeInfo,
-      _subscription_type: MozillaSubscriptionTypes.IAP_GOOGLE,
-    };
-
-    const mockFormattedPlayStoreSubscription = {
-      auto_renewing: mockPlayStoreSubscriptionPurchase.autoRenewing,
-      expiry_time_millis: mockPlayStoreSubscriptionPurchase.expiryTimeMillis,
-      package_name: mockPlayStoreSubscriptionPurchase.packageName,
-      sku: mockPlayStoreSubscriptionPurchase.sku,
-      ...mockExtraStripeInfo,
-      _subscription_type: MozillaSubscriptionTypes.IAP_GOOGLE,
-    };
-
-    let subscriptionsEnabled: boolean, playSubscriptionsEnabled: boolean;
-
-    beforeEach(() => {
-      subscriptionsEnabled = true;
-      playSubscriptionsEnabled = true;
-      mockCustomer = undefined;
-      mockWebSubscriptionsResponse = [];
-      mockStripeHelper = mocks.mockStripeHelper([
-        'fetchCustomer',
-        'subscriptionsToResponse',
-      ]);
-      mockStripeHelper.fetchCustomer = jest.fn(
-        async (uid: any, email: any) => mockCustomer
-      );
-      mockStripeHelper.subscriptionsToResponse = jest.fn(
-        async (subscriptions: any) => mockWebSubscriptionsResponse
-      );
-      Container.set(OAuthClientInfoServiceName, mockOAuthClientInfoLocal);
-      Container.set(FxaMailer, mockFxaMailerLocal);
-      Container.set(CapabilityService, {});
-      mockPlaySubscriptions = mocks.mockPlaySubscriptions(['getSubscriptions']);
-      Container.set(PlaySubscriptions, mockPlaySubscriptions);
-      mockPlaySubscriptions.getSubscriptions = jest.fn(async (uid: any) => [
-        mockAppendedPlayStoreSubscriptionPurchase,
-      ]);
-    });
-
-    it('should return formatted Google Play subscriptions when Play subscriptions are enabled', () => {
-      return runTest(
-        buildRoute(subscriptionsEnabled, playSubscriptionsEnabled),
-        request,
-        (result: any) => {
-          expect(log.begin).toHaveBeenCalledTimes(1);
-          expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-          expect(
-            mockStripeHelper.subscriptionsToResponse
-          ).toHaveBeenCalledTimes(0);
-          expect(mockPlaySubscriptions.getSubscriptions).toHaveBeenCalledTimes(
-            1
-          );
-          expect(mockPlaySubscriptions.getSubscriptions).toHaveBeenCalledWith(
-            uid
-          );
-          expect(result.subscriptions).toEqual([
-            mockFormattedPlayStoreSubscription,
-          ]);
-        }
-      );
-    });
-
-    it('should return formatted Google Play and web subscriptions when Play subscriptions are enabled', () => {
-      mockCustomer = {
-        id: 1234,
-        subscriptions: ['fake'],
-      };
-      mockWebSubscriptionsResponse = [webSubscription];
-      mockStripeHelper.fetchCustomer = jest.fn(
-        async (uid: any, email: any) => mockCustomer
-      );
-      mockStripeHelper.subscriptionsToResponse = jest.fn(
-        async (subscriptions: any) => mockWebSubscriptionsResponse
-      );
-
-      return runTest(
-        buildRoute(subscriptionsEnabled, playSubscriptionsEnabled),
-        request,
-        (result: any) => {
-          expect(log.begin).toHaveBeenCalledTimes(1);
-          expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-          expect(mockPlaySubscriptions.getSubscriptions).toHaveBeenCalledTimes(
-            1
-          );
-          expect(result.subscriptions).toEqual([
-            ...[mockFormattedPlayStoreSubscription],
-            ...mockWebSubscriptionsResponse,
-          ]);
-        }
-      );
-    });
-
-    it('should return an empty list when no active Google Play or web subscriptions are found', () => {
-      mockPlaySubscriptions.getSubscriptions = jest.fn(async (uid: any) => []);
-
-      return runTest(
-        buildRoute(subscriptionsEnabled, playSubscriptionsEnabled),
-        request,
-        (result: any) => {
-          expect(log.begin).toHaveBeenCalledTimes(1);
-          expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-          expect(mockPlaySubscriptions.getSubscriptions).toHaveBeenCalledTimes(
-            1
-          );
-          expect(result.subscriptions).toEqual([]);
-        }
-      );
-    });
-
-    it('should not return Play subscriptions when Play subscriptions are disabled', () => {
-      playSubscriptionsEnabled = false;
-      mockCustomer = {
-        id: 1234,
-        subscriptions: ['fake'],
-      };
-      mockWebSubscriptionsResponse = [webSubscription];
-      mockStripeHelper.fetchCustomer = jest.fn(
-        async (uid: any, email: any) => mockCustomer
-      );
-      mockStripeHelper.subscriptionsToResponse = jest.fn(
-        async (subscriptions: any) => mockWebSubscriptionsResponse
-      );
-
-      return runTest(
-        buildRoute(subscriptionsEnabled, playSubscriptionsEnabled),
-        request,
-        (result: any) => {
-          expect(log.begin).toHaveBeenCalledTimes(1);
-          expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-          expect(mockPlaySubscriptions.getSubscriptions).toHaveBeenCalledTimes(
-            0
-          );
-          expect(result.subscriptions).toEqual(mockWebSubscriptionsResponse);
-        }
-      );
-    });
-  });
-
-  describe('Apple App Store subscriptions', () => {
-    const mockAppStoreSubscriptionPurchase: any = {
-      productId: 'wow',
-      autoRenewing: false,
-      bundleId: 'hmm',
-      isEntitlementActive: jest.fn().mockReturnValue(true),
-    };
-
-    const mockExtraStripeInfo = {
-      price_id: 'price_lol',
-      product_id: 'prod_lol',
-      product_name: 'LOL Product',
-    };
-
-    const mockAppendedAppStoreSubscriptionPurchase = {
-      ...mockAppStoreSubscriptionPurchase,
-      ...mockExtraStripeInfo,
-      _subscription_type: MozillaSubscriptionTypes.IAP_APPLE,
-    };
-
-    const mockFormattedAppStoreSubscription = {
-      app_store_product_id: mockAppStoreSubscriptionPurchase.productId,
-      auto_renewing: mockAppStoreSubscriptionPurchase.autoRenewing,
-      bundle_id: mockAppStoreSubscriptionPurchase.bundleId,
-      ...mockExtraStripeInfo,
-      _subscription_type: MozillaSubscriptionTypes.IAP_APPLE,
-    };
-
-    let subscriptionsEnabled: boolean, appStoreSubscriptionsEnabled: boolean;
-
-    beforeEach(() => {
-      subscriptionsEnabled = true;
-      appStoreSubscriptionsEnabled = true;
-      mockCustomer = undefined;
-      mockWebSubscriptionsResponse = [];
-      mockStripeHelper = mocks.mockStripeHelper([
-        'fetchCustomer',
-        'subscriptionsToResponse',
-      ]);
-      mockStripeHelper.fetchCustomer = jest.fn(
-        async (uid: any, email: any) => mockCustomer
-      );
-      mockStripeHelper.subscriptionsToResponse = jest.fn(
-        async (subscriptions: any) => mockWebSubscriptionsResponse
-      );
-      Container.set(CapabilityService, {});
-      mockAppStoreSubscriptions = mocks.mockAppStoreSubscriptions([
-        'getSubscriptions',
-      ]);
-      Container.set(AppStoreSubscriptions, mockAppStoreSubscriptions);
-      mockAppStoreSubscriptions.getSubscriptions = jest.fn(async (uid: any) => [
-        mockAppendedAppStoreSubscriptionPurchase,
-      ]);
-    });
-
-    it('should return formatted Apple App Store subscriptions when App Store subscriptions are enabled', () => {
-      return runTest(
-        buildRoute(subscriptionsEnabled, false, appStoreSubscriptionsEnabled),
-        request,
-        (result: any) => {
-          expect(log.begin).toHaveBeenCalledTimes(1);
-          expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-          expect(
-            mockStripeHelper.subscriptionsToResponse
-          ).toHaveBeenCalledTimes(0);
-          expect(
-            mockAppStoreSubscriptions.getSubscriptions
-          ).toHaveBeenCalledTimes(1);
-          expect(
-            mockAppStoreSubscriptions.getSubscriptions
-          ).toHaveBeenCalledWith(uid);
-          expect(result.subscriptions).toEqual([
-            mockFormattedAppStoreSubscription,
-          ]);
-        }
-      );
-    });
-
-    it('should return formatted Apple App Store and web subscriptions when App Store subscriptions are enabled', () => {
-      mockCustomer = {
-        id: 1234,
-        subscriptions: ['fake'],
-      };
-      mockWebSubscriptionsResponse = [webSubscription];
-      mockStripeHelper.fetchCustomer = jest.fn(
-        async (uid: any, email: any) => mockCustomer
-      );
-      mockStripeHelper.subscriptionsToResponse = jest.fn(
-        async (subscriptions: any) => mockWebSubscriptionsResponse
-      );
-
-      return runTest(
-        buildRoute(subscriptionsEnabled, false, appStoreSubscriptionsEnabled),
-        request,
-        (result: any) => {
-          expect(log.begin).toHaveBeenCalledTimes(1);
-          expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-          expect(
-            mockAppStoreSubscriptions.getSubscriptions
-          ).toHaveBeenCalledTimes(1);
-          expect(result.subscriptions).toEqual([
-            ...[mockFormattedAppStoreSubscription],
-            ...mockWebSubscriptionsResponse,
-          ]);
-        }
-      );
-    });
-
-    it('should return an empty list when no active Apple App Store or web subscriptions are found', () => {
-      mockAppStoreSubscriptions.getSubscriptions = jest.fn(
-        async (uid: any) => []
-      );
-
-      return runTest(
-        buildRoute(subscriptionsEnabled, false, appStoreSubscriptionsEnabled),
-        request,
-        (result: any) => {
-          expect(log.begin).toHaveBeenCalledTimes(1);
-          expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-          expect(
-            mockAppStoreSubscriptions.getSubscriptions
-          ).toHaveBeenCalledTimes(1);
-          expect(result.subscriptions).toEqual([]);
-        }
-      );
-    });
-
-    it('should not return App Store subscriptions when App Store subscriptions are disabled', () => {
-      appStoreSubscriptionsEnabled = false;
-      mockCustomer = {
-        id: 1234,
-        subscriptions: ['fake'],
-      };
-      mockWebSubscriptionsResponse = [webSubscription];
-      mockStripeHelper.fetchCustomer = jest.fn(
-        async (uid: any, email: any) => mockCustomer
-      );
-      mockStripeHelper.subscriptionsToResponse = jest.fn(
-        async (subscriptions: any) => mockWebSubscriptionsResponse
-      );
-
-      return runTest(
-        buildRoute(subscriptionsEnabled, false, appStoreSubscriptionsEnabled),
-        request,
-        (result: any) => {
-          expect(log.begin).toHaveBeenCalledTimes(1);
-          expect(mockStripeHelper.fetchCustomer).toHaveBeenCalledTimes(1);
-          expect(
-            mockAppStoreSubscriptions.getSubscriptions
-          ).toHaveBeenCalledTimes(0);
-          expect(result.subscriptions).toEqual(mockWebSubscriptionsResponse);
-        }
-      );
-    });
+    expect(mockStripeHelper.fetchCustomer).not.toHaveBeenCalled();
+    expect(mockPlaySubscriptions.getSubscriptions).not.toHaveBeenCalled();
+    expect(mockAppStoreSubscriptions.getSubscriptions).not.toHaveBeenCalled();
+    expect(result).not.toHaveProperty('subscriptions');
   });
 
   describe('expanded account data fields', () => {
@@ -5138,7 +4723,7 @@ describe('/account/metrics_opt', () => {
         customs: mockCustoms,
       },
       {
-        'fxa-shared/db/models/auth': {
+        '@fxa/shared/db/mysql/legacy/models/auth': {
           Account: { setMetricsOpt: setMetricsOptStub },
           getAccountCustomerByUid: mockGetAccountCustomerByUid,
         },

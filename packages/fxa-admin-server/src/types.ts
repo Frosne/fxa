@@ -156,6 +156,7 @@ export interface AttachedClient {
   sessionTokenId?: string;
   refreshTokenId?: string;
   isCurrentSession?: boolean;
+  isSyncCapable?: boolean;
   deviceType?: string;
   name?: string;
   scope?: string[];
@@ -308,6 +309,17 @@ export enum AccountResetStatus {
 export interface AccountResetResponse {
   locator: string;
   status: AccountResetStatus;
+}
+
+export enum AccountDisableStatus {
+  Success = 'Success',
+  Failure = 'Failure',
+  NoAccount = 'No account found',
+}
+
+export interface AccountDisableResponse {
+  locator: string;
+  status: AccountDisableStatus;
 }
 
 export interface EmailBlocklistEntry {

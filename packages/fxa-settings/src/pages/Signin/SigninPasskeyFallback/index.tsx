@@ -6,18 +6,25 @@ import React, { useCallback, useEffect, useState } from 'react';
 
 import { useForm } from 'react-hook-form';
 import { Link, useLocation } from 'react-router';
-import { FtlMsg } from 'fxa-react/lib/utils';
+import { FtlMsg, FtlMsgResolver } from 'fxa-react/lib/utils';
 import LoadingSpinner from 'fxa-react/components/LoadingSpinner';
 import AppLayout from '../../../components/AppLayout';
+import CmsButtonWithFallback from '../../../components/CmsButtonWithFallback';
 import Avatar from '../../../components/Settings/Avatar';
 import { Banner } from '../../../components/Banner';
+import type { BannerProps } from '../../../components/Banner/interfaces';
 import InputPassword from '../../../components/InputPassword';
 import GleanMetrics from '../../../lib/glean';
 import { useGleanView } from '../../../lib/glean/useGleanView';
 import { AuthUiErrors } from '../../../lib/auth-errors/auth-errors';
+import { isIncorrectPassword } from '../../../lib/error-utils';
 import { AccountAvatar } from '../../../lib/interfaces';
-import { PasskeyMetricsSurface } from '../../../lib/passkeys/signin-flow';
-import { useFtlMsgResolver } from '../../../models';
+import type {
+  PasskeyFallbackCause,
+  PasskeyMetricsSurface,
+} from '../../../lib/passkeys/signin-flow';
+import { PASSKEY_TROUBLESHOOT_URL } from '../../../lib/passkeys/constants';
+import { RelierCmsInfo, useFtlMsgResolver } from '../../../models';
 
 export type SigninPasskeyFallbackContinueError = {
   errno?: number;
@@ -32,6 +39,8 @@ export type SigninPasskeyFallbackProps = {
   avatarData?: { account: { avatar: AccountAvatar } };
   avatarLoading?: boolean;
   passkeySurface?: PasskeyMetricsSurface;
+  cmsInfo?: RelierCmsInfo;
+  passkeyFallbackCause?: PasskeyFallbackCause;
 };
 
 type FormData = {
@@ -46,6 +55,8 @@ const SigninPasskeyFallback = ({
   avatarData,
   avatarLoading,
   passkeySurface = 'emailfirst',
+  cmsInfo,
+  passkeyFallbackCause,
 }: SigninPasskeyFallbackProps) => {
   const ftlMsgResolver = useFtlMsgResolver();
   const [passwordTooltipErrorText, setPasswordTooltipErrorText] = useState('');
@@ -69,6 +80,18 @@ const SigninPasskeyFallback = ({
     GleanMetrics.passkeyEnterPassword.view({
       event: { reason: passkeySurface },
     })
+  );
+
+  const wrapUnusableBanner = getWrapUnusableBanner(
+    ftlMsgResolver,
+    passkeyFallbackCause
+  );
+  useGleanView(
+    () =>
+      GleanMetrics.passkeyEnterPassword.wrapUnusableBannerView({
+        event: { reason: passkeyFallbackCause },
+      }),
+    !!wrapUnusableBanner
   );
 
   // Fire engage on the first keystroke into the password field. Mirrors the
@@ -99,7 +122,7 @@ const SigninPasskeyFallback = ({
         const result = await onContinue(password);
         if (result) {
           const { errno, localizedErrorMessage: message } = result;
-          if (errno === AuthUiErrors.INCORRECT_PASSWORD.errno) {
+          if (isIncorrectPassword(errno)) {
             setBannerErrorText('');
             setPasswordTooltipErrorText(message);
           } else {
@@ -119,14 +142,22 @@ const SigninPasskeyFallback = ({
     [onContinue, passkeySurface, localizedValidPasswordError]
   );
 
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'signin-passkey-fallback-page-title',
+    'Enter your password to sync'
+  );
+
   return (
-    <AppLayout>
+    <AppLayout cmsInfo={cmsInfo} title={localizedPageTitle}>
+      {wrapUnusableBanner && <Banner {...wrapUnusableBanner} />}
       {bannerErrorText && (
         <Banner type="error" content={{ localizedHeading: bannerErrorText }} />
       )}
 
       <FtlMsg id="signin-passkey-fallback-header">
-        <p className="text-sm text-grey-500 mb-2">Finish sign in</p>
+        <p className="text-sm text-grey-500 nova:text-deemphasized mb-2">
+          Finish sign in
+        </p>
       </FtlMsg>
 
       <FtlMsg id="signin-passkey-fallback-heading">
@@ -184,14 +215,15 @@ const SigninPasskeyFallback = ({
         </FtlMsg>
 
         <FtlMsg id="signin-passkey-fallback-continue">
-          <button
+          <CmsButtonWithFallback
             type="submit"
-            className="cta-primary cta-xl w-full"
+            className="w-full"
             data-testid="continue-button"
             disabled={isSubmitting || !!passwordTooltipErrorText}
+            buttonColor={cmsInfo?.shared.buttonColor}
           >
             Continue
-          </button>
+          </CmsButtonWithFallback>
         </FtlMsg>
       </form>
 
@@ -213,3 +245,51 @@ const SigninPasskeyFallback = ({
 };
 
 export default SigninPasskeyFallback;
+
+// Shown when the passkey has a wrap that couldn't be used on this device.
+function getWrapUnusableBanner(
+  ftlMsgResolver: FtlMsgResolver,
+  cause?: PasskeyFallbackCause
+): BannerProps | undefined {
+  const link = {
+    url: PASSKEY_TROUBLESHOOT_URL,
+    localizedText: ftlMsgResolver.getMsg(
+      'signin-passkey-fallback-wrap-unusable-link',
+      'Learn more'
+    ),
+    gleanId: 'signin_passkey_fallback_wrap_unusable_learn_more',
+  };
+  if (cause === 'no_prf') {
+    return {
+      type: 'warning',
+      content: {
+        localizedHeading: ftlMsgResolver.getMsg(
+          'signin-passkey-fallback-no-prf-heading',
+          'Password needed on this device'
+        ),
+        localizedDescription: ftlMsgResolver.getMsg(
+          'signin-passkey-fallback-no-prf-description',
+          'This browser or device can’t use your passkey to sign in to sync on its own.'
+        ),
+      },
+      link,
+    };
+  }
+  if (cause === 'unwrap_failed') {
+    return {
+      type: 'error',
+      content: {
+        localizedHeading: ftlMsgResolver.getMsg(
+          'signin-passkey-fallback-unwrap-failed-heading',
+          'Your passkey couldn’t unlock sync'
+        ),
+        localizedDescription: ftlMsgResolver.getMsg(
+          'signin-passkey-fallback-unwrap-failed-description',
+          'Something went wrong, so you’ll need your password this time.'
+        ),
+      },
+      link,
+    };
+  }
+  return undefined;
+}

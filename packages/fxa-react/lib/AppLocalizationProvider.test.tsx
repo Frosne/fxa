@@ -3,10 +3,9 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import React from 'react';
-import { render, cleanup } from '@testing-library/react';
+import { render, cleanup, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/extend-expect';
 
-import waitUntil from 'async-wait-until';
 import sinon from 'sinon';
 
 import { Localized } from '@fluent/react';
@@ -14,6 +13,7 @@ import { Localized } from '@fluent/react';
 import fetchMock from 'fetch-mock';
 import AppLocalizationProvider, {
   L10N_ASSET_MAP_META,
+  isNetworkFailure,
 } from './AppLocalizationProvider';
 
 // `it` negotiates to exactly ['it', 'en'], which keeps the set of requested
@@ -27,7 +27,29 @@ const HASHED_ASSET_MAP = {
   'locales/en/greetings.ftl': 'locales/en/greetings.4d5e6f.ftl',
   'locales/it/notfound.ftl': 'locales/it/notfound.7a8b9c.ftl',
   'locales/en/notfound.ftl': 'locales/en/notfound.7a8b9c.ftl',
+  'locales/it/flaky.ftl': 'locales/it/flaky.0f0f0f.ftl',
+  'locales/en/flaky.ftl': 'locales/en/flaky.0f0f0f.ftl',
+  'locales/it/offline.ftl': 'locales/it/offline.0f0f0f.ftl',
+  'locales/en/offline.ftl': 'locales/en/offline.0f0f0f.ftl',
 };
+
+const FETCH_LIST_BASE_DIR = '/fetch-list';
+const FETCH_LIST_LOCALES = [
+  'en',
+  'en-GB',
+  'en-CA',
+  'de',
+  'es-MX',
+  'es',
+  'es-ES',
+  'es-AR',
+  'es-CL',
+  'pt-BR',
+  'pt',
+  'pt-PT',
+  'zh-CN',
+  'zh-TW',
+];
 
 describe('<AppLocalizationProvider/>', () => {
   const locales = ['en-GB', 'en-CA', 'es-ES'];
@@ -45,9 +67,9 @@ describe('<AppLocalizationProvider/>', () => {
   let warnSpy: jest.SpyInstance;
 
   function waitUntilTranslated() {
-    return waitUntil(() => {
+    return waitFor(() => {
       // @ts-ignore
-      return AppLocalizationProvider.prototype.render.callCount === 2;
+      expect(AppLocalizationProvider.prototype.render.callCount).toBe(2);
     });
   }
 
@@ -82,6 +104,8 @@ describe('<AppLocalizationProvider/>', () => {
       'hello = Hello { $amount }'
     );
     fetchMock.get('/locales/en-CA/greetings.ftl', 'hello = Unhashed hello\n');
+    fetchMock.get('/locales/es-MX/fallback.ftl', 'hello = Hola\n');
+    fetchMock.get('/locales/es/fallback.ftl', 'goodbye = Adiós\n');
 
     // Bundles for the reportBundleError tests, served under their own baseDir
     // so they do not collide with the fixtures above.
@@ -104,6 +128,34 @@ describe('<AppLocalizationProvider/>', () => {
     );
     fetchMock.get(`${HASHED_BASE_DIR}/locales/it/notfound.7a8b9c.ftl`, 404);
     fetchMock.get(`${HASHED_BASE_DIR}/locales/en/notfound.7a8b9c.ftl`, 404);
+    // `it/flaky` drops the first request and serves the second.
+    fetchMock.get(
+      `${HASHED_BASE_DIR}/locales/it/flaky.0f0f0f.ftl`,
+      { throws: new TypeError('Load failed') },
+      { name: 'flaky-dropped', repeat: 1 }
+    );
+    fetchMock.get(
+      `${HASHED_BASE_DIR}/locales/it/flaky.0f0f0f.ftl`,
+      'hello = Ciao di nuovo\n',
+      { name: 'flaky-served' }
+    );
+    fetchMock.get(
+      `${HASHED_BASE_DIR}/locales/en/flaky.0f0f0f.ftl`,
+      'hello = Hello again\n'
+    );
+    fetchMock.get(`${HASHED_BASE_DIR}/locales/it/offline.0f0f0f.ftl`, {
+      throws: new TypeError('Load failed'),
+    });
+    fetchMock.get(`${HASHED_BASE_DIR}/locales/en/offline.0f0f0f.ftl`, {
+      throws: new TypeError('Load failed'),
+    });
+
+    for (const locale of FETCH_LIST_LOCALES) {
+      fetchMock.get(
+        `${FETCH_LIST_BASE_DIR}/locales/${locale}/main.ftl`,
+        `hello = Hello ${locale}\n`
+      );
+    }
 
     fetchMock.get('*', { throws: new Error() });
   });
@@ -169,6 +221,28 @@ describe('<AppLocalizationProvider/>', () => {
 
     // Ensure we leave the string untranslated if our locale is missing it.
     expect(getByTestId('result')).toHaveTextContent('Holauntranslated');
+  });
+
+  it('translate to es-MX with es fallback', async () => {
+    const { getByTestId } = render(
+      <AppLocalizationProvider
+        bundles={['fallback']}
+        userLocales={['es-MX']}
+        reportError={reportError}
+      >
+        <main data-testid="result">
+          <Localized id="hello">
+            <div>untranslated</div>
+          </Localized>
+          <Localized id="goodbye">
+            <div>untranslated</div>
+          </Localized>
+        </main>
+      </AppLocalizationProvider>
+    );
+    await waitUntilTranslated();
+
+    expect(getByTestId('result')).toHaveTextContent('HolaAdiós');
   });
 
   it('translate to de', async () => {
@@ -288,6 +362,48 @@ describe('<AppLocalizationProvider/>', () => {
     expect(getByTestId('result')).toHaveTextContent('Hello ⁨$US123.00⁩');
   });
 
+  describe('fetch list', () => {
+    beforeEach(() => {
+      removeL10nAssetMap();
+      fetchMock.resetHistory();
+    });
+
+    it.each([
+      [['en-US'], ['en']],
+      [['en-GB'], ['en-GB', 'en']],
+      [['en-NZ'], ['en-GB', 'en']],
+      [
+        ['de', 'en-US', 'en'],
+        ['de', 'en'],
+      ],
+      [
+        ['de', 'en-GB'],
+        ['de', 'en'],
+      ],
+      [
+        ['es-MX', 'es', 'en-US', 'en'],
+        ['es-MX', 'es', 'es-ES', 'es-AR', 'es-CL', 'en'],
+      ],
+      [['pt-BR'], ['pt-BR', 'pt', 'pt-PT', 'en']],
+      [['zh-CN'], ['zh-CN', 'zh-TW', 'en']],
+    ])(
+      'fetches same-language fallbacks for %j, and en-GB or en-CA only as the best locale',
+      async (userLocales, expected) => {
+        render(
+          <AppLocalizationProvider
+            baseDir={FETCH_LIST_BASE_DIR}
+            userLocales={userLocales}
+          />
+        );
+        await waitUntilTranslated();
+
+        expect(fetchMock.calls().map(([url]) => url)).toEqual(
+          expected.map((l) => `${FETCH_LIST_BASE_DIR}/locales/${l}/main.ftl`)
+        );
+      }
+    );
+  });
+
   describe('reportBundleError', () => {
     beforeEach(() => {
       setL10nAssetMapJson(HASHED_ASSET_MAP);
@@ -373,6 +489,23 @@ describe('<AppLocalizationProvider/>', () => {
       ]);
     });
 
+    it('retries a bundle once after a network failure and renders it', async () => {
+      const reportBundleError = jest.fn();
+      const { getByTestId } = renderWithManifest(['flaky'], reportBundleError);
+      await waitUntilTranslated();
+
+      expect(getByTestId('result')).toHaveTextContent('Ciao di nuovo');
+      expect(reportBundleError).not.toHaveBeenCalled();
+    });
+
+    it('does not report a bundle that fails twice with a network failure', async () => {
+      const reportBundleError = jest.fn();
+      renderWithManifest(['offline'], reportBundleError);
+      await waitUntilTranslated();
+
+      expect(reportBundleError).not.toHaveBeenCalled();
+    });
+
     it('reports an unusable manifest', async () => {
       const reportBundleError = jest.fn();
       setL10nAssetMap('not-json');
@@ -391,5 +524,23 @@ describe('<AppLocalizationProvider/>', () => {
       // unusable manifest costs one report plus one per negotiated locale.
       expect(reportBundleError).toHaveBeenCalledTimes(3);
     });
+  });
+});
+
+describe('isNetworkFailure', () => {
+  it.each([
+    ['Chromium', new TypeError('Failed to fetch (cdn.example.com)')],
+    ['Gecko', new TypeError('NetworkError when attempting to fetch resource.')],
+    ['WebKit', new TypeError('Load failed (cdn.example.com)')],
+    ['an aborted fetch', new DOMException('', 'AbortError')],
+  ])('is true for %s', (_, err) => {
+    expect(isNetworkFailure(err)).toBe(true);
+  });
+
+  it.each([
+    ['a TypeError from a bug', new TypeError('x is not a function')],
+    ['a plain Error', new Error('Failed to fetch')],
+  ])('is false for %s', (_, err) => {
+    expect(isNetworkFailure(err)).toBe(false);
   });
 });

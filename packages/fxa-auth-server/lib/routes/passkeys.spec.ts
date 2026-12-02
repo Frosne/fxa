@@ -5,6 +5,9 @@
 import type { Schema } from 'joi';
 import jwt from 'jsonwebtoken';
 import { Container } from 'typedi';
+import { createMock, DeepMocked } from '@golevelup/ts-jest';
+import type { PartialFuncReturn } from '@golevelup/ts-jest';
+import type { StatsD } from '@fxa/shared/metrics/statsd';
 import { PasskeyService } from '@fxa/accounts/passkey';
 import { AppError } from '@fxa/accounts/errors';
 import { recordSecurityEvent } from './utils/security-event';
@@ -16,7 +19,11 @@ import {
   passkeyRoutes,
   passkeyResponseSchema,
   PasskeyHandler,
+  passkeySigninCompletion,
 } from './passkeys';
+import type { Customs, DB } from './passkeys';
+import { AuthClientInfoService, AuthLogger, AuthRequest } from '../types';
+import { GleanMetricsType } from '../metrics/glean';
 import { ConfigType } from '../../config';
 import { FxaMailer } from '../senders/fxa-mailer';
 import { OAuthClientInfoServiceName } from '../senders/oauth_client_info';
@@ -41,18 +48,19 @@ jest.mock('../senders/fxa-mailer-format', () => ({
 }));
 
 describe('passkeys routes', () => {
-  let log: any,
-    db: any,
-    customs: any,
-    statsd: any,
-    glean: any,
-    routes: any,
-    route: any,
-    request: any,
-    mockPasskeyService: any,
-    mockFxaMailer: any,
-    mailer: any,
-    mockOauthClientInfoService: any;
+  let log: DeepMocked<AuthLogger>,
+    db: DeepMocked<DB>,
+    customs: DeepMocked<Customs>,
+    statsd: DeepMocked<StatsD>,
+    glean: DeepMocked<GleanMetricsType>,
+    routes: ReturnType<typeof passkeyRoutes>,
+    route: ReturnType<typeof passkeyRoutes>[number] | undefined,
+    request: AuthRequest,
+    mockPasskeyService: DeepMocked<PasskeyService>,
+    mockFxaMailer: DeepMocked<FxaMailer>,
+    mailer: Record<string, jest.Mock>,
+    mockOauthClientInfoService: DeepMocked<AuthClientInfoService>,
+    authServerCacheRedis: { set: jest.Mock };
 
   const UID = 'f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6';
   const SESSION_TOKEN_ID = 'session-token-456';
@@ -119,14 +127,38 @@ describe('passkeys routes', () => {
     hasPasswordlessSync: true,
   };
 
-  async function runTest(
+  type TestRouteOptions = {
+    auth: { strategies: string[] };
+    validate: { payload: Schema; params: Schema };
+    response: { schema: Schema };
+  };
+  const optionsOf = (r: typeof route) => {
+    if (!r) throw new Error('route not found');
+    return r.options as TestRouteOptions;
+  };
+  const asRequest = (r: PartialFuncReturn<AuthRequest>) =>
+    r as object as AuthRequest;
+
+  async function runTest<T = Record<string, unknown>>(
     routePath: string,
-    requestOptions: any,
+    requestOptions: { app?: object; [key: string]: unknown },
     method = 'POST'
-  ) {
-    routes = passkeyRoutes(customs, db, config, statsd, glean, log, mailer);
+  ): Promise<T> {
+    routes = passkeyRoutes(
+      customs,
+      db,
+      config,
+      statsd,
+      glean,
+      log,
+      mailer,
+      authServerCacheRedis as any
+    );
     route = routes.find((r) => r.path === routePath && r.method === method);
-    request = {
+    if (!route) {
+      throw new Error(`Route not found: ${method} ${routePath}`);
+    }
+    request = asRequest({
       headers: { 'user-agent': 'test-agent' },
       ...requestOptions,
       app: {
@@ -135,28 +167,28 @@ describe('passkeys routes', () => {
         geo: { location: { country: 'United States', countryCode: 'US' } },
         ...requestOptions.app,
       },
-    };
+    });
     request.emitMetricsEvent = jest.fn(() => Promise.resolve({}));
     request.setMetricsFlowCompleteSignal = jest.fn();
     request.stashMetricsContext = jest.fn(() => Promise.resolve());
-    return await route.handler(request);
+    return (await route.handler(request)) as T;
   }
 
   beforeEach(() => {
-    log = {
+    log = createMock<AuthLogger>({
       begin: jest.fn(),
       error: jest.fn(),
       trace: jest.fn(),
       notifyAttachedServices: jest.fn().mockResolvedValue(undefined),
-    };
-    customs = {
+    });
+    customs = createMock<Customs>({
       checkAuthenticated: jest.fn(),
       checkIpOnly: jest.fn(),
-    };
-    statsd = {
+    });
+    statsd = createMock<StatsD>({
       increment: jest.fn(),
-    };
-    glean = {
+    });
+    glean = createMock<GleanMetricsType>({
       passkey: {
         authenticationStarted: jest.fn(),
         authenticationVerificationSuccess: jest.fn(),
@@ -169,8 +201,8 @@ describe('passkeys routes', () => {
       login: {
         complete: jest.fn(),
       },
-    };
-    db = {
+    });
+    db = createMock<DB>({
       account: jest.fn().mockResolvedValue({
         uid: UID,
         email: TEST_EMAIL,
@@ -190,9 +222,9 @@ describe('passkeys routes', () => {
       }),
       securityEvent: jest.fn().mockResolvedValue(undefined),
       sessions: jest.fn().mockResolvedValue([{ id: 'session-1' }]),
-    };
+    });
 
-    mockPasskeyService = {
+    mockPasskeyService = createMock<PasskeyService>({
       get enabled() {
         return config.passkeys.enabled;
       },
@@ -215,23 +247,25 @@ describe('passkeys routes', () => {
       verifyVerificationResponse: jest.fn().mockResolvedValue({
         uid: UID,
         credentialId: CREDENTIAL_ID_B64,
-        scope: 'recovery_key',
+        // Hostile on purpose: the route must sign its own scope, not this one.
+        scope: 'email',
       }),
-    };
+    });
 
-    mockFxaMailer = {
+    mockFxaMailer = createMock<FxaMailer>({
       sendPostAddPasskeyEmail: jest.fn().mockResolvedValue(undefined),
       sendPostRemovePasskeyEmail: jest.fn().mockResolvedValue(undefined),
       sendNewDeviceLoginEmail: jest.fn().mockResolvedValue(undefined),
-    };
+    });
 
     mailer = {
       sendNewDeviceLoginEmail: jest.fn().mockResolvedValue(undefined),
     };
 
-    mockOauthClientInfoService = {
+    authServerCacheRedis = { set: jest.fn().mockResolvedValue('OK') };
+    mockOauthClientInfoService = createMock<AuthClientInfoService>({
       fetch: jest.fn().mockResolvedValue({ name: 'Mozilla' }),
-    };
+    });
 
     Container.set(PasskeyService, mockPasskeyService);
     Container.set(FxaMailer, mockFxaMailer);
@@ -330,7 +364,10 @@ describe('passkeys routes', () => {
     });
 
     it('accepts an unknown transport in excludeCredentials', async () => {
-      mockPasskeyService.generateRegistrationChallenge.mockResolvedValue({
+      // 'unknown' is outside SimpleWebAuthn's transport union on purpose.
+      (
+        mockPasskeyService.generateRegistrationChallenge as jest.Mock
+      ).mockResolvedValue({
         ...mockRegistrationOptions,
         excludeCredentials: [
           {
@@ -348,7 +385,7 @@ describe('passkeys routes', () => {
       });
 
       await expect(
-        route.options.response.schema.validateAsync(result)
+        optionsOf(route).response.schema.validateAsync(result)
       ).resolves.toMatchObject({
         excludeCredentials: [{ transports: ['internal', 'unknown'] }],
       });
@@ -443,7 +480,10 @@ describe('passkeys routes', () => {
       ).toHaveBeenCalledTimes(1);
       expect(
         mockPasskeyService.createPasskeyFromRegistrationResponse
-      ).toHaveBeenCalledWith(UID, payload.response, payload.challenge);
+      ).toHaveBeenCalledWith(UID, payload.response, payload.challenge, {
+        passkey: 'Passkey',
+        securityKey: 'Security key',
+      });
     });
 
     it('records a success security event on successful registration', async () => {
@@ -593,7 +633,7 @@ describe('passkeys routes', () => {
     });
 
     it('sets showSyncPasswordNote to false for passwordless accounts', async () => {
-      db.account.mockResolvedValueOnce({
+      (db.account as jest.Mock).mockResolvedValueOnce({
         email: TEST_EMAIL,
         primaryEmail: {
           email: TEST_EMAIL,
@@ -1108,7 +1148,25 @@ describe('passkeys routes', () => {
       ).toHaveBeenCalledTimes(1);
       expect(
         mockPasskeyService.generateAuthenticationChallenge
-      ).toHaveBeenCalledWith({ keysRequired: undefined });
+      ).toHaveBeenCalledWith({
+        keysRequired: undefined,
+        scope: 'passkey:wraps',
+      });
+    });
+
+    it('ignores a client-supplied scope and commits the challenge to passkey:wraps', async () => {
+      await runTest('/passkey/authentication/start', {
+        auth: { credentials: {} },
+        payload: { scope: 'email' },
+        app: { ua: {} },
+      });
+
+      expect(
+        mockPasskeyService.generateAuthenticationChallenge
+      ).toHaveBeenCalledWith({
+        keysRequired: undefined,
+        scope: 'passkey:wraps',
+      });
     });
 
     it('forwards the keysRequired hint from the payload to the service', async () => {
@@ -1120,7 +1178,7 @@ describe('passkeys routes', () => {
 
       expect(
         mockPasskeyService.generateAuthenticationChallenge
-      ).toHaveBeenCalledWith({ keysRequired: true });
+      ).toHaveBeenCalledWith({ keysRequired: true, scope: 'passkey:wraps' });
     });
 
     it('records glean.passkey.authenticationStarted with the request', async () => {
@@ -1196,21 +1254,25 @@ describe('passkeys routes', () => {
         sessionToken: 'new-session-token-data',
         verified: true,
         hasPassword: true,
+        mfaToken: expect.any(String),
       });
     });
 
-    it('mints an mfaToken bound to the session and the asserted credential', async () => {
+    it('mints an mfa:passkey:wraps token bound to the session and the asserted credential, ignoring the stored scope', async () => {
       mockPasskeyService.verifyAuthenticationResponse.mockResolvedValueOnce({
         uid: UID,
-        scope: 'passkey',
+        scope: 'email',
         credentialId: CREDENTIAL_ID_B64,
       });
 
-      const result = await runTest('/passkey/authentication/finish', {
-        auth: { credentials: {} },
-        app: { ua: {} },
-        payload,
-      });
+      const result = await runTest<{ mfaToken: string }>(
+        '/passkey/authentication/finish',
+        {
+          auth: { credentials: {} },
+          app: { ua: {} },
+          payload,
+        }
+      );
 
       // @types/jsonwebtoken 8 types `verify` as `object | string`, so the
       // claims this route signs are named here rather than inferred.
@@ -1219,7 +1281,7 @@ describe('passkeys routes', () => {
         issuer: config.mfa.jwt.issuer,
       }) as { sub: string; scope: string[]; cid: string; stid: string };
       expect(claims.sub).toBe(UID);
-      expect(claims.scope).toEqual(['mfa:passkey']);
+      expect(claims.scope).toEqual(['mfa:passkey:wraps']);
       expect(claims.cid).toBe(CREDENTIAL_ID_B64);
       expect(claims.stid).toBe('new-session-token-id');
     });
@@ -1242,7 +1304,7 @@ describe('passkeys routes', () => {
     });
 
     it('sets hasPassword false for passwordless accounts', async () => {
-      db.account.mockResolvedValueOnce({
+      (db.account as jest.Mock).mockResolvedValueOnce({
         uid: UID,
         email: TEST_EMAIL,
         emailCode: 'emailcode123',
@@ -1527,6 +1589,12 @@ describe('passkeys routes', () => {
           })
         );
         expect(mailer.sendNewDeviceLoginEmail).not.toHaveBeenCalled();
+        expect(authServerCacheRedis.set).toHaveBeenCalledWith(
+          'newDeviceEmailSent:new-session-token-id',
+          '1',
+          'EX',
+          300
+        );
       });
 
       it('shows the relying-party name for a non-sync OAuth sign-in', async () => {
@@ -1576,11 +1644,87 @@ describe('passkeys routes', () => {
         });
 
         expect(result.uid).toBe(UID);
-        expect(log.trace).toHaveBeenCalledWith(
+        expect(log.error).toHaveBeenCalledWith(
           'passkeys.authenticationFinish.sendNewDeviceLoginEmail.error',
           { error: expect.any(Error) }
         );
         expect(log.notifyAttachedServices).toHaveBeenCalledTimes(1);
+      });
+
+      describe('when the account.login security event fails', () => {
+        const securityEventError = new Error('db down');
+
+        beforeEach(() => {
+          jest.mocked(recordSecurityEvent).mockImplementation(async (name) => {
+            if (name === 'account.login') {
+              throw securityEventError;
+            }
+          });
+        });
+
+        afterEach(() => {
+          jest.mocked(recordSecurityEvent).mockReset();
+        });
+
+        it('does not reject the sign-in', async () => {
+          const result = await runTest('/passkey/authentication/finish', {
+            auth: { credentials: {} },
+            app: { ua: {} },
+            payload,
+          });
+
+          expect(result.uid).toBe(UID);
+        });
+
+        it('logs the failure as an error', async () => {
+          await runTest('/passkey/authentication/finish', {
+            auth: { credentials: {} },
+            app: { ua: {} },
+            payload,
+          });
+
+          expect(log.error).toHaveBeenCalledWith(
+            'passkeys.authenticationFinish.securityEvent.error',
+            { error: securityEventError }
+          );
+        });
+      });
+
+      describe('when notifying attached services fails', () => {
+        beforeEach(() => {
+          log.notifyAttachedServices = jest
+            .fn()
+            .mockRejectedValue(new Error('pubsub down'));
+        });
+
+        it('still emits the account.login metrics event', async () => {
+          await runTest('/passkey/authentication/finish', {
+            auth: { credentials: {} },
+            app: { ua: {} },
+            payload,
+          });
+
+          expect(request.emitMetricsEvent).toHaveBeenCalledWith(
+            'account.login',
+            { uid: UID }
+          );
+        });
+
+        it('still records the account.login security event', async () => {
+          await runTest('/passkey/authentication/finish', {
+            auth: { credentials: {} },
+            app: { ua: {} },
+            payload,
+          });
+
+          expect(recordSecurityEvent).toHaveBeenCalledWith(
+            'account.login',
+            expect.objectContaining({
+              account: { uid: UID },
+              method: 'passkey',
+            })
+          );
+        });
       });
 
       it('notifies attached services of the login', async () => {
@@ -1653,37 +1797,9 @@ describe('passkeys routes', () => {
         );
       });
 
-      it('does not emit the account.login metrics event when keysRequired is true', async () => {
-        await runTest('/passkey/authentication/finish', {
-          auth: { credentials: {} },
-          app: { ua: {} },
-          payload: { ...payload, keysRequired: true },
-        });
-
-        expect(request.emitMetricsEvent).not.toHaveBeenCalledWith(
-          'account.login',
-          expect.anything()
-        );
-        expect(request.setMetricsFlowCompleteSignal).not.toHaveBeenCalled();
-      });
-
-      it('does not record the account.login security event when keysRequired is true', async () => {
-        await runTest('/passkey/authentication/finish', {
-          auth: { credentials: {} },
-          app: { ua: {} },
-          payload: { ...payload, keysRequired: true },
-        });
-
-        expect(recordSecurityEvent).not.toHaveBeenCalledWith(
-          'account.login',
-          expect.anything()
-        );
-      });
-
       // The client owns the defer decision (it depends on the browser's
-      // keys-optional capability); `service` does not influence it. The two
-      // tests below pair a deferring login with a non-Sync service and a
-      // non-deferring login with service=sync to prove that independence.
+      // keys-optional capability). Outside Sync, `service` does not influence
+      // it; Sync never defers.
       it('defers account.login and sends a generic-subject email when keysRequired is true, regardless of service', async () => {
         await runTest('/passkey/authentication/finish', {
           auth: { credentials: {} },
@@ -1729,6 +1845,160 @@ describe('passkeys routes', () => {
           uid: UID,
         });
       });
+
+      // Desktop completes at /oauth/token (account.signed); mobile completes
+      // at /oauth/authorization once it sends keys (account.login).
+      // Desktop v3 sends no client id; it completes at /oauth/token too.
+      describe.each([
+        {
+          platform: 'desktop',
+          clientId: '5882386c6d801776',
+          signal: 'account.signed',
+          step: 'oauth_token',
+        },
+        {
+          platform: 'desktop v3',
+          clientId: undefined,
+          signal: 'account.signed',
+          step: 'oauth_token',
+        },
+        {
+          platform: 'mobile',
+          clientId: 'a2270f727f45f648',
+          signal: 'account.login',
+          step: 'oauth_authorization',
+        },
+      ])('$platform Sync with keys required', ({ clientId, signal, step }) => {
+        const syncPayload = {
+          ...payload,
+          service: 'sync',
+          keysRequired: true,
+          metricsContext: clientId ? { clientId } : {},
+        };
+
+        it(`counts the flow as armed to complete at ${step}`, async () => {
+          await runTest('/passkey/authentication/finish', {
+            auth: { credentials: {} },
+            app: { ua: {} },
+            payload: syncPayload,
+          });
+
+          expect(statsd.increment).toHaveBeenCalledWith(
+            'passkeys.signin.completion_armed',
+            {
+              step,
+              platform: signal === 'account.login' ? 'mobile' : 'other',
+            }
+          );
+        });
+
+        it(`sets only the ${signal} flow signal`, async () => {
+          await runTest('/passkey/authentication/finish', {
+            auth: { credentials: {} },
+            app: { ua: {} },
+            payload: syncPayload,
+          });
+
+          expect(request.setMetricsFlowCompleteSignal).toHaveBeenCalledTimes(1);
+          expect(request.setMetricsFlowCompleteSignal).toHaveBeenCalledWith(
+            signal,
+            'login',
+            'passkey'
+          );
+        });
+
+        it('sets the flow signal before stashing the metrics context', async () => {
+          await runTest('/passkey/authentication/finish', {
+            auth: { credentials: {} },
+            app: { ua: {} },
+            payload: syncPayload,
+          });
+
+          // /oauth/token and /session/reauth read the stash; a signal set
+          // after it is lost.
+          expect(
+            request.setMetricsFlowCompleteSignal.mock.invocationCallOrder[0]
+          ).toBeLessThan(
+            request.stashMetricsContext.mock.invocationCallOrder[0]
+          );
+        });
+
+        if (signal === 'account.signed') {
+          it('emits the account.login metrics event', async () => {
+            await runTest('/passkey/authentication/finish', {
+              auth: { credentials: {} },
+              app: { ua: {} },
+              payload: syncPayload,
+            });
+
+            expect(request.emitMetricsEvent).toHaveBeenCalledWith(
+              'account.login',
+              { uid: UID }
+            );
+          });
+        } else {
+          it('defers the account.login metrics event to /oauth/authorization', async () => {
+            await runTest('/passkey/authentication/finish', {
+              auth: { credentials: {} },
+              app: { ua: {} },
+              payload: syncPayload,
+            });
+
+            expect(request.emitMetricsEvent).not.toHaveBeenCalledWith(
+              'account.login',
+              { uid: UID }
+            );
+          });
+        }
+
+        it('records the account.login security event with method passkey', async () => {
+          await runTest('/passkey/authentication/finish', {
+            auth: { credentials: {} },
+            app: { ua: {} },
+            payload: syncPayload,
+          });
+
+          expect(recordSecurityEvent).toHaveBeenCalledWith(
+            'account.login',
+            expect.objectContaining({
+              account: { uid: UID },
+              method: 'passkey',
+            })
+          );
+        });
+      });
+    });
+  });
+
+  describe('CORS credentials on passkey sign-in routes', () => {
+    const corsOf = (corsOrigin: string[], path: string) => {
+      const all = passkeyRoutes(
+        customs,
+        db,
+        { ...config, corsOrigin } as unknown as ConfigType,
+        statsd,
+        glean,
+        log,
+        mailer
+      );
+      return (optionsOf(all.find((r) => r.path === path)) as { cors?: object })
+        .cors;
+    };
+
+    it.each([
+      '/passkey/authentication/start',
+      '/passkey/authentication/finish',
+    ])('allows credentials on %s for explicit origins', (path) => {
+      expect(corsOf(['https://accounts.firefox.com'], path)).toEqual({
+        credentials: true,
+      });
+    });
+
+    it.each([
+      '/passkey/authentication/start',
+      '/passkey/authentication/finish',
+    ])('sets no CORS override on %s for a wildcard origin', (path) => {
+      expect(corsOf(['*'], path)).toBeUndefined();
     });
   });
 
@@ -1773,12 +2043,16 @@ describe('passkeys routes', () => {
         statsd,
         glean,
         mailer,
-        mockOauthClientInfoService
+        mockOauthClientInfoService,
+        config
       );
     });
 
     it('creates a verified session token with correct options', async () => {
-      await handler.createPasskeySessionToken(mockAccount, mockRequest as any);
+      await handler.createPasskeySessionToken(
+        mockAccount,
+        mockRequest as unknown as AuthRequest
+      );
 
       expect(db.createPasskeyVerifiedSessionToken).toHaveBeenCalledWith({
         uid: UID,
@@ -1798,7 +2072,7 @@ describe('passkeys routes', () => {
     it('returns the created session token and emits success metric', async () => {
       const result = await handler.createPasskeySessionToken(
         mockAccount,
-        mockRequest as any
+        mockRequest as unknown as AuthRequest
       );
 
       expect(result).toEqual({
@@ -1815,7 +2089,10 @@ describe('passkeys routes', () => {
       db.createPasskeyVerifiedSessionToken.mockRejectedValue(dbError);
 
       await expect(
-        handler.createPasskeySessionToken(mockAccount, mockRequest as any)
+        handler.createPasskeySessionToken(
+          mockAccount,
+          mockRequest as unknown as AuthRequest
+        )
       ).rejects.toThrow('DB unavailable');
     });
   });
@@ -1830,7 +2107,7 @@ describe('passkeys routes', () => {
     it('returns the options PasskeyService generated', async () => {
       const result = await runTest('/passkey/verification/start', {
         ...startAuth,
-        payload: { scope: 'passkey' },
+        payload: {},
       });
 
       expect(result).toBe(mockAuthenticationOptions);
@@ -1838,7 +2115,7 @@ describe('passkeys routes', () => {
         mockPasskeyService.generateVerificationChallenge
       ).toHaveBeenCalledWith({
         uid: UID,
-        scope: 'passkey',
+        scope: 'passkey:wraps',
         credentialId: undefined,
       });
     });
@@ -1846,14 +2123,14 @@ describe('passkeys routes', () => {
     it('passes a pinned credentialId through to the service', async () => {
       await runTest('/passkey/verification/start', {
         ...startAuth,
-        payload: { scope: 'passkey', credentialId: CREDENTIAL_ID_B64 },
+        payload: { credentialId: CREDENTIAL_ID_B64 },
       });
 
       expect(
         mockPasskeyService.generateVerificationChallenge
       ).toHaveBeenCalledWith({
         uid: UID,
-        scope: 'passkey',
+        scope: 'passkey:wraps',
         credentialId: CREDENTIAL_ID_B64,
       });
     });
@@ -1861,7 +2138,7 @@ describe('passkeys routes', () => {
     it('enforces rate limiting via customs.checkAuthenticated', async () => {
       await runTest('/passkey/verification/start', {
         ...startAuth,
-        payload: { scope: 'passkey' },
+        payload: {},
       });
 
       expect(customs.checkAuthenticated).toHaveBeenCalledWith(
@@ -1880,7 +2157,7 @@ describe('passkeys routes', () => {
       await expect(
         runTest('/passkey/verification/start', {
           ...startAuth,
-          payload: { scope: 'passkey' },
+          payload: {},
         })
       ).rejects.toThrow('Client has sent too many requests');
       expect(
@@ -1891,7 +2168,7 @@ describe('passkeys routes', () => {
     it('emits glean.passkey.verificationStarted', async () => {
       await runTest('/passkey/verification/start', {
         ...startAuth,
-        payload: { scope: 'passkey' },
+        payload: {},
       });
 
       expect(glean.passkey.verificationStarted).toHaveBeenCalledTimes(1);
@@ -1905,7 +2182,7 @@ describe('passkeys routes', () => {
       await expect(
         runTest('/passkey/verification/start', {
           ...startAuth,
-          payload: { scope: 'passkey' },
+          payload: {},
         })
       ).rejects.toThrow();
       expect(glean.passkey.verificationStarted).not.toHaveBeenCalled();
@@ -1913,29 +2190,27 @@ describe('passkeys routes', () => {
 
     it('requires a verified session token', () => {
       routes = passkeyRoutes(customs, db, config, statsd, glean, log, mailer);
-      route = routes.find((r: any) => r.path === '/passkey/verification/start');
+      route = routes.find((r) => r.path === '/passkey/verification/start');
 
-      expect(route.options.auth.strategies).toEqual([
+      expect(optionsOf(route).auth.strategies).toEqual([
         'verifiedSessionTokenBearer',
         'verifiedSessionToken',
       ]);
     });
 
-    it('rejects a scope outside config.mfa.actions', () => {
-      routes = passkeyRoutes(customs, db, config, statsd, glean, log, mailer);
-      route = routes.find((r: any) => r.path === '/passkey/verification/start');
-      const schema = route.options.validate.payload as Schema;
+    it('ignores a client-supplied scope and commits the challenge to passkey:wraps', async () => {
+      await runTest('/passkey/verification/start', {
+        ...startAuth,
+        payload: { scope: 'email' },
+      });
 
-      expect(schema.validate({ scope: 'not_an_action' }).error).toBeDefined();
-      expect(schema.validate({ scope: 'passkey' }).error).toBeUndefined();
-    });
-
-    it('rejects a missing scope', () => {
-      routes = passkeyRoutes(customs, db, config, statsd, glean, log, mailer);
-      route = routes.find((r: any) => r.path === '/passkey/verification/start');
-      const schema = route.options.validate.payload as Schema;
-
-      expect(schema.validate({}).error).toBeDefined();
+      expect(
+        mockPasskeyService.generateVerificationChallenge
+      ).toHaveBeenCalledWith({
+        uid: UID,
+        scope: 'passkey:wraps',
+        credentialId: undefined,
+      });
     });
   });
 
@@ -1951,11 +2226,14 @@ describe('passkeys routes', () => {
       challenge: 'verification-challenge-xyz',
     };
 
-    it('returns an mfaToken carrying the challenge scope, session, and credential', async () => {
-      const result = await runTest('/passkey/verification/finish', {
-        ...finishAuth,
-        payload: finishPayload,
-      });
+    it('returns an mfa:passkey:wraps token carrying the session and credential, ignoring the stored scope', async () => {
+      const result = await runTest<{ mfaToken: string }>(
+        '/passkey/verification/finish',
+        {
+          ...finishAuth,
+          payload: finishPayload,
+        }
+      );
 
       const claims = jwt.verify(result.mfaToken, config.mfa.jwt.secretKey, {
         audience: config.mfa.jwt.audience,
@@ -1963,7 +2241,7 @@ describe('passkeys routes', () => {
       }) as { sub: string; scope: string[]; cid: string; stid: string };
 
       expect(claims.sub).toBe(UID);
-      expect(claims.scope).toEqual(['mfa:recovery_key']);
+      expect(claims.scope).toEqual(['mfa:passkey:wraps']);
       expect(claims.stid).toBe(SESSION_TOKEN_ID);
       expect(claims.cid).toBe(CREDENTIAL_ID_B64);
     });
@@ -2075,11 +2353,9 @@ describe('passkeys routes', () => {
 
     it('requires a verified session token', () => {
       routes = passkeyRoutes(customs, db, config, statsd, glean, log, mailer);
-      route = routes.find(
-        (r: any) => r.path === '/passkey/verification/finish'
-      );
+      route = routes.find((r) => r.path === '/passkey/verification/finish');
 
-      expect(route.options.auth.strategies).toEqual([
+      expect(optionsOf(route).auth.strategies).toEqual([
         'verifiedSessionTokenBearer',
         'verifiedSessionToken',
       ]);
@@ -2087,10 +2363,8 @@ describe('passkeys routes', () => {
 
     it('rejects a scope in the payload, so the caller cannot pick its own', () => {
       routes = passkeyRoutes(customs, db, config, statsd, glean, log, mailer);
-      route = routes.find(
-        (r: any) => r.path === '/passkey/verification/finish'
-      );
-      const schema = route.options.validate.payload as Schema;
+      route = routes.find((r) => r.path === '/passkey/verification/finish');
+      const schema = optionsOf(route).validate.payload;
 
       const valid = {
         response: {
@@ -2140,19 +2414,11 @@ describe('passkeys routes', () => {
         log,
         mailer
       );
-      const route = all.find(
-        (r: any) => r.path === path && r.method === method
-      );
+      const route = all.find((r) => r.path === path && r.method === method);
       if (!route) {
         throw new Error(`Route not found: ${method} ${path}`);
       }
-      // Not every passkey route declares validation, so the union of route
-      // option types doesn't carry `validate`.
-      const schema = (
-        route.options as {
-          validate?: { payload?: Schema; params?: Schema };
-        }
-      ).validate?.[kind];
+      const schema = optionsOf(route).validate?.[kind];
       if (!schema) {
         throw new Error(`No ${kind} schema on route: ${method} ${path}`);
       }
@@ -2316,7 +2582,6 @@ describe('passkeys routes', () => {
 
       it('accepts a pinned credentialId', () => {
         const { error } = schema.validate({
-          scope: 'passkey',
           credentialId: VALID_CRED_ID,
         });
         expect(error).toBeUndefined();
@@ -2334,7 +2599,6 @@ describe('passkeys routes', () => {
         ['empty string', '', 'string.empty'],
       ])('rejects credentialId (%s)', (_label, badId, expectedType) => {
         const { error } = schema.validate({
-          scope: 'passkey',
           credentialId: badId,
         });
         expect(error?.details).toEqual([
@@ -2347,7 +2611,6 @@ describe('passkeys routes', () => {
 
       it('rejects a credentialId that exceeds the max length', () => {
         const { error } = schema.validate({
-          scope: 'passkey',
           credentialId: 'A'.repeat(1365),
         });
         expect(error?.details).toEqual([
@@ -2424,6 +2687,24 @@ describe('passkeys routes', () => {
       it('accepts a well-formed attestation payload', () => {
         const { error } = schema.validate(regPayload());
         expect(error).toBeUndefined();
+      });
+
+      // Mirrors `stripUnknown: true` in lib/server.js: the PRF output must not
+      // survive validation, while `prf.enabled`, the one extension field the
+      // server reads, must.
+      it('strips clientExtensionResults.prf.results but keeps prf.enabled', () => {
+        const { error, value } = schema.validate(
+          regPayload({
+            clientExtensionResults: {
+              prf: { enabled: true, results: { first: 'AAAA' } },
+            },
+          }),
+          { stripUnknown: true }
+        );
+        expect(error).toBeUndefined();
+        expect(value.response.clientExtensionResults).toEqual({
+          prf: { enabled: true },
+        });
       });
 
       it('rejects a non-base64url response.id', () => {
@@ -2570,11 +2851,8 @@ describe('passkeys routes', () => {
         log,
         mailer
       );
-      const route = all.find(
-        (r: any) => r.path === path && r.method === method
-      );
-      const schema = (route?.options as { response?: { schema?: Schema } })
-        ?.response?.schema;
+      const route = all.find((r) => r.path === path && r.method === method);
+      const schema = optionsOf(route).response?.schema;
       if (!schema) {
         throw new Error(`No response schema on route: ${method} ${path}`);
       }
@@ -2674,5 +2952,125 @@ describe('passkeys routes', () => {
         );
       });
     });
+  });
+});
+
+describe('passkeySigninCompletion', () => {
+  const DESKTOP = { clientId: '5882386c6d801776' };
+  const DESKTOP_V3 = {};
+  const MOBILE = { clientId: 'a2270f727f45f648' };
+
+  it.each([
+    {
+      flow: 'desktop Sync, keys required',
+      service: 'sync',
+      keysRequired: true,
+      metricsContext: DESKTOP,
+      expected: {
+        platform: 'other',
+        stashedSignal: 'account.signed',
+        step: 'oauth_token',
+        emitLogin: true,
+        recordLogin: true,
+      },
+    },
+    {
+      flow: 'desktop Sync, keys optional',
+      service: 'sync',
+      keysRequired: false,
+      metricsContext: DESKTOP,
+      expected: {
+        platform: 'other',
+        stashedSignal: 'account.signed',
+        step: 'oauth_token',
+        emitLogin: true,
+        recordLogin: true,
+      },
+    },
+    {
+      flow: 'desktop v3 Sync (no client id)',
+      service: 'sync',
+      keysRequired: true,
+      metricsContext: DESKTOP_V3,
+      expected: {
+        platform: 'other',
+        stashedSignal: 'account.signed',
+        step: 'oauth_token',
+        emitLogin: true,
+        recordLogin: true,
+      },
+    },
+    {
+      flow: 'mobile Sync, keys required',
+      service: 'sync',
+      keysRequired: true,
+      metricsContext: MOBILE,
+      expected: {
+        platform: 'mobile',
+        stashedSignal: 'account.login',
+        step: 'oauth_authorization',
+        emitLogin: false,
+        recordLogin: true,
+      },
+    },
+    {
+      flow: 'mobile Sync, keys optional',
+      service: 'sync',
+      keysRequired: false,
+      metricsContext: MOBILE,
+      expected: {
+        platform: 'mobile',
+        step: 'finish',
+        emitLogin: true,
+        recordLogin: true,
+      },
+    },
+    {
+      flow: 'Sync without a metrics context, keys required',
+      service: 'sync',
+      keysRequired: true,
+      metricsContext: undefined,
+      expected: {
+        platform: 'other',
+        step: 'reauth',
+        emitLogin: false,
+        recordLogin: false,
+      },
+    },
+    {
+      flow: 'non-Sync, keys required',
+      service: 'vpn',
+      keysRequired: true,
+      metricsContext: DESKTOP,
+      expected: {
+        platform: 'other',
+        step: 'reauth',
+        emitLogin: false,
+        recordLogin: false,
+      },
+    },
+    {
+      flow: 'non-Sync, keys optional',
+      service: undefined,
+      keysRequired: false,
+      metricsContext: undefined,
+      expected: {
+        platform: 'other',
+        step: 'finish',
+        emitLogin: true,
+        recordLogin: true,
+      },
+    },
+  ])('plans $flow', ({ service, keysRequired, metricsContext, expected }) => {
+    expect(
+      passkeySigninCompletion(service, keysRequired, metricsContext)
+    ).toEqual(expected);
+  });
+
+  it('matches mobile client ids case-insensitively', () => {
+    expect(
+      passkeySigninCompletion('sync', true, { clientId: 'A2270F727F45F648' })
+        .platform
+    ).toBe('mobile');
   });
 });

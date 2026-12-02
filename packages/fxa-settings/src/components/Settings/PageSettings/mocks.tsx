@@ -49,9 +49,13 @@ export const linkedAccountNoPassword = {
 
 export const completelyFilledOutAccount = {
   ...MOCK_ACCOUNT,
-  subscriptions: [{ created: 1, productName: 'x' }],
-  emails: [mockEmail(), mockEmail('johndope2@gmail.com', false)],
-  attachedClients: SERVICES_NON_MOBILE,
+  hasPassword: true,
+  emails: [mockEmail(), mockEmail('johndope2@example.com', false)],
+  // Firefox devices are Sync-capable, so the "Synced data" row shows.
+  attachedClients: SERVICES_NON_MOBILE.map((client) => ({
+    ...client,
+    isSyncCapable: !!client.deviceId,
+  })),
   linkedAccounts: MOCK_LINKED_ACCOUNTS,
   totp: { exists: true, verified: true },
   backupCodes: {

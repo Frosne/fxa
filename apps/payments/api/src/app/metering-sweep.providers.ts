@@ -6,6 +6,8 @@ import type { Provider } from '@nestjs/common';
 
 import {
   ClickHouseClient,
+  ClickHouseRateLimitersProvider,
+  MeteringFirestoreProvider,
   MeteringSweepManager,
   MeteringSweepRepository,
   MeteringSweepService,
@@ -15,6 +17,8 @@ import {
 
 export const MeteringSweepProviders: Provider[] = [
   ClickHouseClient,
+  ClickHouseRateLimitersProvider,
+  MeteringFirestoreProvider,
   MeteringSweepRepository,
   MeteringSweepManager,
   MeteringWebhookManager,

@@ -8,29 +8,32 @@
 const { URL } = require('url');
 const punycode = require('punycode.js');
 const isA = require('joi');
-const { MozillaSubscriptionTypes } = require('fxa-shared/subscriptions/types');
+const { VALID_SCOPE_VALUE } = require('@fxa/accounts/oauth');
+const {
+  MozillaSubscriptionTypes,
+} = require('@fxa/accounts/subscriptions-legacy/subscriptions/types');
 const {
   minimalConfigSchema,
-} = require('fxa-shared/subscriptions/configuration/base');
+} = require('@fxa/accounts/subscriptions-legacy/subscriptions/configuration/base');
 const {
   productConfigJoiKeys,
-} = require('fxa-shared/subscriptions/configuration/product');
+} = require('@fxa/accounts/subscriptions-legacy/subscriptions/configuration/product');
 const {
   planConfigJoiKeys,
-} = require('fxa-shared/subscriptions/configuration/plan');
+} = require('@fxa/accounts/subscriptions-legacy/subscriptions/configuration/plan');
 const {
   appStoreSubscriptionSchema,
   playStoreSubscriptionSchema,
-} = require('fxa-shared/dto/auth/payments/iap-subscription');
+} = require('@fxa/accounts/subscriptions-legacy/dto/auth/payments/iap-subscription');
 const {
   latestInvoiceItemsSchema,
-} = require('fxa-shared/dto/auth/payments/invoice');
+} = require('@fxa/accounts/subscriptions-legacy/dto/auth/payments/invoice');
 const {
   default: DESCRIPTIONS,
 } = require('../../docs/swagger/shared/descriptions');
 const {
   subscriptionProductMetadataBaseValidator,
-} = require('fxa-shared/subscriptions/validation');
+} = require('@fxa/accounts/subscriptions-legacy/subscriptions/validation');
 const {
   VX_REGEX: CLIENT_SALT_STRING,
 } = require('../../lib/routes/utils/client-key-stretch');
@@ -140,6 +143,13 @@ const scope = isA
   .regex(/^[a-zA-Z0-9 _\/.:-]*$/)
   .allow('');
 module.exports.scope = scope;
+// For responses only: stored scopes already passed ScopeSet when loaded, and
+// this checks characters alone, so it must not validate request input.
+module.exports.storedScope = isA
+  .string()
+  .max(256)
+  .regex(VALID_SCOPE_VALUE)
+  .allow('');
 module.exports.assertion = isA
   .string()
   .min(50)
@@ -577,51 +587,11 @@ module.exports.subscriptionsPlanWithProductConfigValidator = isA.object({
     .required(),
 });
 
-module.exports.customerId = isA
-  .string()
-  .optional()
-  .description(DESCRIPTIONS.customerId);
 module.exports.subscriptionsGooglePlaySubscriptionValidator =
   playStoreSubscriptionSchema;
 
 module.exports.subscriptionsAppStoreSubscriptionValidator =
   appStoreSubscriptionSchema;
-
-module.exports.subscriptionsMozillaSubscriptionsValidator = isA
-  .object({
-    customerId: module.exports.customerId,
-    billing_name: isA
-      .alternatives(isA.string(), isA.any().allow(null))
-      .optional()
-      .description(DESCRIPTIONS.billingName),
-    exp_month: isA.number().optional().description(DESCRIPTIONS.expMonth),
-    exp_year: isA.number().optional().description(DESCRIPTIONS.expYear),
-    last4: isA.string().optional().description(DESCRIPTIONS.last4),
-    payment_provider: isA
-      .string()
-      .optional()
-      .description(DESCRIPTIONS.paymentProvider),
-    payment_type: isA.string().optional().description(DESCRIPTIONS.paymentType),
-    paypal_payment_error: isA
-      .string()
-      .optional()
-      .description(DESCRIPTIONS.paypalPaymentError),
-    brand: isA.string().optional().description(DESCRIPTIONS.brand),
-    billing_agreement_id: isA
-      .alternatives(isA.string(), isA.any().allow(null))
-      .optional()
-      .description(DESCRIPTIONS.billingAgreementId),
-    subscriptions: isA
-      .array()
-      .items(
-        module.exports.subscriptionsSubscriptionValidator,
-        module.exports.subscriptionsGooglePlaySubscriptionValidator,
-        module.exports.subscriptionsAppStoreSubscriptionValidator
-      )
-      .required()
-      .description(DESCRIPTIONS.subscriptions),
-  })
-  .unknown(true);
 
 // Caps a phone number in a response at 4 digits, so one that would leak the
 // full value fails validation instead of shipping.

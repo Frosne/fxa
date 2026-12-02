@@ -7,7 +7,7 @@ import { OAuthNativeClients } from '@fxa/accounts/oauth';
 import { AuthLogger } from '../../types';
 
 const Joi = require('joi');
-const ScopeSet = require('fxa-shared').oauth.scopes;
+const ScopeSet = require('@fxa/accounts/oauth').scopeSetHelpers;
 
 const CLIENT_ID = '98e6508e88680e1b';
 const BASE64URL_STRING =
@@ -19,6 +19,7 @@ const DISABLED_CLIENT_ID = 'd15ab1edd15ab1ed';
 const SERVICES_WITH_EMAIL_VERIFICATION_CLIENT = '32aaeb6f1c21316a';
 
 const mockLog = createMock<AuthLogger>();
+const mockGlean = { pairing: { success: jest.fn() } };
 
 const baseConfig = {
   oauthServer: {
@@ -34,17 +35,20 @@ const baseConfig = {
 };
 
 const route = require('./authorization')({
+  glean: mockGlean,
   log: mockLog,
   oauthDB: {},
 })[1];
 
 const configuredRoute = require('./authorization')({
+  glean: mockGlean,
   log: mockLog,
   oauthDB: {},
   config: baseConfig,
 })[1];
 
 const sessionTokenRoute = require('./authorization')({
+  glean: mockGlean,
   log: mockLog,
   oauthDB: {},
   config: {
@@ -372,6 +376,7 @@ describe('/authorization POST consent write', () => {
         s === 'sync' ? SYNC_SCOPE : undefined
       ),
       getServiceForCanonicalScope: jest.fn(() => undefined),
+      getFallbackServiceForClient: jest.fn(() => undefined),
       recordSignInConsents: jest.fn().mockResolvedValue(undefined),
       hasConsentForService: jest.fn().mockResolvedValue(false),
       hasConsentForClient: jest.fn().mockResolvedValue(false),
@@ -430,11 +435,11 @@ describe('/authorization POST consent write', () => {
         generateTokens: jest.fn(async () => ({})),
       }));
       routes = require('./authorization')({
+        glean: opts.glean ?? mockGlean,
         log: opts.log ?? mockLog,
         oauthDB: opts.oauthDB,
         config: baseConfig,
         statsd: opts.statsd,
-        glean: opts.glean,
         authServerCacheRedis: opts.authServerCacheRedis,
       });
       await routes[1].config.handler({
@@ -748,6 +753,48 @@ describe('/authorization POST consent write', () => {
     );
   });
 
+  it('falls back to the client_id → service mapping when no scope is canonical', async () => {
+    // Monitor web signs in with profile + subscriptions only. The bandaid
+    // attributes the sign-in to monitor and writes the canonical row.
+    const MONITOR_SCOPE = 'https://identity.mozilla.com/apps/monitor';
+    const oauthDB = buildOauthDB({
+      isKnownService: jest.fn(() => false),
+      getCanonicalScopeForService: jest.fn((s: string) =>
+        s === 'monitor' ? MONITOR_SCOPE : undefined
+      ),
+      getFallbackServiceForClient: jest.fn((c: string) =>
+        c === CLIENT_ID ? 'monitor' : undefined
+      ),
+    });
+
+    await runHandler({ oauthDB, payload: { scope: 'profile' } });
+
+    expect(oauthDB.recordSignInConsents).toHaveBeenCalledWith({
+      uid: UID_HEX,
+      scopes: ['profile', MONITOR_SCOPE],
+      service: 'monitor',
+      clientId: CLIENT_ID,
+      now: expect.any(Number),
+    });
+  });
+
+  it('does not consult the client_id mapping when a canonical scope is requested', async () => {
+    const oauthDB = buildOauthDB({
+      isKnownService: jest.fn(() => false),
+      getServiceForCanonicalScope: jest.fn((s: string) =>
+        s === VPN_SCOPE ? 'vpn' : undefined
+      ),
+      getFallbackServiceForClient: jest.fn(() => 'monitor'),
+    });
+
+    await runHandler({ oauthDB, payload: { scope: VPN_SCOPE } });
+
+    expect(oauthDB.getFallbackServiceForClient).not.toHaveBeenCalled();
+    expect(oauthDB.recordSignInConsents).toHaveBeenCalledWith(
+      expect.objectContaining({ service: 'vpn' })
+    );
+  });
+
   it('inferred service still gates through the clientId allowlist', async () => {
     // Reproduces 123done -> apps/vpn with no service=. Inference
     // yields service=vpn; the allowlist gate rejects 123done.
@@ -881,7 +928,7 @@ describe('/authorization POST consent write', () => {
   // ./token.spec.ts.
   describe('carrying the decision to /oauth/token', () => {
     const CODE_HEX = 'a1'.repeat(32);
-    const encrypt = require('fxa-shared/auth/encrypt');
+    const encrypt = require('@fxa/shared/crypto');
     const {
       excludeDauCacheKey,
     } = require('../../oauth/desktop-sync-dau-authorization-bandaid');
@@ -953,6 +1000,173 @@ describe('/authorization POST consent write', () => {
     });
   });
 
+  // /oauth/token never sees the user agent that identifies a pairing, so the
+  // verdict is stashed against the code's hash here. Read side: ./token.spec.ts.
+  describe('carrying the pairing verdict to /oauth/token', () => {
+    const CODE_HEX = 'b2'.repeat(32);
+    const FENIX = OAuthNativeClients.Fenix;
+    const encrypt = require('@fxa/shared/crypto');
+    const { pairingCodeCacheKey } = require('../../oauth/pairing-code');
+    const EXPECTED_KEY = pairingCodeCacheKey(
+      encrypt.hash(CODE_HEX).toString('hex')
+    );
+    // Only `browser` and `deviceType` feed isPairingAuthorization; the parser
+    // itself is covered in its own describe below.
+    const DESKTOP_UA = { browser: 'Firefox', deviceType: null };
+    const PHONE_UA = { browser: 'Firefox', deviceType: 'mobile' };
+
+    async function runOauthAuthorization(opts: {
+      ua: Record<string, unknown>;
+      clientId?: string;
+      statsd?: { increment: jest.Mock };
+      authServerCacheRedis?: { set: jest.Mock };
+      oauthDB?: Record<string, any>;
+    }) {
+      const clientId = opts.clientId ?? FENIX;
+      const oauthDB =
+        opts.oauthDB ??
+        buildOauthDB({ generateCode: jest.fn(async () => CODE_HEX) });
+      let result: any;
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../../oauth/assertion', () =>
+          jest.fn(async () => ({ uid: UID_HEX }))
+        );
+        jest.doMock('../../oauth/util', () => ({
+          makeAssertionJWT: jest.fn(async () => 'assertion.jwt'),
+        }));
+        jest.doMock('../../oauth/grant', () => ({
+          validateRequestedGrant: jest.fn(
+            async (_claims, _client, payload) => ({
+              clientId: Buffer.from(clientId, 'hex'),
+              userId: Buffer.from(UID_HEX, 'hex'),
+              scope: payload.scope,
+              offline: true,
+              keysJwe: payload.keys_jwe,
+            })
+          ),
+          generateTokens: jest.fn(async () => ({})),
+        }));
+        const routes = require('./authorization')({
+          glean: mockGlean,
+          log: mockLog,
+          oauthDB,
+          config: baseConfig,
+          statsd: opts.statsd,
+          authServerCacheRedis: opts.authServerCacheRedis,
+        });
+        result = await routes[2].handler({
+          headers: {},
+          app: { ua: opts.ua, geo: {}, devices: Promise.resolve([]) },
+          auth: {
+            credentials: {
+              tokenVerified: true,
+              uid: UID_HEX,
+              email: 'test@example.com',
+              id: 'sessionTokenId',
+            },
+          },
+          // validators.scope turns the wire string into a ScopeSet before the
+          // handler runs, so hand it one directly.
+          payload: buildPayload({
+            client_id: clientId,
+            scope: ScopeSet.fromString(
+              'profile https://identity.mozilla.com/apps/oldsync'
+            ),
+            keys_jwe: 'mock.jwe.payload',
+          }),
+        });
+      });
+      return { result, oauthDB };
+    }
+
+    it('stashes the verdict against the code hash, expiring with the code', async () => {
+      const authServerCacheRedis = { set: jest.fn().mockResolvedValue('OK') };
+
+      await runOauthAuthorization({ ua: DESKTOP_UA, authServerCacheRedis });
+
+      expect(authServerCacheRedis.set).toHaveBeenCalledWith(
+        EXPECTED_KEY,
+        '1',
+        'EX',
+        900
+      );
+    });
+
+    it('counts the issued code against the mobile client', async () => {
+      const statsd = { increment: jest.fn() };
+
+      await runOauthAuthorization({
+        ua: DESKTOP_UA,
+        statsd,
+        authServerCacheRedis: { set: jest.fn().mockResolvedValue('OK') },
+      });
+
+      expect(statsd.increment).toHaveBeenCalledWith(
+        'oauth.pairing.code_issued',
+        { clientId: FENIX }
+      );
+    });
+
+    it('lowercases the client id tag', async () => {
+      const statsd = { increment: jest.fn() };
+
+      await runOauthAuthorization({
+        ua: DESKTOP_UA,
+        clientId: FENIX.toUpperCase(),
+        statsd,
+      });
+
+      expect(statsd.increment).toHaveBeenCalledWith(
+        'oauth.pairing.code_issued',
+        { clientId: FENIX }
+      );
+    });
+
+    it('still counts the code when no cache is wired up', async () => {
+      const statsd = { increment: jest.fn() };
+
+      await runOauthAuthorization({ ua: DESKTOP_UA, statsd });
+
+      expect(emittedMetrics(statsd)).toContain('oauth.pairing.code_issued');
+      expect(emittedMetrics(statsd)).not.toContain(
+        'oauth.pairing.write_failed'
+      );
+    });
+
+    it('leaves the code alone and reports the failure when the Redis write fails', async () => {
+      const statsd = { increment: jest.fn() };
+      const authServerCacheRedis = {
+        set: jest.fn().mockRejectedValue(new Error('no redis')),
+      };
+
+      const { result, oauthDB } = await runOauthAuthorization({
+        ua: DESKTOP_UA,
+        statsd,
+        authServerCacheRedis,
+      });
+
+      expect(oauthDB.generateCode).toHaveBeenCalledTimes(1);
+      expect(result.code).toBe(CODE_HEX);
+      expect(emittedMetrics(statsd)).toContain('oauth.pairing.write_failed');
+    });
+
+    // The app signing in for itself reaches this route with the same
+    // client_id and the same keys_jwe; only the user agent differs.
+    it('writes and counts nothing when the phone signs in for itself', async () => {
+      const statsd = { increment: jest.fn() };
+      const authServerCacheRedis = { set: jest.fn().mockResolvedValue('OK') };
+
+      await runOauthAuthorization({
+        ua: PHONE_UA,
+        statsd,
+        authServerCacheRedis,
+      });
+
+      expect(authServerCacheRedis.set).not.toHaveBeenCalled();
+      expect(emittedMetrics(statsd)).not.toContain('oauth.pairing.code_issued');
+    });
+  });
+
   // The scope-keeping branch itself is covered by the pure spec; what is
   // route-unique here is that the counter stays silent.
   it('does not emit sync_scope_dropped when Desktop signs into Sync', async () => {
@@ -999,6 +1213,173 @@ describe('/authorization POST consent write', () => {
       'accountAuthorization.sync_scope_dropped'
     );
   });
+
+  describe('completing a mobile Sync passkey sign-in', () => {
+    async function runWithStash(opts: {
+      stashed: Record<string, unknown>;
+      verificationMethodValue?: string;
+      keysJwe?: string;
+      getStashedMetricsContext?: jest.Mock;
+    }) {
+      const getStashedMetricsContext =
+        opts.getStashedMetricsContext ??
+        jest.fn().mockResolvedValue(opts.stashed);
+      const emitMetricsEvent = jest.fn().mockResolvedValue(undefined);
+      const statsd = { increment: jest.fn() };
+      const result = {
+        getStashedMetricsContext,
+        emitMetricsEvent,
+        statsd,
+        code: '',
+      };
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../../oauth/assertion', () =>
+          jest.fn(async () => ({ uid: UID_HEX }))
+        );
+        jest.doMock('../../oauth/util', () => ({
+          makeAssertionJWT: jest.fn(async () => 'assertion.jwt'),
+        }));
+        jest.doMock('../../oauth/grant', () => ({
+          validateRequestedGrant: jest.fn(
+            async (_claims, _client, payload) => ({
+              clientId: Buffer.from(OAuthNativeClients.Fenix, 'hex'),
+              userId: Buffer.from(UID_HEX, 'hex'),
+              scope: payload.scope,
+              offline: true,
+            })
+          ),
+          generateTokens: jest.fn(async () => ({})),
+        }));
+        const routes = require('./authorization')({
+          glean: mockGlean,
+          log: mockLog,
+          oauthDB: buildOauthDB(),
+          config: baseConfig,
+          statsd,
+        });
+        ({ code: result.code } = await routes[2].handler({
+          headers: {},
+          app: { ua: {}, geo: {}, devices: Promise.resolve([]) },
+          auth: {
+            credentials: {
+              tokenVerified: true,
+              uid: UID_HEX,
+              email: 'test@example.com',
+              id: 'sessionTokenId',
+              verificationMethodValue:
+                opts.verificationMethodValue ?? 'passkey',
+            },
+          },
+          getStashedMetricsContext,
+          emitMetricsEvent,
+          payload: buildPayload({
+            client_id: OAuthNativeClients.Fenix,
+            scope: ScopeSet.fromString(`profile ${SYNC_SCOPE}`),
+            ...(opts.keysJwe !== undefined ? { keys_jwe: opts.keysJwe } : {}),
+          }),
+        }));
+      });
+      return result;
+    }
+
+    it('emits the stashed account.login once keys are sent, completing the flow', async () => {
+      const { emitMetricsEvent } = await runWithStash({
+        stashed: { flowCompleteSignal: 'account.login' },
+        keysJwe: 'mock.jwe.payload',
+      });
+
+      expect(emitMetricsEvent).toHaveBeenCalledTimes(1);
+      expect(emitMetricsEvent).toHaveBeenCalledWith('account.login', {
+        uid: UID_HEX,
+      });
+    });
+
+    it('does not emit for a desktop stash, which completes at /oauth/token', async () => {
+      const { emitMetricsEvent } = await runWithStash({
+        stashed: { flowCompleteSignal: 'account.signed' },
+        keysJwe: 'mock.jwe.payload',
+      });
+
+      expect(emitMetricsEvent).not.toHaveBeenCalled();
+    });
+
+    it('does not emit when the flow has already completed', async () => {
+      const { emitMetricsEvent } = await runWithStash({
+        stashed: {},
+        keysJwe: 'mock.jwe.payload',
+      });
+
+      expect(emitMetricsEvent).not.toHaveBeenCalled();
+    });
+
+    it('does not read the stash without keys', async () => {
+      const { getStashedMetricsContext } = await runWithStash({
+        stashed: { flowCompleteSignal: 'account.login' },
+      });
+
+      expect(getStashedMetricsContext).not.toHaveBeenCalled();
+    });
+
+    it('does not read the stash for a password session', async () => {
+      const { getStashedMetricsContext } = await runWithStash({
+        stashed: { flowCompleteSignal: 'account.login' },
+        verificationMethodValue: 'email',
+        keysJwe: 'mock.jwe.payload',
+      });
+
+      expect(getStashedMetricsContext).not.toHaveBeenCalled();
+    });
+
+    it('still returns the code when reading the stash fails', async () => {
+      const { code, emitMetricsEvent } = await runWithStash({
+        stashed: {},
+        keysJwe: 'mock.jwe.payload',
+        getStashedMetricsContext: jest
+          .fn()
+          .mockRejectedValue(new Error('redis down')),
+      });
+
+      expect(code).toBe('code-xyz');
+      expect(emitMetricsEvent).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        stashed: { flowCompleteSignal: 'account.login' },
+        stash: 'account.login',
+      },
+      {
+        stashed: { flowCompleteSignal: 'account.signed' },
+        stash: 'account.signed',
+      },
+      { stashed: {}, stash: 'missing' },
+    ])('counts a $stash stash', async ({ stashed, stash }) => {
+      const { statsd } = await runWithStash({
+        stashed,
+        keysJwe: 'mock.jwe.payload',
+      });
+
+      expect(statsd.increment).toHaveBeenCalledWith(
+        'passkeys.signin.authorization_stash',
+        { stash }
+      );
+    });
+
+    it('counts a failed stash read as error', async () => {
+      const { statsd } = await runWithStash({
+        stashed: {},
+        keysJwe: 'mock.jwe.payload',
+        getStashedMetricsContext: jest
+          .fn()
+          .mockRejectedValue(new Error('redis down')),
+      });
+
+      expect(statsd.increment).toHaveBeenCalledWith(
+        'passkeys.signin.authorization_stash',
+        { stash: 'error' }
+      );
+    });
+  });
 });
 
 // Server-side scope resolution from `service=` for OAuthNative (Firefox)
@@ -1015,6 +1396,7 @@ describe('/oauth/authorization service-driven scope resolution', () => {
 
   function makeRoute(oauthDB: Record<string, any>) {
     return require('./authorization')({
+      glean: mockGlean,
       log: mockLog,
       oauthDB,
       config: baseConfig,
@@ -1262,6 +1644,104 @@ describe('isLocalHost', () => {
   });
 });
 
+describe('isPairingAuthorization', () => {
+  const { isPairingAuthorization } = require('./authorization');
+  const { parseToScalars } = require('@fxa/shared/user-agent');
+
+  // Real user agents, captured from physical devices in FXA-10427. Driven
+  // through the actual parser rather than hand-built scalars, because the bug
+  // this guards against was an assumption about what the parser returns.
+  const UA = {
+    macFirefox:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:132.0) Gecko/20100101 Firefox/132.0',
+    windowsFirefox:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0',
+    macSafari:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15',
+    ipadFirefox:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15',
+    ipadSafari:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.3 Safari/605.1.15',
+    iphoneFirefox:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_6_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/130.1 Mobile/15E148 Safari/605.1.15',
+    androidFirefox:
+      'Mozilla/5.0 (Android 13; Mobile; rv:133.0) Gecko/133.0 Firefox/133.0',
+    androidTabletFirefox:
+      'Mozilla/5.0 (Android 13; Tablet; rv:133.0) Gecko/133.0 Firefox/133.0',
+  };
+
+  const request = (userAgent: string) => ({
+    app: { ua: parseToScalars(userAgent) },
+  });
+
+  describe('a code minted for a mobile client', () => {
+    it.each([
+      ['macOS', UA.macFirefox],
+      ['Windows', UA.windowsFirefox],
+    ])('counts a desktop Firefox authority on %s', (_os, userAgent) => {
+      expect(
+        isPairingAuthorization(request(userAgent), OAuthNativeClients.Fenix)
+      ).toBe(true);
+    });
+
+    // The app signing in directly, which reaches this endpoint with the very
+    // same client_id. Only the user agent tells them apart.
+    it.each([
+      ['Firefox on Android', UA.androidFirefox],
+      ['Firefox on an Android tablet', UA.androidTabletFirefox],
+      ['Firefox on iPhone', UA.iphoneFirefox],
+    ])('ignores %s signing in for itself', (_name, userAgent) => {
+      expect(
+        isPairingAuthorization(request(userAgent), OAuthNativeClients.Fenix)
+      ).toBe(false);
+    });
+
+    // The reason this is a positive test for desktop Firefox. iPad Firefox sends
+    // a Mac UA with no FxiOS token, so it parses as neither mobile nor tablet
+    // and is indistinguishable from MacBook Safari (FXA-10427). A "not mobile"
+    // test would have counted these as pairings.
+    it.each([
+      ['iPad Firefox', UA.ipadFirefox],
+      ['iPad Safari', UA.ipadSafari],
+      ['MacBook Safari', UA.macSafari],
+    ])('ignores %s, which reads as a desktop UA', (_name, userAgent) => {
+      expect(
+        isPairingAuthorization(
+          request(userAgent),
+          OAuthNativeClients.FirefoxIOS
+        )
+      ).toBe(false);
+    });
+
+    it('accepts an uppercase client id', () => {
+      expect(
+        isPairingAuthorization(
+          request(UA.macFirefox),
+          OAuthNativeClients.Fenix.toUpperCase()
+        )
+      ).toBe(true);
+    });
+
+    it('tolerates a missing user agent', () => {
+      expect(
+        isPairingAuthorization({ app: {} }, OAuthNativeClients.Fenix)
+      ).toBe(false);
+    });
+  });
+
+  describe('a code minted for any other client', () => {
+    it.each([
+      ['Firefox Desktop', OAuthNativeClients.FirefoxDesktop],
+      ['Thunderbird', OAuthNativeClients.Thunderbird],
+      ['a web relying party', 'dcdb5ae7add825d2'],
+    ])('ignores one for %s', (_name, clientId) => {
+      expect(isPairingAuthorization(request(UA.macFirefox), clientId)).toBe(
+        false
+      );
+    });
+  });
+});
+
 describe('/authorization POST redirect_uri validation', () => {
   const UID_HEX = 'a'.repeat(32);
   const REGISTERED_URI = 'https://example.com/redirect';
@@ -1285,6 +1765,7 @@ describe('/authorization POST redirect_uri validation', () => {
         generateTokens: jest.fn(async () => ({})),
       }));
       const routes = require('./authorization')({
+        glean: mockGlean,
         log: mockLog,
         oauthDB: {
           getClient: jest.fn(async () => ({

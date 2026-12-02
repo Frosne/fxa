@@ -14,6 +14,7 @@ import { StatsD } from 'hot-shots';
 import crypto from 'crypto';
 import { AuthLogger } from '../types';
 import { installMockFxaMailer } from '../../test/fixtures/fxa-mailer';
+import { claimOtpStep } from './utils/otp';
 
 const otplib = require('otplib');
 
@@ -32,7 +33,8 @@ let log: any,
   fxaMailer: any,
   profile: any,
   accountEventsManager: any,
-  authServerCacheRedis: any;
+  authServerCacheRedis: any,
+  redisStore: Map<string, string>;
 
 const glean = mocks.mockGlean();
 const mockRecoveryPhoneService = {
@@ -55,7 +57,13 @@ function setup(results: any, errors: any, routePath: string, reqOpts: any) {
   mailer = mocks.mockMailer();
   db = mocks.mockDB(results.db, errors.db);
   authServerCacheRedis = {
-    set: jest.fn(),
+    set: jest.fn((key: string, value: string, ...args: any[]) => {
+      if (args.includes('NX') && redisStore.has(key)) {
+        return Promise.resolve(null);
+      }
+      redisStore.set(key, value);
+      return Promise.resolve('OK');
+    }),
     get: jest.fn((key: any) => {
       if (results.redis) {
         if (key && key.includes(':secret:')) {
@@ -157,6 +165,7 @@ function makeRoutes(options: any = {}) {
 
 describe('totp', () => {
   beforeEach(() => {
+    redisStore = new Map();
     requestOptions = {
       metricsContext: mocks.mockMetricsContext(),
       credentials: {
@@ -184,7 +193,7 @@ describe('totp', () => {
     Container.set(RecoveryPhoneService, mockRecoveryPhoneService);
     Container.set(BackupCodeManager, mockBackupCodeManager);
 
-    // Two /totp/create tests below make removePhoneNumber reject; reset it each
+    // Two /mfa/totp/create tests below make removePhoneNumber reject; reset it each
     // test so that behavior can't leak (clearMocks does not reset implementations).
     mockRecoveryPhoneService.removePhoneNumber
       .mockReset()
@@ -197,12 +206,19 @@ describe('totp', () => {
     Container.reset();
   });
 
-  describe('/totp/create', () => {
+  it.each(['/totp/create', '/totp/setup/verify', '/totp/setup/complete'])(
+    'does not serve the removed session-token route %s',
+    (path) => {
+      expect(getRoute(makeRoutes({}), path)).toBeNull();
+    }
+  );
+
+  describe('/mfa/totp/create', () => {
     it('should create TOTP token', () => {
       return setup(
         { db: { email: TEST_EMAIL, emailVerified: true } },
         {},
-        '/totp/create',
+        '/mfa/totp/create',
         requestOptions
       ).then((response: any) => {
         expect(response.qrCodeUrl).toBeTruthy();
@@ -224,7 +240,7 @@ describe('totp', () => {
       await setup(
         { db: { email: TEST_EMAIL, emailVerified: true } },
         {},
-        '/totp/create',
+        '/mfa/totp/create',
         requestOptions
       );
       expect(mockBackupCodeManager.deleteRecoveryCodes).toHaveBeenCalledWith(
@@ -242,7 +258,7 @@ describe('totp', () => {
       const response = await setup(
         { db: { email: TEST_EMAIL, emailVerified: true } },
         {},
-        '/totp/create',
+        '/mfa/totp/create',
         requestOptions
       );
       expect(response.secret).toBeTruthy();
@@ -256,7 +272,7 @@ describe('totp', () => {
         setup(
           { db: { email: TEST_EMAIL, emailVerified: true } },
           {},
-          '/totp/create',
+          '/mfa/totp/create',
           requestOptions
         )
       ).rejects.toThrow('db unavailable');
@@ -267,7 +283,7 @@ describe('totp', () => {
       await setup(
         { db: { email: TEST_EMAIL, emailVerified: true }, redis: { secret } },
         {},
-        '/totp/create',
+        '/mfa/totp/create',
         requestOptions
       );
       expect(mockBackupCodeManager.deleteRecoveryCodes).not.toHaveBeenCalled();
@@ -296,7 +312,7 @@ describe('totp', () => {
     });
   });
 
-  // Note: this endpoint only verifies sessions; setup flow is covered by /totp/setup/* tests.
+  // Note: this endpoint only verifies sessions; setup flow is covered by /mfa/totp/setup/* tests.
   describe('/session/verify/totp', () => {
     afterEach(() => {
       glean.login.totpSuccess.mockClear();
@@ -352,6 +368,12 @@ describe('totp', () => {
 
         // correct emails sent
         expect(fxaMailer.sendNewDeviceLoginEmail).toHaveBeenCalledTimes(1);
+        expect(authServerCacheRedis.set).toHaveBeenCalledWith(
+          'newDeviceEmailSent:id',
+          '1',
+          'EX',
+          300
+        );
         expect(
           fxaMailer.sendPostAddTwoStepAuthenticationEmail
         ).toHaveBeenCalledTimes(0);
@@ -431,6 +453,12 @@ describe('totp', () => {
 
         // correct emails sent
         expect(fxaMailer.sendNewDeviceLoginEmail).toHaveBeenCalledTimes(1);
+        expect(authServerCacheRedis.set).toHaveBeenCalledWith(
+          'newDeviceEmailSent:id',
+          '1',
+          'EX',
+          300
+        );
         expect(
           fxaMailer.sendPostAddTwoStepAuthenticationEmail
         ).toHaveBeenCalledTimes(0);
@@ -526,12 +554,23 @@ describe('totp', () => {
         );
 
         expect(glean.login.totpFailure).toHaveBeenCalledTimes(1);
+        expect(customs.checkAuthenticated).toHaveBeenCalledWith(
+          request,
+          'uid',
+          TEST_EMAIL,
+          'verifyTotpCodeFailed'
+        );
+        expect(customs.check).not.toHaveBeenCalledWith(
+          request,
+          TEST_EMAIL,
+          'verifyTotpCodeFailed'
+        );
       });
     });
   });
 
   // This endpoint is used for code verification during TOTP setup only
-  describe('/totp/setup/verify', () => {
+  describe('/mfa/totp/setup/verify', () => {
     beforeEach(() => {
       glean.twoFactorAuth.setupVerifySuccess.mockClear();
       glean.twoFactorAuth.setupInvalidCodeError.mockClear();
@@ -550,12 +589,12 @@ describe('totp', () => {
       const response = await setup(
         { db: { email: TEST_EMAIL, emailVerified: true }, redis: { secret } },
         {},
-        '/totp/setup/verify',
+        '/mfa/totp/setup/verify',
         requestOptions
       );
       expect(response.success).toBe(true);
-      // Confirm we touched Redis to set both secret and verified digest
-      expect(authServerCacheRedis.set).toHaveBeenCalledTimes(2);
+      // Confirm we touched Redis to claim the code, then set the secret and verified digest
+      expect(authServerCacheRedis.set).toHaveBeenCalledTimes(3);
       expect(glean.twoFactorAuth.setupVerifySuccess).toHaveBeenCalledTimes(1);
       expect(customs.checkAuthenticated).toHaveBeenCalledTimes(1);
       expect(customs.checkAuthenticated).toHaveBeenCalledWith(
@@ -576,7 +615,7 @@ describe('totp', () => {
         await setup(
           { db: { email: TEST_EMAIL, emailVerified: true }, redis: { secret } },
           {},
-          '/totp/setup/verify',
+          '/mfa/totp/setup/verify',
           requestOptions
         );
         throw new Error('Expected invalid code error');
@@ -598,14 +637,14 @@ describe('totp', () => {
         setup(
           { db: { email: TEST_EMAIL, emailVerified: true } },
           {},
-          '/totp/setup/verify',
+          '/mfa/totp/setup/verify',
           requestOptions
         )
       ).rejects.toMatchObject({ errno: authErrors.ERRNO.TOTP_TOKEN_NOT_FOUND });
     });
   });
 
-  describe('/totp/setup/complete', () => {
+  describe('/mfa/totp/setup/complete', () => {
     beforeEach(() => {
       glean.twoFactorAuth.codeComplete.mockClear();
     });
@@ -622,7 +661,7 @@ describe('totp', () => {
           redis: { secret, verifiedDigest },
         },
         {},
-        '/totp/setup/complete',
+        '/mfa/totp/setup/complete',
         requestOptions
       );
       expect(response.success).toBe(true);
@@ -643,7 +682,7 @@ describe('totp', () => {
         setup(
           { db: { email: TEST_EMAIL, emailVerified: true } },
           {},
-          '/totp/setup/complete',
+          '/mfa/totp/setup/complete',
           requestOptions
         )
       ).rejects.toMatchObject({ errno: authErrors.ERRNO.TOTP_TOKEN_NOT_FOUND });
@@ -657,16 +696,14 @@ describe('totp', () => {
           redis: { secret, verifiedDigest: 'mismatch' },
         },
         {},
-        '/totp/setup/complete',
+        '/mfa/totp/setup/complete',
         requestOptions
       );
       await expect(responsePromise).rejects.toThrow(
         authErrors.invalidTokenVerficationCode().message
       );
     });
-  });
 
-  describe('/mfa/totp/setup/complete', () => {
     function getPayloadSchema() {
       const builtRoutes = makeRoutes({});
       return getRoute(builtRoutes, '/mfa/totp/setup/complete').options.validate
@@ -825,6 +862,118 @@ describe('totp', () => {
       expect(response.remaining).toBe(1);
       expect(db.consumeRecoveryCode).toHaveBeenCalledTimes(1);
       expect(db.consumeRecoveryCode).toHaveBeenCalledWith('uid', '1234567890');
+    });
+  });
+
+  describe('TOTP code replay', () => {
+    const totpAccount = {
+      db: { email: TEST_EMAIL, emailVerified: true },
+      totpTokenVerified: true,
+      totpTokenEnabled: true,
+      redis: { secret },
+    };
+
+    // Mid-step, so no test crosses a step boundary.
+    beforeEach(() => {
+      jest.useFakeTimers({ now: 1_800_000_015_000 });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    function codeAt(epoch = Date.now() / 1000) {
+      const authenticator = new otplib.authenticator.Authenticator();
+      authenticator.options = Object.assign({}, otplib.authenticator.options, {
+        secret,
+        epoch,
+      });
+      return authenticator.generate(secret);
+    }
+
+    async function verify(routePath: string, code: string) {
+      requestOptions.payload = { ...requestOptions.payload, code };
+      return setup(totpAccount, {}, routePath, requestOptions);
+    }
+
+    it('claims the step of a valid code for 90 seconds', async () => {
+      const epoch = Date.now() / 1000;
+      await verify('/session/verify/totp', codeAt(epoch));
+
+      expect(authServerCacheRedis.set).toHaveBeenCalledWith(
+        `totp:used:uid:${Math.floor(epoch / 30)}`,
+        '1',
+        'EX',
+        90,
+        'NX'
+      );
+    });
+
+    it('accepts a code once on /session/verify/totp', async () => {
+      const code = codeAt();
+
+      expect((await verify('/session/verify/totp', code)).success).toBe(true);
+      expect((await verify('/session/verify/totp', code)).success).toBe(false);
+      expect(db.verifyTokensWithMethod).not.toHaveBeenCalled();
+      expect(glean.login.totpFailure).toHaveBeenCalled();
+    });
+
+    it('rejects a code on /totp/verify after /session/verify/totp used it', async () => {
+      const code = codeAt();
+
+      expect((await verify('/session/verify/totp', code)).success).toBe(true);
+      expect((await verify('/totp/verify', code)).success).toBe(false);
+      expect(db.verifyPasswordForgotTokenWithMethod).not.toHaveBeenCalled();
+    });
+
+    it.each(['/mfa/totp/setup/verify', '/mfa/totp/replace/confirm'])(
+      'rejects a reused code on %s',
+      async (routePath) => {
+        const code = codeAt();
+        await verify('/session/verify/totp', code);
+
+        await expect(verify(routePath, code)).rejects.toMatchObject({
+          errno: authErrors.ERRNO.INVALID_TOKEN_VERIFICATION_CODE,
+        });
+        expect(db.replaceTotpToken).not.toHaveBeenCalled();
+      }
+    );
+
+    it('accepts the next step and an unused older step in the window', async () => {
+      const now = Date.now() / 1000;
+      await verify('/session/verify/totp', codeAt(now));
+
+      expect(
+        (await verify('/session/verify/totp', codeAt(now + 30))).success
+      ).toBe(true);
+      expect(
+        (await verify('/session/verify/totp', codeAt(now - 30))).success
+      ).toBe(true);
+    });
+
+    it('does not claim a step for a wrong code', async () => {
+      const code = codeAt();
+      const wrongCode = code === '123456' ? '123455' : '123456';
+
+      expect((await verify('/session/verify/totp', wrongCode)).success).toBe(
+        false
+      );
+      expect(
+        [...redisStore.keys()].some((key) => key.startsWith('totp:used:'))
+      ).toBe(false);
+      expect((await verify('/session/verify/totp', code)).success).toBe(true);
+    });
+  });
+
+  describe('claimOtpStep', () => {
+    it.each([
+      ['OK', true],
+      [null, false],
+    ])('returns %s from SET NX as %s', async (reply, expected) => {
+      const redis = { set: jest.fn().mockResolvedValue(reply) };
+
+      expect(await claimOtpStep(redis, 'key', 90)).toBe(expected);
+      expect(redis.set).toHaveBeenCalledWith('key', '1', 'EX', 90, 'NX');
     });
   });
 });

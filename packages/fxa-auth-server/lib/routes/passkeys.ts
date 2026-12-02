@@ -4,7 +4,8 @@
 
 import * as isA from 'joi';
 import { Container } from 'typedi';
-import { PasskeyService } from '@fxa/accounts/passkey';
+import { PasskeyDefaultNames, PasskeyService } from '@fxa/accounts/passkey';
+import { MOBILE_OAUTH_NATIVE_CLIENT_IDS } from '@fxa/accounts/oauth';
 import {
   AuthClientInfoService,
   AuthRequest,
@@ -12,6 +13,8 @@ import {
 } from '../types';
 import { signMfaToken } from './utils/mfa-token';
 import { recordSecurityEvent } from './utils/security-event';
+import { markNewDeviceEmailSent } from './utils/new-device-email-sent';
+import { Redis } from 'ioredis';
 import { notifyAttachedServicesForAccountSession } from './utils/account';
 import { schema as METRICS_CONTEXT_SCHEMA } from '../metrics/context';
 import { ConfigType } from '../../config';
@@ -31,6 +34,8 @@ import { FxaMailer } from '../senders/fxa-mailer';
 import { FxaMailerFormat } from '../senders/fxa-mailer-format';
 import { OAuthClientInfoServiceName } from '../senders/oauth_client_info';
 import { reportSentryError } from '../sentry';
+import Localizer from '../l10n';
+import NodeRendererBindings from '../senders/renderer/bindings-node';
 
 // Without these, malformed base64url values throw inside SimpleWebAuthn /
 // `base64urlToBuffer` and Hapi surfaces a 500. Route-boundary validation
@@ -135,6 +140,13 @@ export interface DB {
 }
 
 /**
+ * The one MFA action a passkey ceremony may mint. Signed as
+ * `mfa:passkey:wraps`, it opens only the wrap routes; the email OTP cannot
+ * mint it because it is not in `config.mfa.actions`.
+ */
+export const PASSKEY_WRAPS_SCOPE = 'passkey:wraps';
+
+/**
  * Route handler class that encapsulates the WebAuthn registration flow
  * and passkey management operations.
  *
@@ -145,6 +157,8 @@ export interface DB {
  * - Recording security audit events
  */
 export class PasskeyHandler {
+  private readonly localizer = new Localizer(new NodeRendererBindings());
+
   constructor(
     private readonly service: PasskeyService,
     private readonly db: DB,
@@ -155,7 +169,8 @@ export class PasskeyHandler {
     private readonly glean: GleanMetricsType,
     private readonly mailer: any,
     private readonly oauthClientInfoService: AuthClientInfoService,
-    private readonly config: ConfigType
+    private readonly config: ConfigType,
+    private readonly authServerCacheRedis?: Redis
   ) {}
 
   /**
@@ -226,7 +241,8 @@ export class PasskeyHandler {
       const passkey = await this.service.createPasskeyFromRegistrationResponse(
         uid,
         response,
-        challenge
+        challenge,
+        await this.getDefaultPasskeyNames(request)
       );
 
       await recordSecurityEvent('account.passkey.registration_success', {
@@ -282,6 +298,19 @@ export class PasskeyHandler {
 
       throw err;
     }
+  }
+
+  private async getDefaultPasskeyNames(
+    request: AuthRequest
+  ): Promise<PasskeyDefaultNames> {
+    const strings = await this.localizer.localizeStrings(request.app.locale, [
+      { id: 'passkey-default-name', message: 'Passkey' },
+      { id: 'passkey-default-name-security-key', message: 'Security key' },
+    ]);
+    return {
+      passkey: strings['passkey-default-name'],
+      securityKey: strings['passkey-default-name-security-key'],
+    };
   }
 
   /**
@@ -422,11 +451,11 @@ export class PasskeyHandler {
    * Handles `POST /passkey/verification/start`.
    *
    * Begins an MFA step-up on the caller's session: generates an assertion
-   * challenge for one scope, optionally pinned to one of the caller's
+   * challenge for the wraps scope, optionally pinned to one of the caller's
    * passkeys. No PRF is requested — this ceremony only proves presence.
    *
-   * @param request - Session-authenticated Hapi request carrying `scope` and
-   *   an optional `credentialId` in the payload.
+   * @param request - Session-authenticated Hapi request carrying an optional
+   *   `credentialId` in the payload.
    * @returns WebAuthn authentication options to pass to `navigator.credentials.get`.
    */
   async verificationStart(request: AuthRequest) {
@@ -440,14 +469,13 @@ export class PasskeyHandler {
       'passkeyVerificationStart'
     );
 
-    const { scope, credentialId } = request.payload as {
-      scope: string;
+    const { credentialId } = (request.payload ?? {}) as {
       credentialId?: string;
     };
 
     const options = await this.service.generateVerificationChallenge({
       uid,
-      scope,
+      scope: PASSKEY_WRAPS_SCOPE,
       credentialId,
     });
 
@@ -459,9 +487,9 @@ export class PasskeyHandler {
   /**
    * Handles `POST /passkey/verification/finish`.
    *
-   * Completes the step-up by verifying the assertion and minting an MFA token
-   * for the scope the challenge was created with, bound to the caller's
-   * session and to the credential that signed.
+   * Completes the step-up by verifying the assertion and minting an
+   * `mfa:passkey:wraps` token bound to the caller's session and to the
+   * credential that signed.
    *
    * @param request - Session-authenticated Hapi request carrying `response`
    *   and `challenge` in the payload.
@@ -486,10 +514,9 @@ export class PasskeyHandler {
       challenge: string;
     };
 
-    let scope: string;
     let assertedCredentialId: string;
     try {
-      ({ scope, credentialId: assertedCredentialId } =
+      ({ credentialId: assertedCredentialId } =
         await this.service.verifyVerificationResponse(
           response,
           challenge,
@@ -522,7 +549,7 @@ export class PasskeyHandler {
     return {
       mfaToken: signMfaToken(this.config, {
         uid,
-        scope,
+        scope: PASSKEY_WRAPS_SCOPE,
         sessionTokenId,
         credentialId: assertedCredentialId,
       }),
@@ -545,14 +572,13 @@ export class PasskeyHandler {
   async authenticationStart(request: AuthRequest) {
     await this.customs.checkIpOnly(request, 'passkeyAuthStart');
 
-    const { keysRequired, scope } = (request.payload ?? {}) as {
+    const { keysRequired } = (request.payload ?? {}) as {
       keysRequired?: boolean;
-      scope?: string;
     };
 
     const options = await this.service.generateAuthenticationChallenge({
       keysRequired,
-      scope,
+      scope: PASSKEY_WRAPS_SCOPE,
     });
 
     this.glean.passkey.authenticationStarted(request);
@@ -575,29 +601,32 @@ export class PasskeyHandler {
   async authenticationFinish(request: AuthRequest) {
     await this.customs.checkIpOnly(request, 'passkeyAuthFinish');
 
-    const { response, challenge, service, keysRequired, prfSupported } =
-      request.payload as {
-        response: AuthenticationResponseJSON;
-        challenge: string;
-        service?: string;
-        keysRequired: boolean;
-        prfSupported?: boolean;
-      };
+    const {
+      response,
+      challenge,
+      service,
+      keysRequired,
+      prfSupported,
+      metricsContext,
+    } = request.payload as {
+      response: AuthenticationResponseJSON;
+      challenge: string;
+      service?: string;
+      keysRequired: boolean;
+      prfSupported?: boolean;
+      metricsContext?: { clientId?: string };
+    };
 
     let uid: string;
-    let scope: string | undefined;
     let assertedCredentialId: string;
     try {
-      ({
-        uid,
-        scope,
-        credentialId: assertedCredentialId,
-      } = await this.service.verifyAuthenticationResponse(
-        response,
-        challenge,
-        undefined,
-        prfSupported
-      ));
+      ({ uid, credentialId: assertedCredentialId } =
+        await this.service.verifyAuthenticationResponse(
+          response,
+          challenge,
+          undefined,
+          prfSupported
+        ));
     } catch (err) {
       await recordSecurityEvent('account.passkey.authentication_failure', {
         db: this.db,
@@ -621,8 +650,25 @@ export class PasskeyHandler {
 
     // Later steps of a keys-required sign-in (password creation, key fetch) send
     // no metrics context of their own, so stash it against the new session token
-    // to keep them on the same flow.
+    // to keep them on the same flow. An OAuth step that completes the flow
+    // reads its signal from this stash, so set it first.
+    const completion = passkeySigninCompletion(
+      service,
+      keysRequired,
+      metricsContext
+    );
+    if (completion.stashedSignal) {
+      request.setMetricsFlowCompleteSignal(
+        completion.stashedSignal,
+        'login',
+        'passkey'
+      );
+    }
     await request.stashMetricsContext(sessionToken);
+    this.statsd.increment('passkeys.signin.completion_armed', {
+      step: completion.step,
+      platform: completion.platform,
+    });
 
     await recordSecurityEvent('account.passkey.authentication_success', {
       db: this.db,
@@ -630,39 +676,34 @@ export class PasskeyHandler {
       account: { uid },
     });
 
-    // A keys-requiring login (Sync, or a non-Sync Firefox service like VPN when
-    // the browser hasn't decoupled Sync) completes its key step later, at a
-    // follow-up password step. Until then the new-device-login email is still
-    // sent, but with a generic subject (no service framing, since keys aren't
-    // retrieved yet), and the account.login metric/flow-signal/security-event
-    // are deferred to that step. The client owns the keys-required decision; it
-    // depends on the browser's keys-optional capability.
+    // The client owns keysRequired; it depends on the browser's keys-optional
+    // capability.
     await this.sendPostSigninNotifications(
       request,
       account,
       service,
-      keysRequired
+      keysRequired,
+      completion,
+      sessionToken.id
     );
 
     const hasPassword = account.verifierSetAt > 0;
 
     // Minted here rather than at /start, where there is no session yet to bind
-    // the claims to. `scope` is the one the challenge was created with.
-    const mfaToken = scope
-      ? signMfaToken(this.config, {
-          uid,
-          scope,
-          sessionTokenId: sessionToken.id,
-          credentialId: assertedCredentialId,
-        })
-      : undefined;
+    // the claims to.
+    const mfaToken = signMfaToken(this.config, {
+      uid,
+      scope: PASSKEY_WRAPS_SCOPE,
+      sessionTokenId: sessionToken.id,
+      credentialId: assertedCredentialId,
+    });
 
     return {
       uid,
       sessionToken: sessionToken.data,
       verified: true,
       hasPassword,
-      ...(mfaToken && { mfaToken }),
+      mfaToken,
     };
   }
 
@@ -676,7 +717,9 @@ export class PasskeyHandler {
       locale?: string;
     },
     service: string | undefined,
-    keysRequired: boolean
+    keysRequired: boolean,
+    completion: ReturnType<typeof passkeySigninCompletion>,
+    sessionTokenId: string
   ) {
     // The new-device-login email is always sent; when keys are still required
     // we drop the service so the subject stays generic — keys aren't retrieved
@@ -694,8 +737,13 @@ export class PasskeyHandler {
         clientName: clientInfo.name,
         showBannerWarning: false,
       });
+      await markNewDeviceEmailSent(
+        this.authServerCacheRedis,
+        this.log,
+        sessionTokenId
+      );
     } catch (err) {
-      this.log.trace(
+      this.log.error(
         'passkeys.authenticationFinish.sendNewDeviceLoginEmail.error',
         { error: err }
       );
@@ -717,18 +765,35 @@ export class PasskeyHandler {
         emailVerified: true,
         profileChanged: false,
       });
+    } catch (err) {
+      this.log.trace(
+        'passkeys.authenticationFinish.notifyAttachedServices.error',
+        { error: err }
+      );
+    }
 
-      // When keys are required the login completes at the later /session/reauth
-      // step, which emits these; skip them here to avoid double-counting.
-      if (!keysRequired) {
-        // Signal before emitting: emitMetricsEvent only recognises the flow as
-        // complete (and so records login.complete) if the signal is already set.
-        request.setMetricsFlowCompleteSignal(
-          'account.login',
-          'login',
-          'passkey'
-        );
+    try {
+      if (completion.emitLogin) {
+        if (!completion.stashedSignal) {
+          // Signal before emitting: emitMetricsEvent only recognises the flow
+          // as complete (and so records login.complete) if the signal is
+          // already set.
+          request.setMetricsFlowCompleteSignal(
+            'account.login',
+            'login',
+            'passkey'
+          );
+        }
         await request.emitMetricsEvent('account.login', { uid: account.uid });
+      }
+    } catch (err) {
+      this.log.error('passkeys.authenticationFinish.loginMetrics.error', {
+        error: err,
+      });
+    }
+
+    try {
+      if (completion.recordLogin) {
         await recordSecurityEvent('account.login', {
           db: this.db,
           request,
@@ -737,10 +802,9 @@ export class PasskeyHandler {
         });
       }
     } catch (err) {
-      this.log.trace(
-        'passkeys.authenticationFinish.postSigninNotifications.error',
-        { error: err }
-      );
+      this.log.error('passkeys.authenticationFinish.securityEvent.error', {
+        error: err,
+      });
     }
   }
 
@@ -805,7 +869,8 @@ export const passkeyRoutes = (
   statsd: any,
   glean: GleanMetricsType,
   log: any,
-  mailer: any
+  mailer: any,
+  authServerCacheRedis?: Redis
 ) => {
   // Passkey route flag hierarchy:
   //   passkeys.enabled (master switch)  — gates management routes (list/delete/rename)
@@ -836,8 +901,12 @@ export const passkeyRoutes = (
     glean,
     mailer,
     oauthClientInfoService,
-    config
+    config,
+    authServerCacheRedis
   );
+
+  // Enable CORS credentials only when using explicit origins (not wildcard, per CORS spec)
+  const enableCredentials = config.corsOrigin && config.corsOrigin[0] !== '*';
 
   return [
     {
@@ -984,8 +1053,19 @@ export const passkeyRoutes = (
                   })
                   .unknown(true)
                   .required(),
+                authenticatorAttachment: isA.string().optional(),
+                // Enumerated rather than `.unknown(true)` so the global
+                // `stripUnknown` drops `prf.results`: the PRF output is the
+                // client-side kB wrapping key and must never reach
+                // request.payload, which lib/sentry.js attaches to events.
+                clientExtensionResults: isA
+                  .object({
+                    prf: isA
+                      .object({ enabled: isA.boolean().optional() })
+                      .optional(),
+                  })
+                  .optional(),
               })
-              .unknown(true)
               .required(),
             challenge: base64urlChallenge().required(),
           }),
@@ -1049,18 +1129,17 @@ export const passkeyRoutes = (
       path: '/passkey/authentication/start',
       options: {
         ...PASSKEYS_API_DOCS.PASSKEY_AUTHENTICATION_START_POST,
+        ...(enableCredentials && {
+          cors: {
+            credentials: true,
+          },
+        }),
         pre: [{ method: authenticationEnabledCheck }],
         auth: false,
         validate: {
           payload: isA.object({
             // Hint for the keys-required PRF scope; omitted = not keys-required.
             keysRequired: isA.boolean().optional(),
-            // The action this sign-in should also authorize. Committed to the
-            // challenge here, so /finish cannot be asked for a different one.
-            scope: isA
-              .string()
-              .valid(...config.mfa.actions)
-              .optional(),
           }),
         },
         response: {
@@ -1090,6 +1169,11 @@ export const passkeyRoutes = (
       path: '/passkey/authentication/finish',
       options: {
         ...PASSKEYS_API_DOCS.PASSKEY_AUTHENTICATION_FINISH_POST,
+        ...(enableCredentials && {
+          cors: {
+            credentials: true,
+          },
+        }),
         pre: [{ method: authenticationEnabledCheck }],
         auth: false,
         validate: {
@@ -1112,8 +1196,8 @@ export const passkeyRoutes = (
             sessionToken: isA.string().required(),
             verified: isA.boolean().required(),
             hasPassword: isA.boolean().required(),
-            // Present only when /start requested a scope.
-            mfaToken: isA.string().optional(),
+            // Opens the wrap routes for the credential that signed.
+            mfaToken: isA.string().required(),
           }),
         },
       },
@@ -1134,12 +1218,6 @@ export const passkeyRoutes = (
         },
         validate: {
           payload: isA.object({
-            // The action this step-up authorizes. Committed to the challenge
-            // here, so /finish cannot be asked for a different one.
-            scope: isA
-              .string()
-              .valid(...config.mfa.actions)
-              .required(),
             // Pins the ceremony to one passkey. Omitted, any of the account's
             // passkeys may answer.
             credentialId: base64urlCredentialId().optional(),
@@ -1227,3 +1305,70 @@ export const passkeyRoutes = (
 };
 
 export default passkeyRoutes;
+
+/**
+ * Plans how a passkey sign-in reaches login.complete, which emitMetricsEvent
+ * records when the emitted event matches the flow's signal. `step` is the
+ * request that emits it:
+ *
+ * - oauth_token: /oauth/token emits the stashed account.signed (desktop Sync).
+ * - oauth_authorization: /oauth/authorization emits the stashed account.login
+ *   once the client sends keys (keys-required mobile Sync).
+ * - reauth: the password step at /session/reauth sets its own signal and
+ *   records the login.
+ * - finish: passkey finish sets account.login and emits it.
+ *
+ * `emitLogin` and `recordLogin` say whether passkey finish emits the
+ * account.login metric and records its security event. For oauth_token that
+ * metric doesn't match the stashed signal, so it doesn't complete the flow.
+ */
+export function passkeySigninCompletion(
+  service: string | undefined,
+  keysRequired: boolean,
+  metricsContext: { clientId?: string } | undefined
+): {
+  platform: 'mobile' | 'other';
+  stashedSignal?: 'account.signed' | 'account.login';
+  step: 'oauth_token' | 'oauth_authorization' | 'reauth' | 'finish';
+  emitLogin: boolean;
+  recordLogin: boolean;
+} {
+  // Desktop v3 sends no client id, so it counts as desktop.
+  const platform = MOBILE_OAUTH_NATIVE_CLIENT_IDS.has(
+    metricsContext?.clientId?.toLowerCase() ?? ''
+  )
+    ? 'mobile'
+    : 'other';
+  // Without a metrics context nothing is stashed, so Sync falls back to the
+  // non-Sync path and reauth records the login.
+  const isSync = service === 'sync' && !!metricsContext;
+
+  if (isSync && platform === 'other') {
+    return {
+      platform,
+      stashedSignal: 'account.signed',
+      step: 'oauth_token',
+      emitLogin: true,
+      recordLogin: true,
+    };
+  }
+  if (isSync && keysRequired) {
+    // Mobile's token request has no session token to restore the stash from.
+    return {
+      platform,
+      stashedSignal: 'account.login',
+      step: 'oauth_authorization',
+      emitLogin: false,
+      recordLogin: true,
+    };
+  }
+  if (keysRequired) {
+    return {
+      platform,
+      step: 'reauth',
+      emitLogin: false,
+      recordLogin: false,
+    };
+  }
+  return { platform, step: 'finish', emitLogin: true, recordLogin: true };
+}

@@ -96,7 +96,10 @@ beforeEach(() => {
   mockCreateWrapEnvelope.mockImplementation(realCrypto().createWrapEnvelope);
   mockOpenWrapEnvelope.mockImplementation(realCrypto().openWrapEnvelope);
   beginVerificationMock.mockResolvedValue({ challenge: 'chal' });
-  mockGetCredential.mockResolvedValue({ id: MOCK_CREDENTIAL_ID });
+  mockGetCredential.mockResolvedValue({
+    id: MOCK_CREDENTIAL_ID,
+    clientExtensionResults: {},
+  });
   completeVerificationMock.mockResolvedValue({ mfaToken: FRESH_JWT });
 });
 
@@ -195,18 +198,37 @@ describe('createPasskeyWrap', () => {
 
       expect(outcome).toEqual({ ok: true, created: true });
       expect(beginVerificationMock).toHaveBeenCalledWith(MOCK_SESSION_TOKEN, {
-        scope: 'passkey',
         credentialId: MOCK_CREDENTIAL_ID,
       });
       expect(completeVerificationMock).toHaveBeenCalledWith(
         MOCK_SESSION_TOKEN,
-        { id: MOCK_CREDENTIAL_ID },
+        { id: MOCK_CREDENTIAL_ID, clientExtensionResults: {} },
         'chal'
       );
       const [first, second] = createPasskeyWrapApiMock.mock.calls;
       expect(first[0]).toBe(MOCK_JWT);
       expect(second[0]).toBe(FRESH_JWT);
       expect(second[2]).toBe(first[2]);
+    });
+
+    it('sends the step-up assertion without its PRF results', async () => {
+      createPasskeyWrapApiMock
+        .mockRejectedValueOnce(expired())
+        .mockResolvedValueOnce({ created: true });
+      mockGetCredential.mockResolvedValue({
+        id: MOCK_CREDENTIAL_ID,
+        clientExtensionResults: {
+          prf: { results: { first: new ArrayBuffer(32) } },
+        },
+      });
+
+      await createPasskeyWrap(authClient(), args());
+
+      expect(completeVerificationMock).toHaveBeenCalledWith(
+        MOCK_SESSION_TOKEN,
+        { id: MOCK_CREDENTIAL_ID, clientExtensionResults: {} },
+        'chal'
+      );
     });
 
     it('retries once only', async () => {
@@ -268,6 +290,16 @@ describe('createPasskeyWrap', () => {
         ok: false,
         error: AuthUiErrors.UNEXPECTED_ERROR,
       });
+    });
+
+    it('does not step up when the session needs a password reauth', async () => {
+      const err = serverError(ERRNO.PASSWORD_REAUTH_REQUIRED);
+      createPasskeyWrapApiMock.mockRejectedValue(err);
+
+      const outcome = await createPasskeyWrap(authClient(), args());
+
+      expect(outcome).toEqual({ ok: false, error: err });
+      expect(beginVerificationMock).not.toHaveBeenCalled();
     });
 
     it('does not step up without a session token', async () => {

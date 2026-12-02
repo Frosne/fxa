@@ -4,16 +4,31 @@
 
 import React, { useState } from 'react';
 
-import { ReactComponent as WarnIcon } from './icon-warn.svg';
-import { ReactComponent as IconNonSyncDevice } from './icon-non-sync-device.svg';
+import { ReactComponent as WarnIconLegacy } from './icon-warn.svg';
+import { ReactComponent as IconNonSyncDeviceLegacy } from './icon-non-sync-device.svg';
+import { ReactComponent as IconNonSyncDeviceCurrent } from './icon-non-sync-device-current.svg';
 import { ReactComponent as IconSyncDevice } from './icon-sync-device.svg';
-import { ReactComponent as Chevron } from './chevron.svg';
+import { ReactComponent as ChevronLegacy } from './chevron.svg';
 
 import { FtlMsg } from 'fxa-react/lib/utils';
 import { useFtlMsgResolver } from '../../models';
 import { Link } from 'react-router';
 import { CompleteResetPasswordLocationState } from '../../pages/ResetPassword/CompleteResetPassword/interfaces';
 import GleanMetrics from '../../lib/glean';
+import { ReactComponent as WarningFill } from '../Icons/nova/warning-fill.min.svg';
+import { ReactComponent as ChevronDown } from '../Icons/nova/chevron-down.min.svg';
+import { ReactComponent as Passkey } from '../Icons/nova/passkey.min.svg';
+import { withNova } from '../../lib/nova';
+
+const WarnIcon = withNova(WarnIconLegacy, WarningFill);
+// The legacy glyph's slash is hard-coded dark; the Nova copy uses currentColor.
+const IconNonSyncDevice = withNova(
+  IconNonSyncDeviceLegacy,
+  IconNonSyncDeviceCurrent
+);
+// acorn-icons has no key glyph; the recovery-key row uses passkey under Nova.
+const IconRecoveryKey = withNova(IconSyncDevice, Passkey);
+const Chevron = withNova(ChevronLegacy, ChevronDown);
 
 const ResetPasswordWarning = ({
   locationState,
@@ -32,7 +47,7 @@ const ResetPasswordWarning = ({
 
   return (
     <details
-      className="p-4 bg-orange-50 rounded-lg text-sm text-start border border-transparent"
+      className="p-4 bg-warning rounded-lg text-sm text-start border border-transparent nova:relative nova:overflow-hidden nova:p-3 nova:ps-14 nova:rounded-xl nova:border-deemphasized nova:bg-box nova:before:absolute nova:before:inset-y-0 nova:before:start-0 nova:before:w-10 nova:before:bg-warning"
       data-testid="warning-message-container"
       open={defaultOpenState}
       onToggle={(e) =>
@@ -43,7 +58,7 @@ const ResetPasswordWarning = ({
       <summary className="flex items-center cursor-pointer list-none [&::-webkit-details-marker]:hidden rounded-sm focus-visible-default outline-offset-2">
         <WarnIcon
           role="img"
-          className="me-4"
+          className="me-4 nova:absolute nova:top-3.5 nova:start-3 nova:text-icon-warning"
           aria-label={ftlMsgResolver.getMsg(
             'password-reset-warning-icon',
             'Warning'
@@ -73,7 +88,7 @@ const ResetPasswordWarning = ({
       <div className="flex flex-col pt-4 pb-2 gap-4 text-xs leading-snug">
         {locationState.recoveryKeyExists !== false && (
           <div className="flex">
-            <IconSyncDevice
+            <IconRecoveryKey
               role="img"
               className="me-4 mt-[2px]"
               aria-hidden={true}
@@ -110,7 +125,7 @@ const ResetPasswordWarning = ({
               </p>
             </FtlMsg>
             <FtlMsg id="password-reset-warning-signed-in-device-description">
-              <p className="text-grey-500 dark:text-grey-200">
+              <p className="text-grey-500 dark:text-grey-200 nova:text-deemphasized">
                 Your browser data may be available. Reset your password, then
                 sign in on that device to restore and sync your data.
               </p>
@@ -118,7 +133,7 @@ const ResetPasswordWarning = ({
             <div>
               <FtlMsg id="password-reset-warning-restore-data-link">
                 <a
-                  href="https://support.mozilla.org/en-US/kb/how-change-or-reset-your-mozilla-account-password"
+                  href="https://support.mozilla.org/kb/how-change-or-reset-your-mozilla-account-password"
                   className="link-blue"
                   data-glean-id="password_reset_warning_restore_data_link"
                 >
@@ -141,7 +156,7 @@ const ResetPasswordWarning = ({
               </p>
             </FtlMsg>
             <FtlMsg id="password-reset-warning-new-device-description">
-              <p className="text-grey-500 dark:text-grey-200">
+              <p className="text-grey-500 dark:text-grey-200 nova:text-deemphasized">
                 After you reset your password, encrypted browser data on Firefox
                 servers won’t be available on this device.
               </p>

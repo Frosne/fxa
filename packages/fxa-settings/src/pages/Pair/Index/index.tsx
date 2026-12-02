@@ -9,13 +9,13 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { isPairGleanReason } from 'fxa-shared/metrics/glean/pair-reasons';
+import { isPairGleanReason } from '../../../lib/glean/pair-reasons';
 import { Link, useLocation } from 'react-router';
 import { UseFxAStatusResult, useNavigateWithQuery } from '../../../lib/hooks';
 import { FtlMsg } from 'fxa-react/lib/utils';
 import { usePageViewEvent } from '../../../lib/metrics';
-import { useFtlMsgResolver } from '../../../models';
-import { useCmsInfoState, useConfig } from '../../../models/hooks';
+import { useAuthClient, useFtlMsgResolver } from '../../../models';
+import { useCmsInfoState, useConfig, useSession } from '../../../models/hooks';
 import { RelierCmsInfo } from '../../../models/integrations';
 import AppLayout from '../../../components/AppLayout';
 import LoadingSpinner from 'fxa-react/components/LoadingSpinner';
@@ -27,7 +27,9 @@ import ButtonBack from '../../../components/ButtonBack';
 import { Constants } from '../../../lib/constants';
 import firefox, {
   buildSyncOAuthSearch,
+  canPairFromBrowser,
   FirefoxCommand,
+  SignedInUser,
 } from '../../../lib/channels/firefox';
 import { hardNavigate } from 'fxa-react/lib/utils';
 import QRCode from '../../../components/QRCode';
@@ -37,21 +39,38 @@ import mobileDownloadIcon from './mobile-download.svg';
 import {
   buildPairingDownloadUrl,
   detectDevice,
+  detectV2PairingType,
   Devices,
+  isIosSafari,
   isSendTabEntrypoint,
 } from '../../../lib/utilities';
-import { buildPairUrl, parsePairingHash } from '../../../lib/pairing/pair-url';
+import {
+  buildConnectHintUrl,
+  buildPairUrl,
+  parsePairingHash,
+} from '../../../lib/pairing/pair-url';
+import { getPairingChannelHashParams } from '../../../lib/pairing-channel-params';
+import { isChannelComplete } from '../../../models/integrations/pairing-supplicant-integration';
+import {
+  getFirefoxMajorVersion,
+  isPairingV2Enabled,
+  isPairingV2RolledOut,
+} from '../../../lib/pairing/v2-gate';
+import { goToScanQr } from '../../../lib/pairing/scan-qr-redirect';
 import {
   getAttemptStorage,
   HandoffPlan,
   planPairingHandoff,
 } from '../../../lib/pairing/handoff';
 import {
+  PAIR_DIRECT_ENTRYPOINT,
   PAIR_FLOW_ENTRYPOINT,
   pickPairingAttribution,
   pickPairingAttributionFromData,
   stashPairingAttribution,
 } from '../../../lib/pairing-attribution';
+import { getPairingAccount } from '../../../lib/pairing/pairing-account';
+import { pairingRequiresTotp } from '../../../lib/pairing/totp-gate';
 import type { PairOrigin } from '../../Signin/utils';
 import type { SigninLocationState } from '../../Signin/interfaces';
 import type { Integration } from '../../../models';
@@ -103,6 +122,11 @@ type PairProps = {
 };
 export const viewName = 'pair';
 
+// A supplicant that already holds an account has nothing to pair; the Sync
+// key is irrelevant there, unlike `canPairFromBrowser` for the authority.
+const isVerifiedUser = (user?: SignedInUser) =>
+  !!(user?.sessionToken && user.verified);
+
 const Pair = ({
   error,
   cmsInfo: cmsInfoProp,
@@ -117,6 +141,8 @@ const Pair = ({
     'QR code'
   );
   const config = useConfig();
+  const authClient = useAuthClient();
+  const session = useSession();
   const navigateWithQuery = useNavigateWithQuery();
   const location = useLocation();
 
@@ -148,7 +174,9 @@ const Pair = ({
     return {
       ...picked,
       entrypoint:
-        picked.entrypoint || fromUrl.entrypoint || PAIR_FLOW_ENTRYPOINT,
+        picked.entrypoint ||
+        fromUrl.entrypoint ||
+        (location.search ? PAIR_FLOW_ENTRYPOINT : PAIR_DIRECT_ENTRYPOINT),
     };
   }, [integration, location.search]);
 
@@ -159,15 +187,24 @@ const Pair = ({
     }
   }, [currentView]);
 
-  // A scanned QR lands here with the channel in the hash. `location.hash` is
-  // known at mount, so this is settled before the bootstrap effect below runs.
+  // A scanned QR lands here with the channel in the hash, which startup lifts
+  // out of the URL before render — see lib/pairing-channel-params. The capture
+  // is fixed by then, so this is settled before the bootstrap effect below runs.
   const pairingChannelInfo = useMemo(
-    () => parsePairingHash(location.hash),
-    [location.hash]
+    () => parsePairingHash(getPairingChannelHashParams()?.toString()),
+    []
   );
 
-  const device = deviceProp ?? detectDevice();
+  const uaDevice = deviceProp ?? detectDevice();
+  // Firefox for Android with "Desktop site" on sends a desktop user agent; its
+  // fxa_status answer is what says it is a phone.
+  const isDesktopModePhone =
+    uaDevice === Devices.FIREFOX_DESKTOP &&
+    detectV2PairingType(fxaStatusResult.fxaStatus) === 'mobile';
+  const device = isDesktopModePhone ? Devices.FIREFOX_ANDROID : uaDevice;
   const isFirefoxDesktop = device === Devices.FIREFOX_DESKTOP;
+  const isFirefoxMobile =
+    device === Devices.FIREFOX_IOS || device === Devices.FIREFOX_ANDROID;
 
   // A phone that scanned the QR with its system camera opens this page in
   // whatever browser it defaults to, which is might not be Firefox.
@@ -175,9 +212,9 @@ const Pair = ({
   // carry the flow, so we will hand the pairing URL to the Firefox app instead,
   // falling back to the app store when it is not installed.
   //
-  // iOS gets a plan only where the deployment says Firefox iOS can act on one.
-  // Without one the flow falls through to /pair/unsupported below, which is
-  // where the hand-off would have led anyway.
+  // Until the deployment has rolled pairing v2 out to Firefox iOS, the app
+  // cannot act on the pair URL, so an iOS plan opens the connect hint page
+  // instead — it tells a user who has Firefox to scan again from inside it.
   //
   // Read-only, so it is safe to evaluate during render; the auto-attempt token
   // is only spent by the download screen this routes to.
@@ -186,11 +223,13 @@ const Pair = ({
       return planPairingHandoff({
         device,
         targetUrl: buildPairUrl(pairingChannelInfo),
+        hintUrl: buildConnectHintUrl(),
         storeLinks: config.mobileStoreLinks,
         storage: getAttemptStorage(),
         build: config.pairing.browserBuild,
         iosScheme: config.pairing.iosUrlScheme,
-        iosHandoff: config.pairing.iosHandoff,
+        iosHandoff: isPairingV2RolledOut(config.pairing, 'ios'),
+        isSafari: isIosSafari(),
       });
     }
 
@@ -198,21 +237,62 @@ const Pair = ({
     return { kind: 'none' };
   }, [pairingChannelInfo, fxaStatusResult.fxaStatusState, device, config]);
 
+  // Router state is the primary channel, but flows that stop at an interstitial
+  // (/signup_confirmed_sync, /inline_recovery_key_setup) reach here through a
+  // hard navigation that carries the query param instead, and a reload drops
+  // router state entirely. Both are validated: `location.state` is untyped at
+  // runtime, and the param is user-controllable.
+  const pairReason = useMemo(() => {
+    const fromState = (location.state as { pairReason?: unknown } | null)
+      ?.pairReason;
+    if (isPairGleanReason(fromState)) {
+      return fromState;
+    }
+    const fromQuery = new URLSearchParams(location.search).get('pairReason');
+    return isPairGleanReason(fromQuery) ? fromQuery : undefined;
+  }, [location.state, location.search]);
+
   // The bootstrap ends in a hard navigation that nothing can undo, so it starts
   // at most once per mount. `abortBootstrapRef` stands an in-flight run down on
   // unmount, and when a later pass of the effect below routes somewhere else.
   const bootstrapStartedRef = useRef(false);
   const abortBootstrapRef = useRef(false);
+  // Read when the bootstrap settles; a late fxa_status answer can change it.
+  const pairingV2Ref = useRef(false);
+  // fxa_status can answer before Firefox names the user; the retry below finds it.
+  const bootstrapUserRef = useRef<SignedInUser | undefined>(undefined);
+  const fxaStatusStateRef = useRef(fxaStatusResult.fxaStatusState);
+  fxaStatusStateRef.current = fxaStatusResult.fxaStatusState;
   useEffect(() => {
     return () => {
       abortBootstrapRef.current = true;
     };
   }, []);
 
+  // Set by getSyncNavigate when a completed Sync sign-in lands here; drives
+  // the banner variant, and tells the bootstrap not to send the user back.
+  const { origin: pairOrigin } = (location.state ?? {}) as Pick<
+    SigninLocationState,
+    'origin'
+  >;
+
   useEffect(() => {
     // Lowered again below, after the last branch that routes elsewhere, so
     // such a branch leaves an in-flight bootstrap standing down.
     abortBootstrapRef.current = true;
+
+    // A finished channel means this is a reload of the supplicant's URL, which
+    // Firefox for Android does after the OAuth login. The channel server has
+    // consumed the channel by then, so reopening it can only fail, and the
+    // marker alone settles it before fxa_status does.
+    if (pairingChannelInfo && isChannelComplete(pairingChannelInfo.channelId)) {
+      navigateWithQuery(
+        '/pair/supplicant/sync_success',
+        { replace: true },
+        false
+      );
+      return;
+    }
 
     // This is a signal that the initial fxa_status message is still pending.
     // Don't move forwards with other evaluations until we have a definitive
@@ -226,6 +306,19 @@ const Pair = ({
     // !isFirefoxDesktop branch, which would otherwise send every mobile
     // browser to /pair/unsupported.
     if (handoffPlan.kind !== 'none') {
+      const firefoxVersion = getFirefoxMajorVersion(
+        navigator.userAgent,
+        handoffPlan.kind
+      );
+      GleanMetrics.cadFireFox.downloadFirefoxRedirect({
+        event: {
+          reason:
+            firefoxVersion === undefined
+              ? 'not_firefox'
+              : 'firefox_version_too_low',
+          firefox_version: String(firefoxVersion ?? 'unknown'),
+        },
+      });
       navigateWithQuery(
         '/pair/supplicant/download_firefox',
         { state: pairingChannelInfo },
@@ -236,34 +329,33 @@ const Pair = ({
       return;
     }
 
-    // Switch on pairing version 2! Both FxA and Firefox have to signal that it
-    // is enabled, same gate as ConnectAnotherDevice.
-    const pairingVersion =
-      fxaStatusResult.fxaStatus?.capabilities.pairingVersion;
+    // Switch on pairing version 2! Same gate as ConnectAnotherDevice; see
+    // isPairingV2Enabled for what decides it.
+    const pairingV2 = isPairingV2Enabled({
+      pairing: config.pairing,
+      device,
+      userAgent: navigator.userAgent,
+      browserPairingVersion:
+        fxaStatusResult.fxaStatus?.capabilities.pairingVersion,
+    });
 
-    if (
-      config.pairing.version === 2 &&
-      pairingVersion &&
-      pairingVersion === 2 &&
-      pairingChannelInfo?.version === '2'
-    ) {
+    if (pairingV2 && pairingChannelInfo?.version === '2') {
+      // Pairing signs a device in to Sync, so a browser that already holds a
+      // verified account has nothing to pair. Decided here, before the channel
+      // opens, so the user is never shown a Connect card they cannot use.
+      if (isVerifiedUser(fxaStatusResult.fxaStatus?.signedInUser)) {
+        navigateWithQuery(
+          '/pair/supplicant/timeout_and_cancel',
+          { replace: true, state: { reason: 'signed_in' } },
+          false
+        );
+        return;
+      }
       navigateWithQuery(
         '/pair/supplicant/connect_this_device',
         { state: pairingChannelInfo },
         false
       );
-      return;
-    }
-
-    if (
-      isFirefoxDesktop &&
-      config.pairing.version === 2 &&
-      pairingVersion &&
-      pairingVersion === 2
-    ) {
-      // Full reload: `useIntegration` is not keyed on location, so only a
-      // fresh page load rebuilds it as a PairingAuthorityIntegration.
-      hardNavigate('/pair/authority/scan_qr', {}, true);
       return;
     }
 
@@ -274,12 +366,10 @@ const Pair = ({
       return;
     }
 
-    // Switch on pairing version 2! Both FxA and Firefox have to signal that it
-    // is enabled, same gate as ConnectAnotherDevice.
+    // Switch on pairing version 2! Same gate as ConnectAnotherDevice; see
+    // isPairingV2Enabled for what decides it.
     if (
-      config.pairing.version === 2 &&
-      pairingVersion &&
-      pairingVersion === 2 &&
+      pairingV2 &&
       pairingChannelInfo &&
       parseInt(pairingChannelInfo?.version) === 2
     ) {
@@ -293,15 +383,47 @@ const Pair = ({
       return;
     }
 
+    // Firefox that opened a scanned v2 URL but did not take the v2 flow above
+    // — too old, or its platform not rolled out. It can still pair by scanning
+    // the code from inside the app, which is what the hint says. A desktop
+    // user agent counts too: a scanned QR outranks it, so nothing that arrives
+    // with one starts an authority flow below.
+    if ((isFirefoxMobile || isFirefoxDesktop) && pairingChannelInfo) {
+      navigateWithQuery('/pair/supplicant/connect_hint', undefined, false);
+      return;
+    }
+
+    // No QR to act on, so the phone is pointed at the computer it pairs from.
+    if (isDesktopModePhone) {
+      navigateWithQuery('/pair/supplicant/ready_to_scan', { replace: true });
+      return;
+    }
+
+    pairingV2Ref.current = pairingV2;
+    const goToLockFailure = () =>
+      navigateWithQuery('/pair/failure', {
+        replace: true,
+        state: { primaryPasswordLocked: true },
+      });
+    // Firefox cannot read the Sync key to send while it is locked, and a
+    // sign-in would not unlock it.
     if (
       isFirefoxDesktop &&
-      config.pairing.version === 2 &&
-      pairingVersion &&
-      pairingVersion === 2
+      fxaStatusResult.fxaStatus.signedInUser?.primaryPasswordLocked === true
     ) {
-      // Full reload: `useIntegration` is not keyed on location, so only a
-      // fresh page load rebuilds it as a PairingAuthorityIntegration.
-      hardNavigate('/pair/authority/scan_qr', {}, true);
+      goToLockFailure();
+      return;
+    }
+    // The authority channel needs no account, but approving a sign-in does, so
+    // a signed-out desktop takes the sign-in bootstrap below first. The token
+    // is not checked server-side here: the authority has to mint the OAuth
+    // code with it, which fails on a dead session anyway.
+    if (
+      isFirefoxDesktop &&
+      pairingV2 &&
+      canPairFromBrowser(fxaStatusResult.fxaStatus.signedInUser)
+    ) {
+      goToScanQr(pairReason);
       return;
     }
 
@@ -333,14 +455,38 @@ const Pair = ({
         let attempt = 0;
         !abortBootstrapRef.current &&
         attempt < MAX_RETRIES &&
-        (!signedInUser?.sessionToken || !signedInUser?.verified);
+        signedInUser?.primaryPasswordLocked !== true &&
+        !canPairFromBrowser(signedInUser);
         attempt++
       ) {
         signedInUser = await askFirefox();
       }
       if (abortBootstrapRef.current) return;
 
-      if (signedInUser?.sessionToken && signedInUser.verified) {
+      // A later reply can report the lock that the first fxa_status did not.
+      if (signedInUser?.primaryPasswordLocked === true) {
+        goToLockFailure();
+        return;
+      }
+
+      const sessionIsValid =
+        canPairFromBrowser(signedInUser) &&
+        (await session.isValid(signedInUser.sessionToken));
+      if (abortBootstrapRef.current) return;
+
+      if (sessionIsValid) {
+        bootstrapUserRef.current = signedInUser;
+        if (pairingV2Ref.current) {
+          goToScanQr(pairReason);
+        } else {
+          setBootstrapping(false);
+        }
+        return;
+      }
+      // Sign-in just happened and Firefox still reports no key (it could not
+      // store or read it): another sign-in won't change that, and redirecting
+      // would loop. Reveal the page instead.
+      if (pairOrigin && signedInUser?.hasSyncKey === false) {
         setBootstrapping(false);
         return;
       }
@@ -356,14 +502,28 @@ const Pair = ({
         for (const [key, value] of Object.entries(pairingAttribution)) {
           search.set(key, value);
         }
-        hardNavigate(`/?${search}`);
+        // A browser signed in without a usable key goes to set_password, which
+        // creates a password for a passwordless account and sends everyone
+        // else to /signin. A signed-out browser picks its account at /.
+        const target = isVerifiedUser(signedInUser)
+          ? '/post_verify/set_password'
+          : '/';
+        hardNavigate(`${target}?${search}`);
         return;
       }
-      // WebChannel didn't reply; reveal the page so the user isn't stuck.
+      if (fxaStatusStateRef.current === 'unanswered') {
+        // Nothing has reached Firefox, so there is no WebChannel to carry a
+        // Sync sign-in or the choice screen's pair_preferences. Sign-in is the
+        // one page left that can still do something for the user.
+        navigateWithQuery('/');
+        return;
+      }
+      // Firefox answered fxa_status but not oauth_flow_begin, so pair_preferences
+      // still reaches it: reveal the page rather than strand the user.
       setBootstrapping(false);
     })();
-    // `pairingAttribution` is captured at mount on purpose; re-running on a new
-    // attribution value would re-ask the WebChannel.
+    // `pairingAttribution`, `pairOrigin` and `pairReason` are captured at mount
+    // on purpose; re-running on a new value would re-ask the WebChannel.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     pairingChannelInfo,
@@ -372,27 +532,6 @@ const Pair = ({
     handoffPlan,
     navigateWithQuery,
   ]);
-
-  // Banner variant is driven by router state from getSyncNavigate.
-  const { origin: pairOrigin } = (location.state ?? {}) as Pick<
-    SigninLocationState,
-    'origin'
-  >;
-
-  // Router state is the primary channel, but flows that stop at an interstitial
-  // (/signup_confirmed_sync, /inline_recovery_key_setup) reach here through a
-  // hard navigation that carries the query param instead, and a reload drops
-  // router state entirely. Both are validated: `location.state` is untyped at
-  // runtime, and the param is user-controllable.
-  const pairReason = useMemo(() => {
-    const fromState = (location.state as { pairReason?: unknown } | null)
-      ?.pairReason;
-    if (isPairGleanReason(fromState)) {
-      return fromState;
-    }
-    const fromQuery = new URLSearchParams(location.search).get('pairReason');
-    return isPairGleanReason(fromQuery) ? fromQuery : undefined;
-  }, [location.state, location.search]);
 
   // Fire Glean view events only after the bootstrap reveals the page;
   // otherwise users redirected during bootstrap would skew the metric.
@@ -427,6 +566,44 @@ const Pair = ({
     firefox.send(FirefoxCommand.PairPreferences, {});
   }, [pairingAttribution]);
 
+  const signedInUser = fxaStatusResult.fxaStatus?.signedInUser;
+  // Ask for the TOTP code before Firefox opens the channel; Pair/AuthAllow
+  // keeps the same check for pairings started from about:preferences.
+  const startPairing = useCallback(async () => {
+    const { sessionToken, totpVerifiedAt } = getPairingAccount(
+      signedInUser ?? bootstrapUserRef.current
+    );
+    if (
+      await pairingRequiresTotp(authClient, sessionToken, {
+        verifiedAt: totpVerifiedAt,
+        maxAgeMs: config.pairing.totpMaxAgeMinutes * 60 * 1000,
+      })
+    ) {
+      navigateWithQuery('/pair/auth/totp', { state: { returnToPair: true } });
+      return;
+    }
+    openPairPreferences();
+  }, [
+    authClient,
+    config,
+    signedInUser,
+    navigateWithQuery,
+    openPairPreferences,
+  ]);
+
+  // Back from /pair/auth/totp with a good code: resume the pairing the user
+  // already started. AuthAllow checks the code again before approval.
+  const totpComplete = !!(location.state as { totpComplete?: unknown } | null)
+    ?.totpComplete;
+  const resumedPairingRef = useRef(false);
+  useEffect(() => {
+    if (bootstrapping || !totpComplete || resumedPairingRef.current) return;
+    resumedPairingRef.current = true;
+    // Drop the router state so Back or a reload does not start pairing again.
+    navigateWithQuery('/pair', { replace: true });
+    openPairPreferences();
+  }, [bootstrapping, totpComplete, navigateWithQuery, openPairPreferences]);
+
   const handleRadioChange = useCallback((value: MobileChoice) => {
     setSelectedRadio(value);
     GleanMetrics.cadFireFox.choiceEngage({
@@ -446,8 +623,8 @@ const Pair = ({
       setCurrentView('download');
       return;
     }
-    openPairPreferences();
-  }, [selectedRadio, openPairPreferences]);
+    startPairing();
+  }, [selectedRadio, startPairing]);
 
   const handleBackButton = useCallback(() => {
     setCurrentView('choice');
@@ -458,21 +635,25 @@ const Pair = ({
 
   const handleSyncDeviceSubmit = useCallback(() => {
     GleanMetrics.cadFireFox.syncDeviceSubmit();
-    openPairPreferences();
-  }, [openPairPreferences]);
+    startPairing();
+  }, [startPairing]);
 
   if (bootstrapping || fxaStatusResult.fxaStatusState === 'pending') {
     return <LoadingSpinner fullScreen />;
   }
 
   if (currentView === 'download') {
+    const localizedDownloadPageTitle = ftlMsgResolver.getMsg(
+      'pair-download-page-title',
+      'Download Firefox for mobile'
+    );
     return (
-      <AppLayout cmsInfo={cmsInfo}>
+      <AppLayout cmsInfo={cmsInfo} title={localizedDownloadPageTitle}>
         <header className="relative flex items-center">
           <ButtonBack onClick={handleBackButton} />
           <h1
             id="cad-header"
-            className="text-grey-400 mb-0 tablet:mb-5 text-base inline-block align-top tablet:mt-0"
+            className="text-grey-400 nova:text-deemphasized mb-0 tablet:mb-5 text-base inline-block align-top tablet:mt-0"
           >
             <FtlMsg id="pair-cad-header-v2">Connect another device</FtlMsg>
           </h1>
@@ -564,8 +745,15 @@ const Pair = ({
     );
   }
 
+  const localizedChoicePageTitle = isSendTab
+    ? ftlMsgResolver.getMsg(
+        'pair-choice-send-tab-page-title',
+        'Send tabs to another device'
+      )
+    : ftlMsgResolver.getMsg('pair-choice-page-title', 'Connect another device');
+
   return (
-    <AppLayout cmsInfo={cmsInfo}>
+    <AppLayout cmsInfo={cmsInfo} title={localizedChoicePageTitle}>
       {bannerCopy && (
         <Banner
           type="success"
@@ -592,7 +780,7 @@ const Pair = ({
         </FtlMsg>
       ) : (
         <div id="cad-header">
-          <h1 className="mb-5 text-grey-400 text-base">
+          <h1 className="mb-5 text-grey-400 nova:text-deemphasized text-base">
             <FtlMsg id="pair-cad-header-v2">Connect another device</FtlMsg>
           </h1>
           <FtlMsg id="pair-choice-subheader">
@@ -639,7 +827,7 @@ const Pair = ({
               <label className="input-radio-label" htmlFor="has-mobile">
                 <div className="pe-3">
                   <FtlMsg id="pair-choice-has-mobile-title">
-                    <strong className="block mb-2 text-base">
+                    <strong className="block mb-2 text-base font-heading">
                       I already have Firefox for mobile
                     </strong>
                   </FtlMsg>
@@ -672,7 +860,7 @@ const Pair = ({
               <label className="input-radio-label" htmlFor="needs-mobile">
                 <div className="pe-3">
                   <FtlMsg id="pair-choice-needs-mobile-title">
-                    <strong className="block mb-2 text-base">
+                    <strong className="block mb-2 text-base font-heading">
                       I don’t have Firefox for mobile
                     </strong>
                   </FtlMsg>

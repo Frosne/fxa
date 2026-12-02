@@ -6,9 +6,9 @@ const crypto = require('crypto');
 
 const buf = (v: any) => (Buffer.isBuffer(v) ? v : Buffer.from(v, 'hex'));
 const hex = (v: any) => (Buffer.isBuffer(v) ? v.toString('hex') : v);
-const ScopeSet = require('fxa-shared').oauth.scopes;
+const ScopeSet = require('@fxa/accounts/oauth').scopeSetHelpers;
 
-const encrypt = require('fxa-shared/auth/encrypt');
+const encrypt = require('@fxa/shared/crypto');
 const db = require('../../lib/oauth/db');
 
 const { config } = require('../../config');
@@ -387,9 +387,7 @@ describe('db', () => {
         const email = 'email' + randomString(10) + '@mozilla.com';
         await db.activateDeveloper(email);
         await expect(db.activateDeveloper(email)).rejects.toThrow(
-          expect.objectContaining({
-            message: expect.stringContaining('ER_DUP_ENTRY'),
-          })
+          expect.objectContaining({ code: 'ER_DUP_ENTRY' })
         );
       });
 

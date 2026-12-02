@@ -3,6 +3,9 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { Container } from 'typedi';
+import { createMock } from '@golevelup/ts-jest';
+import type { LoggerService } from '@nestjs/common';
+import type { StatsD } from '@fxa/shared/metrics/statsd';
 import Redis from 'ioredis';
 import { setupAccountDatabase } from '@fxa/shared/db/mysql/account';
 import {
@@ -17,7 +20,7 @@ import {
   VirtualCredential,
 } from '@fxa/accounts/passkey/testing';
 import { ERRNO } from '@fxa/accounts/errors';
-import { uuidTransformer } from 'fxa-shared/db/transformers';
+import { uuidTransformer } from '@fxa/shared/db/mysql/legacy/transformers';
 import Config from '../../config';
 
 import {
@@ -30,7 +33,7 @@ const Client = require('../client')();
 const password = 'pssssst';
 
 let server: TestServerInstance;
-let redis: Redis.Redis | undefined;
+let redis: Redis | undefined;
 let db: Awaited<ReturnType<typeof setupAccountDatabase>> | undefined;
 let passkeyManager: PasskeyManager;
 let passkeyRpId: string;
@@ -52,13 +55,8 @@ const envelope = (fill = 0x11) => ({
 
 beforeAll(async () => {
   redis = new Redis({ host: 'localhost' });
-  const mockStatsD = { increment: jest.fn() };
-  const mockLog = {
-    error: jest.fn(),
-    warn: jest.fn(),
-    debug: jest.fn(),
-    log: jest.fn(),
-  };
+  const mockStatsD = createMock<StatsD>();
+  const mockLog = createMock<LoggerService>();
   const config = Config.getProperties();
   db = await setupAccountDatabase(config.database.mysql.auth);
 
@@ -66,17 +64,12 @@ beforeAll(async () => {
   passkeyRpId = passkeyConfig.rpId;
   passkeyOrigin = passkeyConfig.allowedOrigins[0];
 
-  passkeyManager = new PasskeyManager(
-    db,
-    passkeyConfig,
-    mockStatsD as any,
-    mockLog as any
-  );
+  passkeyManager = new PasskeyManager(db, passkeyConfig, mockStatsD, mockLog);
   const challengeManager = new PasskeyChallengeManager(
     redis,
     passkeyConfig,
-    mockLog as any,
-    mockStatsD as any
+    mockLog,
+    mockStatsD
   );
   Container.set(
     PasskeyService,
@@ -84,8 +77,8 @@ beforeAll(async () => {
       passkeyManager,
       challengeManager,
       passkeyConfig,
-      mockStatsD as any,
-      mockLog as any
+      mockStatsD,
+      mockLog
     )
   );
 
@@ -160,29 +153,39 @@ describe('#integration - remote passkey wrap storage', () => {
   }
 
   /**
-   * Signs in with the passkey, asking for the passkey scope, and returns the
-   * token that mints.
+   * Signs in with the passkey and returns the `mfa:passkey:wraps` token that
+   * mints. The `scope` sent here is hostile on purpose: the server must
+   * ignore it. The session verifies the password first unless `reauth` is
+   * false, since a wrap write refuses a session that has not.
    */
   async function mintWrapToken(
-    assertWith: VirtualCredential = credential
+    assertWith: VirtualCredential = credential,
+    { reauth = true } = {}
   ): Promise<string> {
     const { challenge } = await client.api.doRequest(
       'POST',
       `${client.api.baseURL}/passkey/authentication/start`,
       null,
-      { keysRequired: true, scope: 'passkey' }
+      { keysRequired: true, scope: 'email' }
     );
     const response = VirtualAuthenticator.createAssertionResponse(assertWith, {
       challenge,
       origin: passkeyOrigin,
       rpId: passkeyRpId,
     });
-    const { mfaToken } = await client.api.doRequest(
+    const { mfaToken, sessionToken } = await client.api.doRequest(
       'POST',
       `${client.api.baseURL}/passkey/authentication/finish`,
       null,
       { response, challenge, keysRequired: true }
     );
+    if (reauth) {
+      await client.api.sessionReauth(
+        sessionToken,
+        client.email,
+        client.authPWVersion2 || client.authPW
+      );
+    }
     return mfaToken;
   }
 
@@ -198,6 +201,15 @@ describe('#integration - remote passkey wrap storage', () => {
 
   async function storeCurrentWrap(overrides: Record<string, unknown> = {}) {
     return storeWrap({ credentialId, ...envelope(), ...overrides });
+  }
+
+  /** Moves the account's `keysChangedAt` past every stored wrap. */
+  async function rotateKeys() {
+    await db
+      ?.updateTable('accounts')
+      .set({ keysChangedAt: Date.now() + 60_000 })
+      .where('uid', '=', uuidTransformer.to(client.uid))
+      .execute();
   }
 
   beforeEach(async () => {
@@ -225,7 +237,7 @@ describe('#integration - remote passkey wrap storage', () => {
     );
 
     const events = await client.securityEvents();
-    expect(events.map((e: any) => e.name)).toContain(
+    expect(events.map((e: { name: string }) => e.name)).toContain(
       'account.passkey.wrap_created'
     );
   });
@@ -238,7 +250,9 @@ describe('#integration - remote passkey wrap storage', () => {
     expect(repeat).toEqual({ created: false });
     const events = await client.securityEvents();
     expect(
-      events.filter((e: any) => e.name === 'account.passkey.wrap_created')
+      events.filter(
+        (e: { name: string }) => e.name === 'account.passkey.wrap_created'
+      )
     ).toHaveLength(1);
   });
 
@@ -257,6 +271,36 @@ describe('#integration - remote passkey wrap storage', () => {
     expect(stored?.hpkeSealedKb).toEqual(
       Buffer.alloc(V1_WIDTHS.hpkeSealedKb, 0x11)
     );
+  });
+
+  it('replaces a wrap that predates the current kB, recording it as invalidated', async () => {
+    await storeCurrentWrap();
+    await rotateKeys();
+
+    const result = await storeCurrentWrap(envelope(0x99));
+
+    expect(result).toEqual({ created: true });
+    const names = (await client.securityEvents()).map((e: any) => e.name);
+    expect(
+      names.filter((n: string) => n === 'account.passkey.wrap_invalidated')
+    ).toHaveLength(1);
+    expect(
+      names.filter((n: string) => n === 'account.passkey.wrap_created')
+    ).toHaveLength(2);
+  });
+
+  it('records wrap_invalidated when a password reset replaces kB', async () => {
+    await storeCurrentWrap();
+
+    await client.forgotPassword();
+    const otp = await server.mailbox.waitForCode(client.email);
+    const { code } = await client.verifyPasswordForgotOtp(otp);
+    await client.verifyPasswordResetCode(code);
+    await client.resetPassword('new password');
+
+    const names = (await client.securityEvents()).map((e: any) => e.name);
+    expect(names).toContain('account.passkey.wrap_invalidated');
+    expect(names).toContain('account.reset');
   });
 
   it('rejects a malformed envelope at the route boundary', async () => {
@@ -294,6 +338,17 @@ describe('#integration - remote passkey wrap storage', () => {
     ).rejects.toMatchObject({ code: 401 });
   });
 
+  it('refuses a token whose session has not verified the password', async () => {
+    const token = await mintWrapToken(credential, { reauth: false });
+
+    await expect(
+      storeWrap({ credentialId, ...envelope() }, token)
+    ).rejects.toMatchObject({
+      code: 401,
+      errno: ERRNO.PASSWORD_REAUTH_REQUIRED,
+    });
+  });
+
   describe('GET /passkey/wraps/{credentialId}', () => {
     /** GETs a wrap with a freshly minted token. */
     async function fetchWrap(id = credentialId, token?: string) {
@@ -302,15 +357,6 @@ describe('#integration - remote passkey wrap storage', () => {
         `${client.api.baseURL}/passkey/wraps/${id}`,
         token ?? (await mintWrapToken())
       );
-    }
-
-    /** Moves the account's `keysChangedAt` past every stored wrap. */
-    async function rotateKeys() {
-      await db
-        ?.updateTable('accounts')
-        .set({ keysChangedAt: Date.now() + 60_000 })
-        .where('uid', '=', uuidTransformer.to(client.uid))
-        .execute();
     }
 
     it('returns the stored envelope and records a security event', async () => {
@@ -322,7 +368,7 @@ describe('#integration - remote passkey wrap storage', () => {
       expect(result.createdAt).toEqual(expect.any(Number));
 
       const events = await client.securityEvents();
-      expect(events.map((e: any) => e.name)).toContain(
+      expect(events.map((e: { name: string }) => e.name)).toContain(
         'account.passkey.wrap_retrieved'
       );
     });
@@ -334,7 +380,7 @@ describe('#integration - remote passkey wrap storage', () => {
       });
 
       const events = await client.securityEvents();
-      expect(events.map((e: any) => e.name)).toContain(
+      expect(events.map((e: { name: string }) => e.name)).toContain(
         'account.passkey.wrap_retrieval_failure'
       );
     });
@@ -396,7 +442,7 @@ describe('#integration - remote passkey wrap storage', () => {
       expect(result).toEqual({ deleted: true });
 
       const events = await client.securityEvents();
-      expect(events.map((e: any) => e.name)).toContain(
+      expect(events.map((e: { name: string }) => e.name)).toContain(
         'account.passkey.wrap_deleted'
       );
     });
@@ -426,7 +472,7 @@ describe('#integration - remote passkey wrap storage', () => {
       });
 
       const events = await client.securityEvents();
-      expect(events.map((e: any) => e.name)).toContain(
+      expect(events.map((e: { name: string }) => e.name)).toContain(
         'account.passkey.wrap_deletion_failure'
       );
     });

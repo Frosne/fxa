@@ -4,32 +4,19 @@
 
 'use strict';
 
-const {
-  getServerReactRouteGroups,
-} = require('./routes/react-app/route-groups-server');
-
-module.exports = function (config, i18n, statsd, glean) {
+module.exports = function (config, statsd, glean) {
   const redirectVersionedToUnversioned = require('./routes/redirect-versioned-to-unversioned');
-  const reactRouteGroups = getServerReactRouteGroups(
-    config.get('showReactApp'),
-    i18n,
-    config
-  );
+  const redirectWithQuery = require('./routes/redirect-with-query');
 
   const routes = [
     redirectVersionedToUnversioned('complete_reset_password'),
     redirectVersionedToUnversioned('reset_password'),
     redirectVersionedToUnversioned('verify_email'),
+    redirectWithQuery('verify_email', 'confirm_signup_code'),
+    redirectWithQuery('verify_primary_email', 'settings'),
     require('./routes/get-apple-app-site-association')(),
     require('./routes/get-assetlinks-json')(),
-    require('./routes/get-frontend-pairing').default(reactRouteGroups),
-    require('./routes/get-frontend').default(reactRouteGroups),
-    require('./routes/get-oauth-success').default(reactRouteGroups),
-    require('./routes/get-update-firefox')(config),
-    require('./routes/get-index').default(reactRouteGroups, config),
     require('./routes/get-ver.json'),
-    require('./routes/get-client.json')(i18n),
-    require('./routes/get-config')(i18n),
     require('./routes/get-fxa-client-configuration')(config),
     require('./routes/get-heartbeat')(),
     require('./routes/get-lbheartbeat')(),
@@ -40,7 +27,6 @@ module.exports = function (config, i18n, statsd, glean) {
     require('./routes/post-metrics')(statsd),
     require('./routes/redirect-download-firefox')(config),
     require('./routes/post-third-party-auth-redirect')(config),
-    require('./routes/get-500')(config),
     require('./routes/validate-email-domain')(config),
     require('./routes/post-nimbus-experiments')(config, statsd),
   ].filter((routeDefinition) => routeDefinition); // get rid of null values
@@ -63,14 +49,19 @@ module.exports = function (config, i18n, statsd, glean) {
     );
   }
 
+  if (config.get('waict.enabled')) {
+    routes.push(require('./routes/get-waict-manifest')(config));
+    routes.push(
+      require('./routes/post-waict-report')({
+        op: 'server.waict.violation',
+        path: config.get('waict.reportUri'),
+      })
+    );
+  }
+
   if (config.get('env') === 'development') {
-    routes.push(require('./routes/get-502')(config));
-    routes.push(require('./routes/get-503')(config));
     // Add a route in dev mode to test 500 errors
     routes.push(require('./routes/get-boom')());
-    // front end mocha tests
-    routes.push(require('./routes/get-test-index')(config));
-    routes.push(require('./routes/get-test-style-guide')(config));
   }
 
   return routes;

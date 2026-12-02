@@ -5,13 +5,13 @@
 import { createMock } from '@golevelup/ts-jest';
 import { AuthLogger } from './types';
 
-// Mock fxa-shared/db to prevent real DB connections
-jest.mock('fxa-shared/db', () => ({
+// Mock @fxa/shared/db/mysql/legacy to prevent real DB connections
+jest.mock('@fxa/shared/db/mysql/legacy', () => ({
   setupAuthDatabase: jest.fn(),
 }));
 
-// Mock fxa-shared/db/models/auth - defined inline to avoid TDZ issues with jest.mock hoisting
-jest.mock('fxa-shared/db/models/auth', () => ({
+// Mock @fxa/shared/db/mysql/legacy/models/auth - defined inline to avoid TDZ issues with jest.mock hoisting
+jest.mock('@fxa/shared/db/mysql/legacy/models/auth', () => ({
   Device: {
     delete: jest
       .fn()
@@ -19,12 +19,16 @@ jest.mock('fxa-shared/db/models/auth', () => ({
     findByPrimaryKey: jest.fn().mockResolvedValue({ id: 'fakeDeviceId' }),
     findByUid: jest.fn().mockResolvedValue([]),
     findByUidAndRefreshTokenId: jest.fn(),
+    countByUid: jest.fn(),
   },
   SessionToken: {
     create: jest.fn().mockResolvedValue(null),
     createVerified: jest.fn().mockResolvedValue(null),
     delete: jest.fn().mockResolvedValue(null),
     findByUid: jest.fn().mockResolvedValue([]),
+  },
+  SecurityEvent: {
+    create: jest.fn().mockResolvedValue(null),
   },
   Account: {
     delete: jest.fn().mockResolvedValue(null),
@@ -39,6 +43,11 @@ jest.mock('fxa-shared/db/models/auth', () => ({
       return chain;
     }),
   },
+}));
+
+const mockSubmitServerDeletionRequest = jest.fn();
+jest.mock('./metrics/glean/server-deletion-request', () => ({
+  createServerDeletionRequestPing: () => mockSubmitServerDeletionRequest,
 }));
 
 // Configurable redis mock - default returns undefined (disabled)
@@ -58,10 +67,10 @@ jest.mock('./features', () => {
 
 // Configurable connected-services mock
 const actualConnectedServices = jest.requireActual(
-  'fxa-shared/connected-services'
+  '@fxa/accounts/connected-services'
 );
 let connectedServicesMock: any = actualConnectedServices;
-jest.mock('fxa-shared/connected-services', () => {
+jest.mock('@fxa/accounts/connected-services', () => {
   return new Proxy(
     {},
     {
@@ -72,7 +81,7 @@ jest.mock('fxa-shared/connected-services', () => {
 
 // Import after mocks
 const config = require('../config').default.getProperties();
-const models: any = require('fxa-shared/db/models/auth');
+const models: any = require('@fxa/shared/db/mysql/legacy/models/auth');
 const { createDB } = require('./db');
 const { ERRNO } = require('@fxa/accounts/errors');
 
@@ -204,12 +213,32 @@ describe('db with redis disabled:', () => {
     log = createMock<AuthLogger>();
     tokens = require('../lib/tokens')(log, { tokenLifetimes });
     const DB = createDB(
-      { redis: {}, tokenLifetimes, tokenPruning: {} },
+      {
+        redis: {},
+        tokenLifetimes,
+        tokenPruning: {},
+        securityHistory: { ipHmacKey: 'fakeHmacKey' },
+      },
       log,
       tokens,
       {}
     );
     db = await DB.connect({});
+  });
+
+  it('securityEvent does not log the tokenId', async () => {
+    const tokenId = 'fakeTokenId0123456789';
+    await db.securityEvent({
+      uid: 'f9416ce3703e4916a4cd6b1e665a3f1a',
+      name: 'account.login',
+      ipAddr: '127.0.0.1',
+      tokenId,
+    });
+
+    expect(JSON.stringify(log.trace.mock.calls)).not.toContain(tokenId);
+    expect(models.SecurityEvent.create).toHaveBeenCalledWith(
+      expect.objectContaining({ tokenId })
+    );
   });
 
   describe('db.accountDisabledAt', () => {
@@ -237,6 +266,23 @@ describe('db with redis disabled:', () => {
     it('returns null when the account does not exist', async () => {
       givenAccountRow(undefined);
       expect(await db.accountDisabledAt(MOCK_UID)).toBeNull();
+    });
+  });
+
+  describe('db.deleteAccount', () => {
+    it('submits a server-deletion-request ping for the uid', async () => {
+      await db.deleteAccount({ uid: 'wibble' });
+
+      expect(mockSubmitServerDeletionRequest).toHaveBeenCalledTimes(1);
+      expect(mockSubmitServerDeletionRequest).toHaveBeenCalledWith('wibble');
+    });
+
+    it('still submits the ping when the delete fails', async () => {
+      models.Account.delete.mockRejectedValueOnce(new Error('boom'));
+
+      await expect(db.deleteAccount({ uid: 'wibble' })).rejects.toThrow('boom');
+
+      expect(mockSubmitServerDeletionRequest).toHaveBeenCalledWith('wibble');
     });
   });
 
@@ -334,6 +380,35 @@ describe('redis enabled, token-pruning enabled:', () => {
 
   let redis: any, log: any, tokens: any, db: any;
 
+  const connectDB = (sessionTokens: Record<string, unknown> = {}) =>
+    createDB(
+      {
+        tokenLifetimes,
+        tokenPruning,
+        redis: {
+          foo: 'bar',
+          sessionTokens: {
+            baz: 'qux',
+            prefix: 'wibble',
+            ...sessionTokens,
+          },
+          email: {
+            blee: 'blee',
+            prefix: 'blee',
+          },
+        },
+        lastAccessTimeUpdates: {
+          enabled: true,
+          sampleRate: 1,
+          earliestSaneTimestamp: 1,
+          minIntervalSeconds: 300,
+        },
+      },
+      log,
+      tokens,
+      {}
+    ).connect({});
+
   beforeEach(async () => {
     redis = {
       get: jest.fn(() => Promise.resolve('{}')),
@@ -342,6 +417,7 @@ describe('redis enabled, token-pruning enabled:', () => {
       getSessionTokens: jest.fn(() => Promise.resolve()),
       pruneSessionTokens: jest.fn(() => Promise.resolve()),
       touchSessionToken: jest.fn(() => Promise.resolve()),
+      claimLastAccessTimeWrite: jest.fn(() => Promise.resolve(true)),
     };
     redisMockFactory = (...args: any[]) => {
       expect(args).toHaveLength(2);
@@ -353,33 +429,7 @@ describe('redis enabled, token-pruning enabled:', () => {
     };
     log = createMock<AuthLogger>();
     tokens = require('../lib/tokens')(log, { tokenLifetimes });
-    const DB = createDB(
-      {
-        tokenLifetimes,
-        tokenPruning,
-        redis: {
-          foo: 'bar',
-          sessionTokens: {
-            baz: 'qux',
-            prefix: 'wibble',
-          },
-          email: {
-            blee: 'blee',
-            prefix: 'blee',
-          },
-        },
-        lastAccessTimeUpdates: {
-          enabled: true,
-          sampleRate: 1,
-          earliestSaneTimestamp: 1,
-        },
-      },
-      log,
-      tokens,
-      {}
-    );
-
-    db = await DB.connect({});
+    db = await connectDB();
   });
 
   it('should not call redis or the db in db.devices if uid is falsey', async () => {
@@ -418,6 +468,132 @@ describe('redis enabled, token-pruning enabled:', () => {
     expect(log.error).toHaveBeenCalledTimes(0);
   });
 
+  describe('db.sessions orphaned cache entries', () => {
+    const LISTED_ID = 'aa'.repeat(32);
+    const DELETED_ID = 'bb'.repeat(32);
+    const UNLISTED_ID = 'cc'.repeat(32);
+
+    beforeEach(() => {
+      models.SessionToken.findByUid = jest
+        .fn()
+        .mockResolvedValue([
+          { tokenId: LISTED_ID, deviceId: 'device', createdAt: 1 },
+        ]);
+      redis.getSessionTokens = jest.fn().mockResolvedValue({
+        [LISTED_ID]: {},
+        [DELETED_ID]: {},
+        [UNLISTED_ID]: {},
+      });
+      models.SessionToken.existingTokenIds = jest
+        .fn()
+        .mockResolvedValue([UNLISTED_ID]);
+    });
+
+    const LISTING = [{ tokenId: LISTED_ID }];
+    const CACHED = { [LISTED_ID]: {}, [DELETED_ID]: {}, [UNLISTED_ID]: {} };
+    const prune = (cached: Record<string, unknown> = CACHED) =>
+      db.pruneOrphanedCachedSessionTokens('wibble', LISTING, cached);
+
+    it('starts the cleanup with the listing and the cached entries', async () => {
+      const cleanup = jest
+        .spyOn(db, 'pruneOrphanedCachedSessionTokens')
+        .mockResolvedValue(undefined);
+
+      await db.sessions('wibble');
+
+      expect(cleanup).toHaveBeenCalledWith(
+        'wibble',
+        [expect.objectContaining({ tokenId: LISTED_ID })],
+        CACHED
+      );
+    });
+
+    it('returns the sessions without waiting for the cleanup', async () => {
+      models.SessionToken.existingTokenIds = jest.fn(
+        () => new Promise(() => {})
+      );
+
+      const sessions = await db.sessions('wibble');
+
+      expect(sessions.map((s: { id: string }) => s.id)).toEqual([LISTED_ID]);
+    });
+
+    it('checks only cached ids missing from the listing against MySQL', async () => {
+      await prune();
+
+      expect(models.SessionToken.existingTokenIds).toHaveBeenCalledWith([
+        DELETED_ID,
+        UNLISTED_ID,
+      ]);
+    });
+
+    it('prunes cached entries whose session token no longer exists', async () => {
+      await prune();
+
+      expect(redis.pruneSessionTokens).toHaveBeenCalledWith('wibble', [
+        DELETED_ID,
+      ]);
+    });
+
+    it('does not prune when every unlisted cached token still exists', async () => {
+      models.SessionToken.existingTokenIds = jest
+        .fn()
+        .mockResolvedValue([DELETED_ID, UNLISTED_ID]);
+
+      await prune();
+
+      expect(redis.pruneSessionTokens).not.toHaveBeenCalled();
+    });
+
+    it('does nothing when redis.sessionTokens.pruneSessionTokensServerSide is false', async () => {
+      db = await connectDB({ pruneSessionTokensServerSide: false });
+
+      await prune();
+
+      expect(models.SessionToken.existingTokenIds).not.toHaveBeenCalled();
+      expect(redis.pruneSessionTokens).not.toHaveBeenCalled();
+    });
+
+    it('does not query MySQL when every cached entry is listed', async () => {
+      await prune({ [LISTED_ID]: {} });
+
+      expect(models.SessionToken.existingTokenIds).not.toHaveBeenCalled();
+    });
+
+    it('counts and logs a failed existence check without rejecting', async () => {
+      const err = new Error('ECONNREFUSED');
+      models.SessionToken.existingTokenIds = jest.fn().mockRejectedValue(err);
+      db.metrics = { increment: jest.fn() };
+
+      await expect(prune()).resolves.toBeUndefined();
+
+      expect(db.metrics.increment).toHaveBeenCalledWith(
+        'db.sessions.orphanedRedisTokens.error'
+      );
+      expect(log.error).toHaveBeenCalledWith(
+        'DB.pruneOrphanedCachedSessionTokens',
+        { uid: 'wibble', err }
+      );
+      expect(redis.pruneSessionTokens).not.toHaveBeenCalled();
+    });
+
+    it('counts and logs a failed Redis prune without rejecting', async () => {
+      const err = new Error('Command timed out');
+      redis.pruneSessionTokens = jest.fn().mockRejectedValue(err);
+      db.metrics = { increment: jest.fn() };
+
+      await expect(prune()).resolves.toBeUndefined();
+
+      expect(db.metrics.increment).toHaveBeenCalledWith(
+        'db.sessions.orphanedRedisTokens.error'
+      );
+      expect(log.error).toHaveBeenCalledWith(
+        'DB.pruneOrphanedCachedSessionTokens',
+        { uid: 'wibble', err }
+      );
+    });
+  });
+
   it('should call redis.del in db.deleteAccount', async () => {
     await db.deleteAccount({ uid: 'wibble' });
     expect(redis.del).toHaveBeenCalledTimes(1);
@@ -437,6 +613,36 @@ describe('redis enabled, token-pruning enabled:', () => {
       'blee',
       expect.anything()
     );
+  });
+
+  it('writes a lastAccessTime-only touch when the write is claimed', async () => {
+    await db.touchSessionToken(
+      { id: 'wibble', uid: 'blee', lastAccessTime: 42 },
+      {},
+      true
+    );
+    expect(redis.claimLastAccessTimeWrite).toHaveBeenCalledWith('wibble', 300);
+    expect(redis.touchSessionToken).toHaveBeenCalledWith('blee', {
+      lastAccessTime: 42,
+      id: 'wibble',
+    });
+  });
+
+  it('skips a lastAccessTime-only touch when the write is not claimed', async () => {
+    redis.claimLastAccessTimeWrite.mockResolvedValue(false);
+    await db.touchSessionToken(
+      { id: 'wibble', uid: 'blee', lastAccessTime: 42 },
+      {},
+      true
+    );
+    expect(redis.touchSessionToken).not.toHaveBeenCalled();
+  });
+
+  it('does not throttle a full touch', async () => {
+    redis.claimLastAccessTimeWrite.mockResolvedValue(false);
+    await db.touchSessionToken({ id: 'wibble', uid: 'blee' }, {});
+    expect(redis.claimLastAccessTimeWrite).not.toHaveBeenCalled();
+    expect(redis.touchSessionToken).toHaveBeenCalledTimes(1);
   });
 
   it('should call redis.pruneSessionTokens in db.pruneSessionTokens', async () => {
@@ -477,6 +683,52 @@ describe('redis enabled, token-pruning enabled:', () => {
       'wibble',
       expect.anything()
     );
+  });
+
+  describe('when redis.pruneSessionTokens rejects:', () => {
+    const err = new Error('redis timeout');
+    let metrics: any;
+
+    beforeEach(() => {
+      redis.pruneSessionTokens = jest.fn(() => Promise.reject(err));
+      metrics = { increment: jest.fn() };
+      db.metrics = metrics;
+    });
+
+    it('db.deleteSessionToken still deletes the token from the db', async () => {
+      await db.deleteSessionToken({ id: 'wibble', uid: 'blee' });
+      expect(models.SessionToken.delete).toHaveBeenCalledWith('wibble');
+      expect(log.error).toHaveBeenCalledWith('DB.deleteSessionTokenFromRedis', {
+        uid: 'blee',
+        err,
+      });
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'db.sessionToken.redisPruneFailed'
+      );
+    });
+
+    it('db.createSessionToken still creates the token in the db', async () => {
+      await db.createSessionToken({ uid: 'f9416ce3703e4916a4cd6b1e665a3f1a' });
+      expect(models.SessionToken.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('db.createPasskeyVerifiedSessionToken still creates the token in the db', async () => {
+      await db.createPasskeyVerifiedSessionToken({
+        uid: 'f9416ce3703e4916a4cd6b1e665a3f1a',
+      });
+      expect(models.SessionToken.createVerified).toHaveBeenCalledTimes(1);
+    });
+
+    it('db.deleteDevice returns the result and records success', async () => {
+      const result = await db.deleteDevice('wibble', 'blee');
+      expect(result).toEqual({ sessionTokenId: 'fakeSessionTokenId' });
+      expect(metrics.increment).toHaveBeenCalledWith('db.device.delete', {
+        result: 'success',
+      });
+      expect(metrics.increment).toHaveBeenCalledWith(
+        'db.sessionToken.redisPruneFailed'
+      );
+    });
   });
 
   it('should call redis.pruneSessionTokens in db.createSessionToken', async () => {
@@ -796,5 +1048,53 @@ describe('db.deviceFromRefreshTokenId:', () => {
     const result = await db.deviceFromRefreshTokenId(uid, refreshTokenId);
     // basically, just make sure it doesn't blow up without metrics
     expect(result).toBeNull();
+  });
+});
+
+describe('db.deviceCount:', () => {
+  let db: any, metrics: any;
+
+  beforeEach(async () => {
+    const log = createMock<AuthLogger>();
+    const tokens = require('../lib/tokens')(log, {
+      tokenLifetimes: { sessionTokenWithoutDevice: 2419200000 },
+    });
+    redisMockFactory = () => undefined;
+    const DB = createDB(
+      {
+        tokenLifetimes: { sessionTokenWithoutDevice: 2419200000 },
+        tokenPruning: {},
+        redis: { ...config.redis, enabled: false },
+      },
+      log,
+      tokens,
+      {}
+    );
+    db = await DB.connect({});
+    metrics = { increment: jest.fn() };
+    db.metrics = metrics;
+  });
+
+  it('returns the model count and increments the success metric', async () => {
+    models.Device.countByUid.mockResolvedValue(3);
+
+    const result = await db.deviceCount('test-uid');
+
+    expect(result).toBe(3);
+    expect(models.Device.countByUid).toHaveBeenCalledWith('test-uid');
+    expect(metrics.increment).toHaveBeenCalledTimes(1);
+    expect(metrics.increment).toHaveBeenCalledWith('db.deviceCount.retrieve', {
+      result: 'success',
+    });
+  });
+
+  it('rethrows and increments the error metric when the query fails', async () => {
+    const err = new Error('boom');
+    models.Device.countByUid.mockRejectedValue(err);
+
+    await expect(db.deviceCount('test-uid')).rejects.toBe(err);
+    expect(metrics.increment).toHaveBeenCalledWith('db.deviceCount.retrieve', {
+      result: 'error',
+    });
   });
 });

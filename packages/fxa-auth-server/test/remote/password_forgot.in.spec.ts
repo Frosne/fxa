@@ -10,7 +10,6 @@ import url from 'url';
 import crypto from 'crypto';
 
 const Client = require('../client')();
-const base64url = require('base64url');
 const mocks = require('../mocks');
 
 let server: TestServerInstance;
@@ -111,6 +110,68 @@ describe.each(testVersions)(
       expect(newKeys.kA).toBe(keys.kA);
       expect(typeof client.kB).toBe('string');
       expect(client.kB.length).toBe(64);
+    });
+
+    it('forgot password with includeRecoveryKeyPrompt sends the recovery key prompt email', async () => {
+      const email = server.uniqueEmail();
+      const options = {
+        ...testOptions,
+        metricsContext: mocks.generateMetricsContext(),
+      };
+      const client = await Client.createAndVerify(
+        server.publicUrl,
+        email,
+        'allyourbasearebelongtous',
+        server.mailbox,
+        options
+      );
+
+      await client.forgotPassword();
+      const code = await server.mailbox.waitForEmailByHeader(
+        email,
+        'x-password-forgot-otp'
+      );
+      const result = await client.verifyPasswordForgotOtp(code, options);
+      await client.verifyPasswordResetCode(result.code, undefined, options);
+      await client.resetPassword(
+        'ez',
+        {},
+        {
+          ...options,
+          includeRecoveryKeyPrompt: true,
+        }
+      );
+
+      const resetEmailData = await server.mailbox.waitForEmail(email);
+      expect(resetEmailData.headers['x-template-name']).toBe(
+        'passwordResetWithRecoveryKeyPrompt'
+      );
+    });
+
+    it('accountResetWithRecoveryKey at verify_code does not suppress the reset email', async () => {
+      const email = server.uniqueEmail();
+      const client = await Client.createAndVerify(
+        server.publicUrl,
+        email,
+        'allyourbasearebelongtous',
+        server.mailbox,
+        testOptions
+      );
+
+      await client.forgotPassword();
+      const code = await server.mailbox.waitForEmailByHeader(
+        email,
+        'x-password-forgot-otp'
+      );
+      const result = await client.verifyPasswordForgotOtp(code, testOptions);
+      await client.verifyPasswordResetCode(result.code, undefined, {
+        ...testOptions,
+        accountResetWithRecoveryKey: true,
+      });
+      await client.resetPassword('ez', {}, testOptions);
+
+      const resetEmailData = await server.mailbox.waitForEmail(email);
+      expect(resetEmailData.headers['x-template-name']).toBe('passwordReset');
     });
 
     it('verify_otp reports both passkey signals false for an account without a passkey', async () => {
@@ -253,7 +314,7 @@ describe.each(testVersions)(
         type: 'mobile',
         pushCallback: 'https://updates.push.services.mozilla.com/qux',
         pushPublicKey: mocks.MOCK_PUSH_KEY,
-        pushAuthKey: base64url(crypto.randomBytes(16)),
+        pushAuthKey: crypto.randomBytes(16).toString('base64url'),
       });
 
       let devices = await client.devices();

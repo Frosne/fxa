@@ -6,8 +6,13 @@ import {
   buildPairingDownloadUrl,
   constructHrefWithUtm,
   deepMerge,
+  detectV2PairingType,
+  formatRecoveryKey,
   formatSecret,
   isBase32Crockford,
+  isIosSafari,
+  isMacOS,
+  getBrowserFamily,
   isMobileDevice,
   isMobileOrTabletDevice,
   isValidCmsUrl,
@@ -21,8 +26,10 @@ import {
   searchParams,
   toGenericOSName,
 } from './utilities';
+import { MAC_FIREFOX_UA, WINDOWS_FIREFOX_UA } from './test-utils';
 import { SEND_TAB_ENTRYPOINTS } from '../constants';
 import { Constants } from './constants';
+import { mockUseFxAStatus } from './hooks/useFxAStatus/mocks';
 
 describe('deepMerge', () => {
   it('recursively merges multiple objects', () => {
@@ -321,6 +328,205 @@ describe('isMobileOrTabletDevice', () => {
   ])('returns false for $device', ({ userAgent, platform, maxTouchPoints }) => {
     setNavigator({ userAgent, platform, maxTouchPoints });
     expect(isMobileOrTabletDevice()).toBe(false);
+  });
+});
+
+describe('detectV2PairingType', () => {
+  // What each Firefox answers fxa_status with, as useFxAStatus hands it on: a
+  // missing `pairing` stays missing and a missing `pairingVersion` is 1.
+  const status = (pairing: boolean | 'absent', pairingVersion: number) =>
+    mockUseFxAStatus({ pairingEnabled: pairing, pairingVersion }).fxaStatus;
+
+  it('is a desktop for desktop Firefox, which reports pairing and version 2', () => {
+    expect(detectV2PairingType(status(true, 2))).toBe('desktop');
+  });
+
+  // identity.fxaccounts.pairing.enabled is a desktop pref, and desktop sends
+  // its value either way.
+  it('is a desktop for desktop Firefox with pairing turned off', () => {
+    expect(detectV2PairingType(status(false, 2))).toBe('desktop');
+  });
+
+  // Firefox for iOS and for Android report version 2 and leave `pairing` out.
+  it('is mobile for a Firefox that reports version 2 and no pairing key', () => {
+    expect(detectV2PairingType(status('absent', 2))).toBe('mobile');
+  });
+
+  it.each([
+    { browser: 'desktop Firefox set to pairing version 1', pairing: true },
+    {
+      browser: 'a mobile Firefox from before pairing v2',
+      pairing: 'absent' as const,
+    },
+  ])('is unsupported for $browser', ({ pairing }) => {
+    expect(detectV2PairingType(status(pairing, 1))).toBe('unsupported');
+  });
+
+  it('is unsupported for the defaults that stand in for a browser that never answered', () => {
+    expect(
+      detectV2PairingType(
+        mockUseFxAStatus({
+          pairingEnabled: false,
+          fxaStatusState: 'unanswered',
+        }).fxaStatus
+      )
+    ).toBe('unsupported');
+  });
+
+  it('is unsupported before fxa_status has settled', () => {
+    expect(detectV2PairingType(undefined)).toBe('unsupported');
+  });
+});
+
+describe('isIosSafari', () => {
+  it.each([
+    [
+      'Safari on an iPhone',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+    ],
+    [
+      'Safari on an iPad requesting the mobile site',
+      'Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+    ],
+  ])('is true for %s', (_label, userAgent) => {
+    expect(isIosSafari(userAgent)).toBe(true);
+  });
+
+  // Every iOS browser carries a `Safari/` token, so each of these passes only
+  // because the parser recognises the browser's own token first.
+  it.each([
+    [
+      'Chrome on iOS',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/124.0.6367.88 Mobile/15E148 Safari/604.1',
+    ],
+    [
+      'Firefox on iOS',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/125.0 Mobile/15E148 Safari/605.1.15',
+    ],
+    [
+      'Edge on iOS',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 EdgiOS/124.0.2478.89 Mobile/15E148 Safari/605.1.15',
+    ],
+    [
+      'the Facebook in-app browser',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/460.0.0.36.107;FBBV/588032860;FBDV/iPhone15,2;FBMD/iPhone;FBSN/iOS;FBSV/17.4;FBSS/3;FBID/phone;FBLC/en_US;FBOP/5]',
+    ],
+    [
+      'a bare WKWebView',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    ],
+    [
+      'Safari on macOS',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
+    ],
+    [
+      'Chrome on Android',
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+    ],
+  ])('is false for %s', (_label, userAgent) => {
+    expect(isIosSafari(userAgent)).toBe(false);
+  });
+
+  it('reads the running browser by default', () => {
+    const original = Object.getOwnPropertyDescriptor(navigator, 'userAgent');
+    Object.defineProperty(navigator, 'userAgent', {
+      value:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+      configurable: true,
+    });
+    try {
+      expect(isIosSafari()).toBe(true);
+    } finally {
+      if (original) {
+        Object.defineProperty(navigator, 'userAgent', original);
+      }
+    }
+  });
+});
+
+describe('isMacOS', () => {
+  it.each([
+    ['Firefox on macOS', MAC_FIREFOX_UA, true],
+    [
+      'Safari on macOS',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
+      true,
+    ],
+    ['Firefox on Windows', WINDOWS_FIREFOX_UA, false],
+    [
+      'Firefox on iOS',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/125.0 Mobile/15E148 Safari/605.1.15',
+      false,
+    ],
+  ])('for %s is %s', (_label, userAgent, expected) => {
+    expect(isMacOS(userAgent)).toBe(expected);
+  });
+});
+
+describe('getBrowserFamily', () => {
+  it.each([
+    [
+      'Safari on an iPhone',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+      'safari',
+    ],
+    [
+      'Chrome on iOS',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/124.0.6367.88 Mobile/15E148 Safari/604.1',
+      'chrome',
+    ],
+    [
+      'Firefox on iOS',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/125.0 Mobile/15E148 Safari/605.1.15',
+      'firefox',
+    ],
+    [
+      'Edge on iOS',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 EdgiOS/124.0.2478.89 Mobile/15E148 Safari/605.1.15',
+      'edge',
+    ],
+    [
+      'the Facebook in-app browser on iOS',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/460.0.0.36.107;FBBV/588032860;FBDV/iPhone15,2;FBMD/iPhone;FBSN/iOS;FBSV/17.4;FBSS/3;FBID/phone;FBLC/en_US;FBOP/5]',
+      'other',
+    ],
+    [
+      'Edge on Windows',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.2478.80',
+      'edge',
+    ],
+    [
+      'Edge on Android',
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36 EdgA/124.0.2478.64',
+      'edge',
+    ],
+    [
+      'Chrome on Android',
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+      'chrome',
+    ],
+    [
+      'Firefox on Android',
+      'Mozilla/5.0 (Android 14; Mobile; rv:125.0) Gecko/125.0 Firefox/125.0',
+      'firefox',
+    ],
+    [
+      'Safari on macOS',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
+      'safari',
+    ],
+    ['an unknown user agent', 'curl/8.5.0', 'other'],
+  ])('reports %s', (_label, userAgent, family) => {
+    expect(getBrowserFamily(userAgent)).toBe(family);
+  });
+});
+
+describe('formatRecoveryKey', () => {
+  it('encodes the key as grouped Crockford base32', () => {
+    const key = new Uint8Array(20).map((_, i) => i * 13);
+    expect(formatRecoveryKey(key.buffer)).toBe(
+      '006H M9SM 8575 PT3N GA7S SADP RF8D VTQQ'
+    );
   });
 });
 

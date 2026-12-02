@@ -43,7 +43,7 @@ Each agent MUST output findings as a JSON array ONLY (no markdown, no extra text
 Tell this agent it is a senior security engineer. It should:
 
 - Trace user input through changed code paths to check for injection (SQL, Redis, command, XSS)
-- Verify auth schemes on new route handlers — FXA auth-server uses 13 custom Hapi auth schemes, new routes must declare one
+- Verify auth schemes on new route handlers — new routes must declare one of the custom Hapi auth schemes in `packages/fxa-auth-server/lib/server.js`
 - Check for PII exposure in logs and error messages (emails, UIDs, session tokens) — note: UIDs and emails in API response bodies are expected, focus on logs and error messages
 - Verify parameterized queries — no string concatenation in SQL or Redis commands
 - Check rate limiting on new public endpoints (customs server integration)
@@ -139,28 +139,30 @@ Output JSON array with fields: severity, category ("Test Quality"), subcategory,
 
 Tell this agent it is a senior architect who knows FXA's monorepo structure and migration directions. It should:
 
-- Check if new shared/reusable code belongs in `libs/*` or `fxa-shared` instead of app-local — search the monorepo for existing helpers before flagging. Note: `fxa-shared` is migrating to `libs/`, check both locations.
-- Detect duplication: search `libs/**`, `fxa-shared/**`, and `packages/**` for functions/types with the same name or purpose
+- Check if new shared/reusable code belongs in `libs/*` instead of app-local — search the monorepo for existing helpers before flagging.
+- Detect duplication: search `libs/**` and `packages/**` for functions/types with the same name or purpose
 - Flag new code in legacy packages:
   - `fxa-content-server` — should be in `fxa-settings`
   - No new GraphQL — `fxa-graphql-api` was removed, `admin-server` GraphQL is legacy. Exception: CMS-related GraphQL.
 - Verify database migrations:
   - Never edit existing published migration files
   - New migration has corresponding rollback
+  - Rollback safety: the migration must work with the release currently in production, because migrations will apply before the code deploys and stay if that code is rolled back. Drops, renames, type changes, new `NOT NULL` columns without a default, and changes to stored procedures still in use need an expand → contract split. Also flag new code that writes data the production release can't read, such as a new enum value. HIGH unless the PR says why it can't be backward compatible and gives a recovery plan. Details: `.claude/rules/db-migrations.md`.
+  - Separate PR: a migration bundled with the code that uses it is MEDIUM, unless the PR says why they must ship together.
+  - Contract steps: when a migration drops a column, table, or procedure, confirm the code that stopped using it is in an earlier release train tag, not just on `main` (check in `.claude/rules/db-migrations.md`). HIGH if it isn't. If you can't confirm it, say so in the findings.
   - Sequential patch numbering has no gaps
   - Index changes separate from schema changes
-  - Test DB patches aligned with current test DB state (`/fxa-shared/test/db/models/**/*.sql`)
+  - Test DB patches aligned with current test DB state (`libs/shared/db/mysql/legacy/src/lib/testing/models/**/*.sql`)
 - Check cross-package boundary violations: relative imports across package boundaries instead of `@fxa/*` aliases
 - Check for circular or bi-directional dependencies between packages/libs — these break build ordering and are hard to untangle later
 - Flag colliding exports: new exports that duplicate existing ones elsewhere in the monorepo
 - For fxa-settings changes: check React and Tailwind best practices (component composition, accessibility, responsive design)
-- Also apply the code smell checks from the `/check-smells` skill (`.claude/skills/check-smells/SKILL.md`) — read that file and incorporate its design, implementation, test, and dependency smell checks into this review
+- Also apply the code smell checks from the `/fxa-check-smells` skill (`.claude/skills/fxa-check-smells/SKILL.md`) — read that file and incorporate its design, implementation, test, and dependency smell checks into this review
 
 **Migration direction compliance:**
 - Mocha → Jest (no new Mocha tests)
 - `proxyquire` → `jest.mock()`
 - Callbacks → `async/await`
-- `fxa-shared` → `libs/*` (in progress)
 
 Output JSON array with fields: severity, category ("Architecture"), subcategory, file, line, issue, recommendation.
 

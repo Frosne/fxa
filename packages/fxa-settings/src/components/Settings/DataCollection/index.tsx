@@ -5,14 +5,22 @@
 import LinkExternal from 'fxa-react/components/LinkExternal';
 import Switch from '../Switch';
 import React, { forwardRef, useCallback, useState } from 'react';
-import { useAlertBar, useFtlMsgResolver } from '../../../models';
+import { useAlertBar, useConfig, useFtlMsgResolver } from '../../../models';
 import { useAccount } from '../../../models';
 import { setEnabled } from '../../../lib/metrics';
 import UnitRow from '../UnitRow';
 import { FtlMsg } from 'fxa-react/lib/utils';
+import { Devices, detectDevice } from '../../../lib/utilities';
+import { getSyncDevices } from '../PageDeleteSyncData/utils';
+import SyncedDataRow from './SyncedDataRow';
 
 export const DataCollection = forwardRef<HTMLDivElement>((_, ref) => {
   const account = useAccount();
+  const config = useConfig();
+  const showSyncedDataRow =
+    !!config.featureFlags?.syncDataDeletionEnabled &&
+    account.hasPassword &&
+    getSyncDevices(account.attachedClients).length > 0;
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const alertBar = useAlertBar();
   const ftlMsgResolver = useFtlMsgResolver();
@@ -56,11 +64,11 @@ export const DataCollection = forwardRef<HTMLDivElement>((_, ref) => {
       id="data-collection-section"
       {...{ ref }}
     >
-      <h2 className="font-header font-bold mobileLandscape:ms-6 ms-4 mb-4 relative">
+      <h2 className="font-header font-heading mobileLandscape:ms-6 ms-4 mb-4 relative">
         <span id="data-collection" className="nav-anchor" />
         {localizedHeader}
       </h2>
-      <div className="bg-white dark:bg-grey-700 tablet:rounded-xl shadow">
+      <div className="bg-box tablet:rounded-xl nova:rounded-2xl nova:mx-4 nova:tablet:mx-0 shadow">
         <UnitRow
           header={ftlMsgResolver.getMsg(
             'dc-subheader-moz-accounts',
@@ -86,7 +94,7 @@ export const DataCollection = forwardRef<HTMLDivElement>((_, ref) => {
             </FtlMsg>{' '}
             <LinkExternal
               href="https://www.mozilla.org/privacy/mozilla-accounts/"
-              className="link-blue"
+              className="link-blue whitespace-nowrap"
               data-testid="link-external-telemetry-opt-out"
             >
               <FtlMsg id="dc-learn-more">Learn more</FtlMsg>
@@ -111,13 +119,24 @@ export const DataCollection = forwardRef<HTMLDivElement>((_, ref) => {
             </FtlMsg>{' '}
             <LinkExternal
               href="https://support.mozilla.org/kb/manage-firefox-data-collection-privacy-settings"
-              className="link-blue"
+              className="link-blue whitespace-nowrap"
               data-testid="link-external-firefox-telemetry"
             >
               <FtlMsg id="dc-learn-more">Learn more</FtlMsg>
             </LinkExternal>
           </p>
         </UnitRow>
+
+        {showSyncedDataRow && (
+          <>
+            <hr className="unit-row-hr" />
+            <SyncedDataRow
+              canOpenSyncPreferences={
+                detectDevice() === Devices.FIREFOX_DESKTOP
+              }
+            />
+          </>
+        )}
       </div>
     </section>
   );

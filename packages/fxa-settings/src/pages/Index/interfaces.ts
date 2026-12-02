@@ -46,7 +46,9 @@ export interface IndexContainerProps {
 export interface LocationState {
   prefillEmail?: string;
   deleteAccountSuccess?: boolean;
+  deleteSyncDataSuccess?: boolean;
   hasBounced?: boolean;
+  emailRequired?: boolean;
   localizedErrorFromLocationState?: string;
 }
 

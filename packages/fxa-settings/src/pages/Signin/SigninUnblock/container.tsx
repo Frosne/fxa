@@ -30,6 +30,7 @@ import OAuthDataError from '../../../components/OAuthDataError';
 import {
   getHandledError,
   getLocalizedErrorMessage,
+  HandledError,
 } from '../../../lib/error-utils';
 import { getCredentials, getCredentialsV2 } from 'fxa-auth-client/lib/crypto';
 import { AuthUiErrors } from '../../../lib/auth-errors/auth-errors';
@@ -84,9 +85,7 @@ export const SigninUnblockContainer = ({
       ...(signInOptions ?? {
         verificationMethod: VerificationMethods.EMAIL_OTP,
         keys: integration.wantsKeys(),
-        // See oauth_client_info in the auth-server for details on service/clientId
-        // Sending up the clientId when the user is not signing in to the browser
-        // is used to show the correct service name in emails
+        // The auth-server expects an RP's client id in `service`; see resolveServiceOrClientId.
         ...(isFirefoxService(service) ? { service } : { service: clientId }),
         unblockCode,
         metricsContext: queryParamsToMetricsContext(flowQueryParams),
@@ -189,7 +188,16 @@ export const SigninUnblockContainer = ({
       };
     } catch (error) {
       const result = getHandledError(error);
+      // A v2 authPW is salted with clientSalt, not the email, so a retry with the
+      // signup email would send the same authPW: 120 here is a wrong password.
       if (
+        status?.currentVersion === 'v2' &&
+        result.error.errno === AuthUiErrors.INCORRECT_EMAIL_CASE.errno
+      ) {
+        return { error: AuthUiErrors.INCORRECT_PASSWORD as HandledError };
+      }
+      if (
+        !options.skipCaseError &&
         'error' in result &&
         result.error.errno === AuthUiErrors.INCORRECT_EMAIL_CASE.errno &&
         'email' in result.error &&

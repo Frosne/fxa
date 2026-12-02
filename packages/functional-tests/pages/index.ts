@@ -12,6 +12,7 @@ import { ConnectAnotherDevicePage } from './connectAnotherDevice';
 import { CookiesDisabledPage } from './cookiesDisabled';
 import { ChangePasswordPage } from './settings/changePassword';
 import { DeleteAccountPage } from './settings/deleteAccount';
+import { DeleteSyncDataPage } from './settings/deleteSyncData';
 import { DisplayNamePage } from './settings/displayName';
 import { FourOhFourPage } from './fourOhFour';
 import { FxDesktopV3ForceAuthPage } from './forceAuth/fxDesktopV3';
@@ -20,6 +21,8 @@ import { PostVerifyPage } from './postVerify';
 import { RecoveryKeyPage } from './settings/recoveryKey';
 import { RecoveryPhoneSetupPage } from './settings/recoveryPhone';
 import { RelierPage } from './relier';
+import { UntrustedRelierPage } from './untrustedRelier';
+import { PermissionsPage } from './permissions';
 import { ResetPasswordPage } from './resetPassword';
 import { SecondaryEmailPage } from './settings/secondaryEmail';
 import { SettingsPage } from './settings';
@@ -51,6 +54,7 @@ export function create(page: Page, target: BaseTarget) {
     connectAnotherDevice: new ConnectAnotherDevicePage(page, target),
     cookiesDisabled: new CookiesDisabledPage(page, target),
     deleteAccount: new DeleteAccountPage(page, target),
+    deleteSyncData: new DeleteSyncDataPage(page, target),
     displayName: new DisplayNamePage(page, target),
     forceAuth: new ForceAuthPage(page, target),
     fourOhFour: new FourOhFourPage(page, target),
@@ -62,6 +66,8 @@ export function create(page: Page, target: BaseTarget) {
     recoveryKey: new RecoveryKeyPage(page, target),
     recoveryPhone: new RecoveryPhoneSetupPage(page, target),
     relier: new RelierPage(page, target),
+    untrustedRelier: new UntrustedRelierPage(page, target),
+    permissions: new PermissionsPage(page, target),
     resetPassword: new ResetPasswordPage(page, target),
     secondaryEmail: new SecondaryEmailPage(page, target),
     settings: new SettingsPage(page, target),

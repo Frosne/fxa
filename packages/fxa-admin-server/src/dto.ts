@@ -65,6 +65,7 @@ export interface AttachedClient {
   sessionTokenId?: Nullable<string>;
   refreshTokenId?: Nullable<string>;
   isCurrentSession?: Nullable<boolean>;
+  isSyncCapable?: Nullable<boolean>;
   deviceType?: Nullable<string>;
   name?: Nullable<string>;
   scope?: Nullable<string[]>;
@@ -266,7 +267,7 @@ export interface IQuery {
   accountByEmail(
     email: string,
     autoCompleted: boolean
-  ): Nullable<Account> | Promise<Nullable<Account>>;
+  ): Account[] | Promise<Account[]>;
   accountByRecoveryPhone(
     phoneNumber: string,
     autoCompleted: boolean

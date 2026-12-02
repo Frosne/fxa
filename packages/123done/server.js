@@ -4,6 +4,7 @@ const path = require('path');
 const Redis = require('ioredis');
 
 const oauth = require('./oauth');
+const { verifyJwt } = require('./lib/verify-jwt');
 const config = require('./config');
 const version = require('./version');
 const cookieSession = require('cookie-session');
@@ -54,7 +55,7 @@ oauth(app, db, checkAuth);
 // a function to verify that the current user is authenticated
 function checkAuth(req, res, next) {
   if (!req.session.email) {
-    res.send('authentication required\n', 401);
+    res.status(401).send('authentication required\n');
   } else {
     next();
   }
@@ -62,7 +63,16 @@ function checkAuth(req, res, next) {
 
 // auth status reports who the currently logged in user is on this
 // session
-app.get('/api/auth_status', function (req, res) {
+app.get('/api/auth_status', async function (req, res) {
+  if (req.session.token) {
+    req.session.subscriptions = await fetchSubscriptions(req.session.token).catch(
+      function (err) {
+        console.log('auth_status subscriptions', err.message); //eslint-disable-line no-console
+        return req.session.subscriptions;
+      }
+    );
+  }
+
   // Logged field by field rather than spreading the session: this runs on every page
   // load, and the session carries the access and refresh tokens. A list of what to
   // print cannot leak a credential added to the session later, the way a list of what
@@ -92,6 +102,8 @@ app.get('/api/auth_status', function (req, res) {
       auth_time: req.session.auth_time || null,
       // Default for the step-up max_age input, so the UI can't drift from config.
       step_up_max_age: config.get('step_up_max_age'),
+      // Drives the untrusted badge, so the two instances are told apart on sight.
+      untrusted: config.get('untrusted'),
     })
   );
 });
@@ -101,11 +113,34 @@ app.get('/api/auth_status', function (req, res) {
 // encrypted, so a session-supplied URL would be an attacker-influenced target for
 // requests that carry our access token or client_secret. Doing the lookup per call
 // also means sessions minted before this route existed keep working.
-async function discoverEndpoint(name) {
+async function fetchDiscovery(signal) {
   const response = await fetch(
-    `${config.get('issuer_uri')}/.well-known/openid-configuration`
+    `${config.get('issuer_uri')}/.well-known/openid-configuration`,
+    { signal }
   );
-  return (await response.json())[name];
+  return response.json();
+}
+
+async function discoverEndpoint(name, signal) {
+  return (await fetchDiscovery(signal))[name];
+}
+
+// Runs on every page load, so a stalled issuer must not hold the page on its splash.
+const SUBSCRIPTIONS_TIMEOUT_MS = 5000;
+
+async function fetchSubscriptions(token) {
+  const signal = AbortSignal.timeout(SUBSCRIPTIONS_TIMEOUT_MS);
+  const response = await fetch(
+    await discoverEndpoint('userinfo_endpoint', signal),
+    {
+      headers: { Authorization: 'Bearer ' + token },
+      signal,
+    }
+  );
+  if (response.status >= 400) {
+    throw new Error(`userinfo returned ${response.status}`);
+  }
+  return (await response.json()).subscriptions || [];
 }
 
 // The resource-server half of RFC 9470: introspect our own access token and report
@@ -206,20 +241,64 @@ app.post('/api/refresh_token', checkAuth, async function (req, res) {
 // logout clears the current authenticated user
 app.post('/api/logout', checkAuth, function (req, res) {
   req.session = null;
-  res.send(200);
+  res.sendStatus(200);
 });
 
 // the 'todo/save' api saves a todo list
 app.post('/api/todos/save', checkAuth, function (req, res) {
   if (db) {
-    db.set(req.session.user, JSON.stringify(req.body));
+    db.set(req.session.user, JSON.stringify(req.body || {}));
   }
-  res.send(200);
+  res.sendStatus(200);
 });
 
-app.post('/api/webhook', function (req, res) {
-  res.set('Content-Type', 'application/json');
-  res.send(req.body);
+const WEBHOOK_EVENTS_MAX = 50;
+const webhookEventsByUid = new Map();
+
+// Local event-broker signs with auth-server's secret-key.json and an empty
+// issuer, so config-local.json points at auth-server's /.well-known/public-keys
+// and the iss check is skipped while that override is set.
+async function webhookVerification() {
+  const jwksUri = config.get('webhook_jwks_uri');
+  if (jwksUri) {
+    return { jwksUri, issuer: null };
+  }
+  const discovery = await fetchDiscovery();
+  return { jwksUri: discovery.jwks_uri, issuer: discovery.issuer };
+}
+
+app.post('/api/webhook', async function (req, res) {
+  const match = /^Bearer (\S+)$/.exec(req.get('authorization') || '');
+  if (!match) {
+    return res.status(401).json({ error: 'missing bearer token' });
+  }
+
+  let claims, issuer;
+  try {
+    const verification = await webhookVerification();
+    issuer = verification.issuer;
+    claims = await verifyJwt(verification.jwksUri, match[1]);
+  } catch (err) {
+    console.log('webhook verification failed', err.message); //eslint-disable-line no-console
+    return res.status(401).json({ error: 'invalid token' });
+  }
+  if (claims.aud !== config.get('client_id')) {
+    return res.status(401).json({ error: 'unexpected audience' });
+  }
+  if (issuer && claims.iss !== issuer) {
+    return res.status(401).json({ error: 'unexpected issuer' });
+  }
+
+  console.log('webhook', JSON.stringify(claims)); //eslint-disable-line no-console
+
+  const events = webhookEventsByUid.get(claims.sub) || [];
+  events.unshift({ receivedAt: Date.now(), ...claims });
+  webhookEventsByUid.set(claims.sub, events.slice(0, WEBHOOK_EVENTS_MAX));
+  res.sendStatus(200);
+});
+
+app.get('/api/webhook_events', checkAuth, function (req, res) {
+  res.json(webhookEventsByUid.get(req.session.uid) || []);
 });
 
 // the 'todo/get' api gets the current version of the todo list
@@ -228,21 +307,17 @@ app.get('/api/todos/get', checkAuth, function (req, res) {
   if (db) {
     db.get(req.session.user, function (err, reply) {
       if (err) {
-        res.send(err.toString(), { 'Content-Type': 'text/plain' }, 500);
+        res.status(500).type('text/plain').send(err.toString());
       } else {
-        res.send(
-          reply ? reply : '[]',
-          { 'Content-Type': 'application/json' },
-          200
-        );
+        res.type('application/json').send(reply ? reply : '[]');
       }
     });
   } else {
-    res.send(
-      '[{"v": "Install redis locally for persistent storage, if I want to"}]',
-      { 'Content-Type': 'application/json' },
-      200
-    );
+    res
+      .type('application/json')
+      .send(
+        '[{"v": "Install redis locally for persistent storage, if I want to"}]'
+      );
   }
 });
 

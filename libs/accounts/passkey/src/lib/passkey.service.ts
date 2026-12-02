@@ -65,6 +65,11 @@ export interface PasskeyVerificationResult extends AuthenticationResult {
   scope: string;
 }
 
+export interface PasskeyDefaultNames {
+  passkey: string;
+  securityKey: string;
+}
+
 /**
  * Whether two base64url credential IDs name the same credential. The browser
  * may return a different but equivalent encoding of the bytes we stored.
@@ -220,6 +225,7 @@ export class PasskeyService {
    * @param uid - User ID as a hex string
    * @param response - Raw registration response from the browser
    * @param challenge - Challenge that was issued for this registration
+   * @param defaultNames - Localized base names for the new passkey
    * @returns The newly created passkey record as stored in the database.
    * @throws {AppError} passkeyChallengeNotFound if the challenge has expired,
    *   was already consumed, or never existed.
@@ -229,7 +235,8 @@ export class PasskeyService {
   async createPasskeyFromRegistrationResponse(
     uid: string,
     response: RegistrationResponseJSON,
-    challenge: string
+    challenge: string,
+    defaultNames: PasskeyDefaultNames
   ): Promise<NewPasskeyData> {
     const storedChallenge =
       await this.challengeManager.consumeRegistrationChallenge(challenge, uid);
@@ -272,11 +279,13 @@ export class PasskeyService {
       throw AppError.passkeyRegistrationFailed();
     }
 
-    const { transports, aaguid } = result.data;
-
     const existingPasskeys = await this.passkeyManager.listPasskeysForUser(uid);
 
-    const name = this.generatePasskeyName(aaguid, transports, existingPasskeys);
+    const name = this.generatePasskeyName(
+      result.data.transports,
+      existingPasskeys,
+      defaultNames
+    );
 
     const passkeyData: NewPasskeyData = {
       name,
@@ -314,6 +323,17 @@ export class PasskeyService {
    */
   async hasPasskey(uid: string): Promise<boolean> {
     return (await this.passkeyManager.countPasskeys(uid)) > 0;
+  }
+
+  /**
+   * Returns whether the user has at least one passkey set up for passwordless
+   * Sync, i.e. holding a wrap.
+   *
+   * @param uid - User ID as a hex string
+   * @returns true if the user holds one or more wraps
+   */
+  async hasPasskeyWraps(uid: string): Promise<boolean> {
+    return (await this.passkeyManager.countPasskeyWraps(uid)) > 0;
   }
 
   /**
@@ -413,43 +433,27 @@ export class PasskeyService {
    * (e.g., "Passkey", "Passkey 2", "Passkey 3").
    */
   private generatePasskeyName(
-    aaguid: string,
     transports: string[],
-    existingPasskeys: PasskeyRecord[]
+    existingPasskeys: PasskeyRecord[],
+    defaultNames: PasskeyDefaultNames
   ): string {
-    const baseName = this.getBasePasskeyName(aaguid, transports);
+    const baseName = this.getBasePasskeyName(transports, defaultNames);
     return this.deduplicatePasskeyName(baseName, existingPasskeys);
   }
 
-  /**
-   * Determine the base passkey name from authenticator metadata.
-   *
-   * Strategy:
-   * 1. Non-zero AAGUID: TODO — FIDO MDS lookup (return device name if found)
-   * 2. Transport-based fallback
-   * 3. Generic fallback: "Passkey"
-   */
-  private getBasePasskeyName(aaguid: string, transports: string[]): string {
-    const allZeros = aaguid === '00000000-0000-0000-0000-000000000000';
-
-    if (!allZeros) {
-      // TODO: FIDO MDS lookup — return device name if found
-    }
-
-    if (transports.length === 1) {
-      switch (transports[0]) {
-        case 'internal':
-          return 'Platform Passkey';
-        case 'usb':
-          return 'Security Key';
-        case 'nfc':
-          return 'NFC Security Key';
-        case 'hybrid':
-          return 'Passkey';
-      }
-    }
-
-    return 'Passkey';
+  private getBasePasskeyName(
+    transports: string[],
+    defaultNames: PasskeyDefaultNames
+  ): string {
+    const isPlatformOrPhone = transports.some((t) =>
+      ['internal', 'hybrid', 'cable'].includes(t)
+    );
+    const isRoaming = transports.some((t) =>
+      ['usb', 'nfc', 'ble', 'smart-card'].includes(t)
+    );
+    return !isPlatformOrPhone && isRoaming
+      ? defaultNames.securityKey
+      : defaultNames.passkey;
   }
 
   private deduplicatePasskeyName(
@@ -656,6 +660,24 @@ export class PasskeyService {
     const failed = `passkey.${type}.failed`;
     const credentialId = response.id;
 
+    // Consumed first so a failed attempt, even with an unknown credential,
+    // cannot leave the challenge live for a retry.
+    const storedChallenge =
+      type === 'verification'
+        ? await this.challengeManager.consumeVerificationChallenge(
+            challenge,
+            // verifyVerificationResponse always passes the session uid.
+            expectedUid as string
+          )
+        : await this.challengeManager.consumeAuthenticationChallenge(challenge);
+    if (!storedChallenge) {
+      this.metrics.increment(failed, {
+        reason: 'challengeNotFound',
+      });
+      this.log?.warn('passkey.challengeNotFound', { credentialId, type });
+      throw AppError.passkeyChallengeNotFound();
+    }
+
     const passkey =
       await this.passkeyManager.findPasskeyByCredentialId(credentialId);
     if (!passkey) {
@@ -671,21 +693,6 @@ export class PasskeyService {
         reason: 'uidMismatch',
       });
       throw AppError.passkeyAuthenticationFailed();
-    }
-
-    const storedChallenge =
-      type === 'verification'
-        ? await this.challengeManager.consumeVerificationChallenge(
-            challenge,
-            uid
-          )
-        : await this.challengeManager.consumeAuthenticationChallenge(challenge);
-    if (!storedChallenge) {
-      this.metrics.increment(failed, {
-        reason: 'challengeNotFound',
-      });
-      this.log?.warn('passkey.challengeNotFound', { credentialId, type });
-      throw AppError.passkeyChallengeNotFound();
     }
 
     // `allowCredentials` already narrowed the browser's prompt, but the finish
@@ -808,8 +815,10 @@ export class PasskeyService {
    *
    * @param keysChangedAt - When the account's `kB` last changed; a stored wrap
    *   older than this is replaced rather than defended
-   * @returns `created` when a row was inserted, `unchanged` when one already
-   *   matched
+   * @returns `created` when a row was inserted, `replaced` when it took the
+   *   place of a stale wrap, `invalidated` when it removed a stale wrap but a
+   *   concurrent identical request inserted the row, `unchanged` when one
+   *   already matched
    */
   async storePasskeyWrap(
     uid: string,
@@ -817,7 +826,7 @@ export class PasskeyService {
     envelope: PasskeyWrapEnvelope,
     now: number,
     keysChangedAt: number
-  ): Promise<'created' | 'unchanged'> {
+  ): Promise<'created' | 'replaced' | 'invalidated' | 'unchanged'> {
     await this.requireOwnedPasskey(uid, credentialId, 'store');
 
     const existing = await this.passkeyManager.findPasskeyWrap(
@@ -862,12 +871,17 @@ export class PasskeyService {
 
       // Two requests can both read no wrap before either commits, and the loser
       // lands here. Re-read so an identical payload still reports `unchanged`,
-      // the same answer it would have got a moment earlier.
+      // or `invalidated` if our delete removed a stale wrap. The winner
+      // reports the insert.
       const winner = await this.passkeyManager.findPasskeyWrap(
         uid,
         credentialId
       );
       if (winner && isSameEnvelope(winner, envelope)) {
+        if (replacedStale) {
+          this.metrics.increment('passkey.wrap.store.replaced_stale');
+          return 'invalidated';
+        }
         this.metrics.increment('passkey.wrap.store.unchanged');
         return 'unchanged';
       }
@@ -885,7 +899,7 @@ export class PasskeyService {
     this.metrics.increment('passkey.wrap.store.success');
     this.log?.log('passkey.wrap.stored', { uid });
 
-    return 'created';
+    return replacedStale ? 'replaced' : 'created';
   }
 
   /**

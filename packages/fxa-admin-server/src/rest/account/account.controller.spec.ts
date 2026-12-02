@@ -3,18 +3,30 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { Firestore } from '@google-cloud/firestore';
-import { Provider } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Provider,
+} from '@nestjs/common';
 import * as Sentry from '@sentry/node';
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
 import { Request } from 'express';
 import { createMock, DeepMocked } from '@golevelup/ts-jest';
-import * as authDb from 'fxa-shared/db/models/auth';
-import { Account, Email } from 'fxa-shared/db/models/auth';
+import * as authDb from '@fxa/shared/db/mysql/legacy/models/auth';
+import { Account, Email } from '@fxa/shared/db/mysql/legacy/models/auth';
 import { CartManager } from '@fxa/payments/cart';
 import { ProfileClient } from '@fxa/profile/client';
 import { NotifierService } from '@fxa/shared/notifier';
 import { MozLoggerService } from '@fxa/shared/mozlog';
+import {
+  AdminPanelFeature,
+  AdminPanelGroup,
+  USER_GROUP_HEADER,
+} from '@fxa/shared/guards';
+import { SecurityEventNames } from '@fxa/shared/db/mysql/legacy/models/auth/security-event';
+import { AuditLogInterceptor } from '../../auth/audit-log.interceptor';
+import { FEATURE_KEY } from '../../auth/user-group-header.decorator';
 import { EmailService } from '../../backend/email.service';
 import {
   CloudTasks,
@@ -29,9 +41,14 @@ import {
 } from '../../event-logging/event-logging.service';
 import { BasketService } from '../../newsletters/basket.service';
 import { SubscriptionsService } from '../../subscriptions/subscriptions.service';
-import { AccountDeleteStatus, AccountResetStatus } from '../../types';
+import {
+  AccountDeleteStatus,
+  AccountDisableStatus,
+  AccountResetStatus,
+} from '../../types';
 import { uuidTransformer } from '../../database/transformers';
 import { AccountController } from './account.controller';
+import { AccountStateService } from './account-state.service';
 
 // AccountController imports SentryTraced from @sentry/nestjs, whose module init
 // does not run under Jest; stub the decorator to a no-op.
@@ -82,6 +99,13 @@ describe('AccountController', () => {
   let passkeyResult: unknown;
   let passkeyWrapResult: unknown;
   let securityEvents: { create: jest.Mock };
+  let emailQuery: {
+    select: jest.Mock;
+    where: jest.Mock;
+    update: jest.Mock;
+    first: jest.Mock;
+  };
+  let basketService: { getUserToken: jest.Mock; unsubscribeAll: jest.Mock };
 
   const MOCK_UID = 'f9416ce3703e4916a4cd6b1e665a3f1a';
   const MOCK_CREDENTIAL_ID = 'AQIDBAUGBwgJCg';
@@ -142,9 +166,20 @@ describe('AccountController', () => {
       table === 'passkeyWraps' ? passkeyWrapQuery : passkeyQuery
     );
     securityEvents = { create: jest.fn().mockResolvedValue({}) };
+    emailQuery = {
+      select: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      update: jest.fn(),
+      first: jest.fn(),
+    };
+    basketService = {
+      getUserToken: jest.fn(),
+      unsubscribeAll: jest.fn().mockResolvedValue(true),
+    };
 
     db = createMock<DatabaseService>({
       account: { query: jest.fn().mockReturnValue(accountQuery) } as any,
+      emails: { query: jest.fn().mockReturnValue(emailQuery) } as any,
       knex: knexMock as any,
       securityEvents: securityEvents as any,
     });
@@ -154,6 +189,7 @@ describe('AccountController', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         AccountController,
+        AccountStateService,
         { provide: EventLoggingService, useValue: eventLogging },
         { provide: EmailService, useValue: emailService },
         { provide: CloudTasksService, useValue: cloudTask },
@@ -166,7 +202,7 @@ describe('AccountController', () => {
         },
         stub(CartManager),
         stub(SubscriptionsService),
-        stub(BasketService),
+        { provide: BasketService, useValue: basketService },
         stub(FirestoreService),
         { provide: ProfileClient, useValue: profileClient },
         stub(FidoMdsService),
@@ -179,6 +215,83 @@ describe('AccountController', () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  describe('accountByEmail', () => {
+    const otherAccount = {
+      uid: 'a4c3e0b2d8f94f6e9b7d1c2a3e4f5061',
+      email: 'other@example.com',
+    } as Account;
+    let resolveAccountData: jest.SpyInstance;
+
+    beforeEach(() => {
+      // Hydration fans out to a dozen tables; this test is about which
+      // accounts are looked up, not what hangs off them.
+      resolveAccountData = jest
+        .spyOn(controller as any, 'resolveAccountData')
+        .mockImplementation(async (account) => account);
+    });
+
+    it('returns an empty list when neither emails nor accounts match', async () => {
+      await expect(
+        controller.accountByEmail(NO_ACCOUNT_LOCATOR, 'false', MOCK_USER)
+      ).resolves.toEqual([]);
+    });
+
+    it('returns the current-email account first and the signup-only account second', async () => {
+      accountQuery.first
+        .mockResolvedValueOnce(mockAccount)
+        .mockResolvedValueOnce(otherAccount);
+
+      await expect(
+        controller.accountByEmail(EMAIL_LOCATOR, 'false', MOCK_USER)
+      ).resolves.toEqual([mockAccount, otherAccount]);
+    });
+
+    it('returns a single account when both lookups resolve to the same uid', async () => {
+      // Distinct row objects, as the two queries return in production.
+      accountQuery.first
+        .mockResolvedValueOnce({ ...mockAccount })
+        .mockResolvedValueOnce({ ...mockAccount });
+
+      await expect(
+        controller.accountByEmail(EMAIL_LOCATOR, 'false', MOCK_USER)
+      ).resolves.toEqual([mockAccount]);
+      expect(resolveAccountData).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects when either lookup fails', async () => {
+      accountQuery.first
+        .mockResolvedValueOnce(mockAccount)
+        .mockRejectedValueOnce(new Error('ECONNREFUSED'));
+
+      await expect(
+        controller.accountByEmail(EMAIL_LOCATOR, 'false', MOCK_USER)
+      ).rejects.toThrow('ECONNREFUSED');
+    });
+
+    it('returns the signup-only account when the address is no longer in emails', async () => {
+      accountQuery.first
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(otherAccount);
+
+      await expect(
+        controller.accountByEmail(EMAIL_LOCATOR, 'false', MOCK_USER)
+      ).resolves.toEqual([otherAccount]);
+    });
+
+    it('looks the address up lower-cased in both tables', async () => {
+      await controller.accountByEmail('User@Example.com', 'false', MOCK_USER);
+
+      expect(accountQuery.where).toHaveBeenCalledWith(
+        'emails.normalizedEmail',
+        'user@example.com'
+      );
+      expect(accountQuery.where).toHaveBeenCalledWith(
+        'accounts.normalizedEmail',
+        'user@example.com'
+      );
+    });
   });
 
   describe('resetAccounts', () => {
@@ -429,6 +542,248 @@ describe('AccountController', () => {
     });
   });
 
+  describe('disableAccounts', () => {
+    it('logs the disableAccounts admin-panel event', async () => {
+      await controller.disableAccounts(
+        NO_ACCOUNT_LOCATOR,
+        MOCK_USER,
+        mockRequest
+      );
+      expect(eventLogging.onEvent).toHaveBeenCalledWith(
+        EventNames.DisableAccounts
+      );
+    });
+
+    it('disables an account found by email', async () => {
+      givenAccount(mockAccount);
+      // The email lookup's where() chains; the disable update's where() resolves.
+      accountQuery.where
+        .mockReturnValueOnce(accountQuery)
+        .mockReturnValueOnce(Promise.resolve(1));
+
+      const result = await controller.disableAccounts(
+        [EMAIL_LOCATOR],
+        MOCK_USER,
+        mockRequest
+      );
+
+      expect(accountQuery.innerJoin).toHaveBeenCalledWith(
+        'emails',
+        'emails.uid',
+        'accounts.uid'
+      );
+      expect(db.revokeAccountTokens).toHaveBeenCalledWith(MOCK_UID);
+      expect(accountQuery.update).toHaveBeenCalledWith({
+        disabledAt: expect.any(Number),
+      });
+      expect(result).toEqual([
+        { locator: EMAIL_LOCATOR, status: AccountDisableStatus.Success },
+      ]);
+    });
+
+    it('disables an account found by uid and records the security event', async () => {
+      givenAccount(mockAccount);
+      givenAccountUpdated(1);
+
+      const result = await controller.disableAccounts(
+        [MOCK_UID],
+        MOCK_USER,
+        mockRequest
+      );
+
+      expect(accountQuery.findOne).toHaveBeenCalledWith({
+        uid: uuidTransformer.to(MOCK_UID),
+      });
+      expect(db.revokeAccountTokens).toHaveBeenCalledWith(MOCK_UID);
+      expect(db.securityEvents.create).toHaveBeenCalledWith(
+        expect.objectContaining({ uid: MOCK_UID, name: 'account.disable' })
+      );
+      expect(result).toEqual([
+        { locator: MOCK_UID, status: AccountDisableStatus.Success },
+      ]);
+    });
+
+    it('sends no email to the user', async () => {
+      givenAccount(mockAccount);
+      givenAccountUpdated(1);
+
+      await controller.disableAccounts([MOCK_UID], MOCK_USER, mockRequest);
+
+      expect(emailService.sendPasswordChangeRequired).not.toHaveBeenCalled();
+      expect(emailService.sendPasswordResetNotification).not.toHaveBeenCalled();
+    });
+
+    it('returns NoAccount for a malformed uid without a lookup', async () => {
+      const result = await controller.disableAccounts(
+        ['not-a-uid'],
+        MOCK_USER,
+        mockRequest
+      );
+
+      expect(accountQuery.findOne).not.toHaveBeenCalled();
+      expect(result).toEqual([
+        { locator: 'not-a-uid', status: AccountDisableStatus.NoAccount },
+      ]);
+    });
+
+    it('returns NoAccount for a locator that resolves to no account', async () => {
+      const result = await controller.disableAccounts(
+        [NO_ACCOUNT_LOCATOR],
+        MOCK_USER,
+        mockRequest
+      );
+
+      expect(db.revokeAccountTokens).not.toHaveBeenCalled();
+      expect(result).toEqual([
+        { locator: NO_ACCOUNT_LOCATOR, status: AccountDisableStatus.NoAccount },
+      ]);
+    });
+
+    it('returns Failure for a row whose revocation fails and continues with the next row', async () => {
+      givenAccount(mockAccount);
+      db.revokeAccountTokens
+        .mockRejectedValueOnce(new Error('oauth db down'))
+        .mockResolvedValueOnce(undefined as never);
+      givenAccountUpdated(1);
+
+      const result = await controller.disableAccounts(
+        [MOCK_UID, 'not-a-uid', MOCK_UID],
+        MOCK_USER,
+        mockRequest
+      );
+
+      expect(accountQuery.update).toHaveBeenCalledTimes(1);
+      expect(result).toEqual([
+        { locator: MOCK_UID, status: AccountDisableStatus.Failure },
+        { locator: 'not-a-uid', status: AccountDisableStatus.NoAccount },
+        { locator: MOCK_UID, status: AccountDisableStatus.Success },
+      ]);
+    });
+
+    it('rejects more than 1000 locators', async () => {
+      await expect(
+        controller.disableAccounts(
+          Array(1001).fill(MOCK_UID),
+          MOCK_USER,
+          mockRequest
+        )
+      ).rejects.toThrow(
+        new BadRequestException('Provide at most 1000 account locators.')
+      );
+      expect(db.revokeAccountTokens).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('unverifyEmail', () => {
+    it('matches the lowercased address exactly', async () => {
+      emailQuery.update.mockResolvedValue(1);
+      await controller.unverifyEmail('User@Example.com');
+      expect(emailQuery.where).toHaveBeenCalledWith(
+        'normalizedEmail',
+        'user@example.com'
+      );
+    });
+
+    it('does not use a like match', async () => {
+      emailQuery.update.mockResolvedValue(1);
+      await controller.unverifyEmail('user@example.com');
+      expect(emailQuery.where.mock.calls.flat()).not.toContain('like');
+    });
+
+    it('clears isVerified and verifiedAt', async () => {
+      emailQuery.update.mockResolvedValue(1);
+      await controller.unverifyEmail(EMAIL_LOCATOR);
+      expect(emailQuery.update).toHaveBeenCalledWith({
+        isVerified: false,
+        verifiedAt: null,
+      });
+    });
+
+    it('returns true when one email was updated', async () => {
+      emailQuery.update.mockResolvedValue(1);
+      expect(await controller.unverifyEmail(EMAIL_LOCATOR)).toBe(true);
+    });
+
+    it('returns false when no email matches', async () => {
+      emailQuery.update.mockResolvedValue(0);
+      expect(await controller.unverifyEmail(NO_ACCOUNT_LOCATOR)).toBe(false);
+    });
+  });
+
+  describe('unsubscribeFromMailingLists', () => {
+    const PRIMARY_EMAIL = 'primary@example.com';
+
+    it('returns false when the account is not found', async () => {
+      expect(await controller.unsubscribeFromMailingLists(MOCK_UID)).toBe(
+        false
+      );
+      expect(basketService.getUserToken).not.toHaveBeenCalled();
+    });
+
+    it('looks up the token once when the primary is the signup email', async () => {
+      givenAccount(mockAccount);
+      emailQuery.first.mockResolvedValue({ email: EMAIL_LOCATOR });
+      basketService.getUserToken.mockResolvedValue('token');
+
+      expect(await controller.unsubscribeFromMailingLists(MOCK_UID)).toBe(true);
+      expect(emailQuery.where).toHaveBeenCalledWith(
+        expect.objectContaining({ isPrimary: true })
+      );
+      expect(basketService.getUserToken.mock.calls).toEqual([[EMAIL_LOCATOR]]);
+      expect(basketService.unsubscribeAll).toHaveBeenCalledWith('token');
+      expect(eventLogging.onEvent).toHaveBeenCalledWith(
+        EventNames.UnsubscribeFromMailingLists
+      );
+    });
+
+    it('uses the signup email when no primary email row exists', async () => {
+      givenAccount(mockAccount);
+      emailQuery.first.mockResolvedValue(undefined);
+      basketService.getUserToken.mockResolvedValue('token');
+
+      expect(await controller.unsubscribeFromMailingLists(MOCK_UID)).toBe(true);
+      expect(basketService.getUserToken.mock.calls).toEqual([[EMAIL_LOCATOR]]);
+    });
+
+    it('looks up the primary email first after a swap', async () => {
+      givenAccount(mockAccount);
+      emailQuery.first.mockResolvedValue({ email: PRIMARY_EMAIL });
+      basketService.getUserToken.mockResolvedValue('token');
+
+      expect(await controller.unsubscribeFromMailingLists(MOCK_UID)).toBe(true);
+      expect(basketService.getUserToken.mock.calls).toEqual([[PRIMARY_EMAIL]]);
+      expect(basketService.unsubscribeAll).toHaveBeenCalledWith('token');
+    });
+
+    it('falls back to the signup email when the primary has no token', async () => {
+      givenAccount(mockAccount);
+      emailQuery.first.mockResolvedValue({ email: PRIMARY_EMAIL });
+      basketService.getUserToken
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce('token');
+
+      expect(await controller.unsubscribeFromMailingLists(MOCK_UID)).toBe(true);
+      expect(basketService.getUserToken.mock.calls).toEqual([
+        [PRIMARY_EMAIL],
+        [EMAIL_LOCATOR],
+      ]);
+      expect(basketService.unsubscribeAll).toHaveBeenCalledWith('token');
+    });
+
+    it('returns false when neither email has a basket record', async () => {
+      givenAccount(mockAccount);
+      emailQuery.first.mockResolvedValue({ email: PRIMARY_EMAIL });
+      basketService.getUserToken.mockResolvedValue(undefined);
+
+      expect(await controller.unsubscribeFromMailingLists(MOCK_UID)).toBe(
+        false
+      );
+      expect(basketService.getUserToken).toHaveBeenCalledTimes(2);
+      expect(basketService.unsubscribeAll).not.toHaveBeenCalled();
+      expect(eventLogging.onEvent).not.toHaveBeenCalled();
+    });
+  });
+
   describe('enableAccount', () => {
     it('clears disabledAt on the account', async () => {
       givenAccountUpdated(1);
@@ -634,6 +989,81 @@ describe('AccountController', () => {
         )
       ).toBe(false);
       expect(securityEvents.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('recordAdminSecurityEvent', () => {
+    const requestFrom = (group: AdminPanelGroup) =>
+      ({
+        ...mockRequest,
+        get: (header: string) =>
+          header === USER_GROUP_HEADER ? group : undefined,
+      }) as unknown as Request;
+
+    it('requires a feature from the 2FA, bounce or passkey actions', () => {
+      expect(
+        Reflect.getMetadata(
+          FEATURE_KEY,
+          AccountController.prototype.recordAdminSecurityEvent
+        )
+      ).toEqual([
+        AdminPanelFeature.Remove2FA,
+        AdminPanelFeature.ClearEmailBounces,
+        AdminPanelFeature.RemovePasskeys,
+      ]);
+    });
+
+    it('uses the audit log interceptor', () => {
+      expect(
+        Reflect.getMetadata(
+          '__interceptors__',
+          AccountController.prototype.recordAdminSecurityEvent
+        )
+      ).toContain(AuditLogInterceptor);
+    });
+
+    it('rejects a name that the admin panel does not send', async () => {
+      await expect(
+        controller.recordAdminSecurityEvent(
+          MOCK_UID,
+          'account.login',
+          requestFrom(AdminPanelGroup.AdminProd)
+        )
+      ).rejects.toThrow(BadRequestException);
+      expect(securityEvents.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects a name whose feature the group lacks', async () => {
+      await expect(
+        controller.recordAdminSecurityEvent(
+          MOCK_UID,
+          'account.passkey.removed',
+          requestFrom(AdminPanelGroup.SupportAgentProd)
+        )
+      ).rejects.toThrow(ForbiddenException);
+      expect(securityEvents.create).not.toHaveBeenCalled();
+    });
+
+    it.each<[SecurityEventNames, AdminPanelGroup]>([
+      ['account.passkey.removed', AdminPanelGroup.AdminProd],
+      ['account.two_factor_removed', AdminPanelGroup.SupportAgentProd],
+      ['emails.clearBounces', AdminPanelGroup.SupportAgentProd],
+    ])('records the %s event for %s', async (name, group) => {
+      expect(
+        await controller.recordAdminSecurityEvent(
+          MOCK_UID,
+          name,
+          requestFrom(group)
+        )
+      ).toBe(true);
+      expect(securityEvents.create).toHaveBeenCalledTimes(1);
+      expect(securityEvents.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          uid: MOCK_UID,
+          name,
+          additionalInfo: expect.objectContaining({ adminPanelAction: true }),
+        })
+      );
     });
   });
 

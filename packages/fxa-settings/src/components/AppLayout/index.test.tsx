@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { screen } from '@testing-library/react';
+import { screen, within } from '@testing-library/react';
 import { renderWithLocalizationProvider } from 'fxa-react/lib/test-utils/localizationProvider';
 import AppLayout from '.';
 import {
@@ -33,7 +33,7 @@ jest.mock('../../models/hooks', () => ({
 describe('<AppLayout />', () => {
   it('renders as expected with children', async () => {
     renderWithLocalizationProvider(
-      <AppLayout>
+      <AppLayout title="Page title">
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -59,13 +59,13 @@ describe('<AppLayout />', () => {
     );
 
     expect(screen.getByTestId('app')).toBeInTheDocument();
-    expect(document.title).toBe('Test Page Title | Mozilla accounts');
+    expect(document.title).toBe('Test Page Title – Mozilla accounts');
     screen.getByText('Hello, world!');
   });
 
   it('renders with widthClass prop', async () => {
     renderWithLocalizationProvider(
-      <AppLayout widthClass="card-xl">
+      <AppLayout title="Page title" widthClass="card-xl">
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -76,7 +76,7 @@ describe('<AppLayout />', () => {
 
   it('renders the page background white with the whiteBackground prop', async () => {
     renderWithLocalizationProvider(
-      <AppLayout whiteBackground>
+      <AppLayout title="Page title" whiteBackground>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -86,7 +86,7 @@ describe('<AppLayout />', () => {
 
   it('leaves the page background at the default without the whiteBackground prop', async () => {
     renderWithLocalizationProvider(
-      <AppLayout>
+      <AppLayout title="Page title">
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -94,9 +94,27 @@ describe('<AppLayout />', () => {
     expect(screen.getByTestId('app')).not.toHaveClass('bg-white');
   });
 
+  it('leaves out the header and its Mozilla logo link on mobile pairing screens', async () => {
+    window.history.replaceState({}, '', '/pair/supplicant/connect_this_device');
+    try {
+      renderWithLocalizationProvider(
+        <AppLayout title="Page title">
+          <p>Hello, world!</p>
+        </AppLayout>
+      );
+    } finally {
+      window.history.replaceState({}, '', '/');
+    }
+
+    screen.getByText('Hello, world!');
+    expect(screen.queryByRole('banner')).not.toBeInTheDocument();
+    expect(screen.queryByAltText('Mozilla logo')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+  });
+
   it('renders with integration prop and valid background image', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_VALID_LINEAR_BG}>
+      <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO_VALID_LINEAR_BG}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -112,7 +130,7 @@ describe('<AppLayout />', () => {
 
   it('renders with integration prop and radial gradient background', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_VALID_RADIAL_BG}>
+      <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO_VALID_RADIAL_BG}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -128,7 +146,7 @@ describe('<AppLayout />', () => {
 
   it('renders with integration prop but no background image when background is missing', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_NO_BG}>
+      <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO_NO_BG}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -144,7 +162,7 @@ describe('<AppLayout />', () => {
 
   it('renders with integration prop but no background image when getCmsInfo returns undefined', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={undefined}>
+      <AppLayout title="Page title" cmsInfo={undefined}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -160,7 +178,7 @@ describe('<AppLayout />', () => {
 
   it('renders with integration prop but no background image when getCmsInfo is missing', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={undefined}>
+      <AppLayout title="Page title" cmsInfo={undefined}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -174,36 +192,33 @@ describe('<AppLayout />', () => {
     });
   });
 
-  it('renders with integration prop and uses title over cms-shared-title when available', async () => {
-    const expectedTitle = 'Custom Title';
+  it('uses the cms-shared-title over the title', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_WITH_PAGE_TITLE} title={expectedTitle}>
+      <AppLayout cmsInfo={MOCK_CMS_INFO_WITH_PAGE_TITLE} title="Custom Title">
         <p>Hello, world!</p>
       </AppLayout>
     );
 
-    expect(screen.getByTestId('app')).toBeInTheDocument();
-    // explicit check for title. Title is concatenated with
-    // ` | Mozilla accounts` in the `head` component
-    expect(document.title).toBe(`${expectedTitle} | Mozilla accounts`);
-    screen.getByText('Hello, world!');
+    expect(document.title).toBe('CMS Custom Title – Mozilla accounts');
   });
 
-  it('renders with integration prop and uses cms-shared-title when title is not available', async () => {
+  it('uses the cmsPageTitle over the cms-shared-title and the title', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_WITH_PAGE_TITLE} title={undefined}>
+      <AppLayout
+        cmsInfo={MOCK_CMS_INFO_WITH_PAGE_TITLE}
+        cmsPageTitle="CMS Page Title"
+        title="Custom Title"
+      >
         <p>Hello, world!</p>
       </AppLayout>
     );
 
-    expect(screen.getByTestId('app')).toBeInTheDocument();
-    expect(document.title).toBe('CMS Custom Title | Mozilla accounts');
-    screen.getByText('Hello, world!');
+    expect(document.title).toBe('CMS Page Title – Mozilla accounts');
   });
 
   it('renders CMS header logo when headerLogoUrl is provided', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_HEADER_LOGO}>
+      <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO_HEADER_LOGO}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -216,7 +231,7 @@ describe('<AppLayout />', () => {
 
   it('renders CMS header logo with default alt text when headerLogoAltText is not provided', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_HEADER_LOGO_NO_ALT}>
+      <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO_HEADER_LOGO_NO_ALT}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -228,7 +243,7 @@ describe('<AppLayout />', () => {
 
   it('renders default Mozilla logo when headerLogoUrl is not provided', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_DEFAULT_LOGO}>
+      <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO_DEFAULT_LOGO}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -241,7 +256,7 @@ describe('<AppLayout />', () => {
 
   it('renders default Mozilla logo when integration is not provided', async () => {
     renderWithLocalizationProvider(
-      <AppLayout>
+      <AppLayout title="Page title">
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -253,7 +268,7 @@ describe('<AppLayout />', () => {
 
   it('renders default Mozilla logo when getCmsInfo returns undefined', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={undefined}>
+      <AppLayout title="Page title" cmsInfo={undefined}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -265,7 +280,7 @@ describe('<AppLayout />', () => {
 
   it('renders default Mozilla logo when getCmsInfo is missing', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={undefined}>
+      <AppLayout title="Page title" cmsInfo={undefined}>
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -277,7 +292,10 @@ describe('<AppLayout />', () => {
 
   it('renders CMS header logo when both headerLogoUrl and other CMS properties are provided', async () => {
     renderWithLocalizationProvider(
-      <AppLayout cmsInfo={MOCK_CMS_INFO_HEADER_LOGO_WITH_OTHER_PROPS}>
+      <AppLayout
+        title="Page title"
+        cmsInfo={MOCK_CMS_INFO_HEADER_LOGO_WITH_OTHER_PROPS}
+      >
         <p>Hello, world!</p>
       </AppLayout>
     );
@@ -301,7 +319,7 @@ describe('<AppLayout />', () => {
       });
 
       renderWithLocalizationProvider(
-        <AppLayout>
+        <AppLayout title="Page title">
           <p>Hello, world!</p>
         </AppLayout>
       );
@@ -327,7 +345,7 @@ describe('<AppLayout />', () => {
 
     it('shows children when loading is false (default)', () => {
       renderWithLocalizationProvider(
-        <AppLayout>
+        <AppLayout title="Page title">
           <p>This content should be visible</p>
         </AppLayout>
       );
@@ -343,7 +361,7 @@ describe('<AppLayout />', () => {
   describe('snapshots', () => {
     it('renders correctly with CMS', () => {
       const { container } = renderWithLocalizationProvider(
-        <AppLayout cmsInfo={MOCK_CMS_INFO}>
+        <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO}>
           <p>Hello, world!</p>
         </AppLayout>
       );
@@ -376,7 +394,7 @@ describe('<AppLayout />', () => {
 
     it('renders correctly without CMS', () => {
       const { container } = renderWithLocalizationProvider(
-        <AppLayout>
+        <AppLayout title="Page title">
           <p>Hello, world!</p>
         </AppLayout>
       );
@@ -403,7 +421,11 @@ describe('<AppLayout />', () => {
   describe('splitLayout', () => {
     it('renders split layout when splitLayout is true', () => {
       renderWithLocalizationProvider(
-        <AppLayout splitLayout={true} cmsInfo={MOCK_CMS_INFO_SPLIT_LAYOUT_BG}>
+        <AppLayout
+          title="Page title"
+          splitLayout={true}
+          cmsInfo={MOCK_CMS_INFO_SPLIT_LAYOUT_BG}
+        >
           <p>Split layout content</p>
         </AppLayout>
       );
@@ -416,6 +438,156 @@ describe('<AppLayout />', () => {
       ).toBeInTheDocument();
 
       screen.getByText('Split layout content');
+    });
+  });
+
+  describe('footer', () => {
+    beforeEach(() => {
+      const { useConfig } = require('../../models/hooks');
+      useConfig.mockReturnValue({ featureFlags: { showLocaleToggle: true } });
+    });
+
+    afterEach(() => {
+      const { useConfig } = require('../../models/hooks');
+      useConfig.mockReturnValue({ featureFlags: { showLocaleToggle: false } });
+      window.history.replaceState({}, '', '/');
+    });
+
+    it('shows the footer outside the pairing pages', () => {
+      window.history.replaceState({}, '', '/signin');
+      renderWithLocalizationProvider(
+        <AppLayout title="Page title">
+          <p>Hello, world!</p>
+        </AppLayout>
+      );
+
+      expect(screen.getByRole('contentinfo')).toBeInTheDocument();
+    });
+
+    it.each(['/pair', '/pair/unsupported', '/pair/supplicant/ready_to_scan'])(
+      'leaves out the footer on %s',
+      (path) => {
+        window.history.replaceState({}, '', path);
+        renderWithLocalizationProvider(
+          <AppLayout title="Page title">
+            <p>Hello, world!</p>
+          </AppLayout>
+        );
+
+        expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument();
+      }
+    );
+
+    it('leaves out the footer in the split layout on a pairing page', () => {
+      window.history.replaceState({}, '', '/pair/authority/scan_qr');
+      renderWithLocalizationProvider(
+        <AppLayout title="Page title" splitLayout>
+          <p>Hello, world!</p>
+        </AppLayout>
+      );
+
+      expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument();
+    });
+  });
+
+  describe('unified footer', () => {
+    beforeEach(() => {
+      const { useConfig } = require('../../models/hooks');
+      useConfig.mockReturnValue({ featureFlags: { unifiedFooter: true } });
+      window.history.replaceState({}, '', '/signin');
+    });
+
+    afterEach(() => {
+      const { useConfig } = require('../../models/hooks');
+      useConfig.mockReturnValue({ featureFlags: { showLocaleToggle: false } });
+      window.history.replaceState({}, '', '/');
+    });
+
+    it('renders the footer links in the default layout with both toggle flags off', () => {
+      renderWithLocalizationProvider(
+        <AppLayout title="Page title">
+          <p>Hello, world!</p>
+        </AppLayout>
+      );
+
+      const footer = screen.getByRole('contentinfo');
+      expect(footer).toHaveAttribute('data-testid', 'footer');
+      const nav = within(footer).getByRole('navigation', { name: 'Footer' });
+      expect(
+        within(nav)
+          .getAllByRole('link')
+          .map((link) => link.getAttribute('href'))
+      ).toEqual([
+        'https://www.mozilla.org/privacy/websites/',
+        'https://www.mozilla.org/about/legal/terms/services/',
+        'https://support.mozilla.org/products/mozilla-account',
+      ]);
+    });
+
+    it('renders the footer in the split layout', () => {
+      renderWithLocalizationProvider(
+        <AppLayout title="Page title" splitLayout>
+          <p>Hello, world!</p>
+        </AppLayout>
+      );
+
+      expect(screen.getByRole('contentinfo')).toHaveAttribute(
+        'data-testid',
+        'footer'
+      );
+    });
+
+    it('renders the footer while loading', () => {
+      renderWithLocalizationProvider(<AppLayout loading />);
+
+      expect(screen.getByRole('contentinfo')).toBeInTheDocument();
+    });
+
+    it('renders the footer over a CMS background', () => {
+      renderWithLocalizationProvider(
+        <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO_VALID_LINEAR_BG}>
+          <p>Hello, world!</p>
+        </AppLayout>
+      );
+
+      expect(screen.getByRole('contentinfo')).toBeInTheDocument();
+    });
+
+    it('keeps the Mozilla logo in the footer when the CMS sets a header logo', () => {
+      renderWithLocalizationProvider(
+        <AppLayout title="Page title" cmsInfo={MOCK_CMS_INFO_HEADER_LOGO}>
+          <p>Hello, world!</p>
+        </AppLayout>
+      );
+
+      expect(
+        within(screen.getByRole('contentinfo')).getByAltText('Mozilla logo')
+      ).toBeInTheDocument();
+    });
+
+    it.each(['/pair', '/pair/unsupported', '/pair/supplicant/ready_to_scan'])(
+      'leaves out the footer on %s',
+      (path) => {
+        window.history.replaceState({}, '', path);
+        renderWithLocalizationProvider(
+          <AppLayout title="Page title">
+            <p>Hello, world!</p>
+          </AppLayout>
+        );
+
+        expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument();
+      }
+    );
+
+    it('leaves out the footer in the split layout on a pairing page', () => {
+      window.history.replaceState({}, '', '/pair/authority/scan_qr');
+      renderWithLocalizationProvider(
+        <AppLayout title="Page title" splitLayout>
+          <p>Hello, world!</p>
+        </AppLayout>
+      );
+
+      expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument();
     });
   });
 });

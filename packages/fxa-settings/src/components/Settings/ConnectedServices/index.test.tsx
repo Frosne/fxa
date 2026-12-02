@@ -265,6 +265,13 @@ describe('Connected Services', () => {
     });
   });
 
+  it('should show the default icon and no link for Pocket', async () => {
+    await getIconAndServiceLink('Pocket', 'web-icon').then((result) => {
+      expect(result.icon).toBeTruthy();
+      expect(result.link).not.toHaveAttribute('href');
+    });
+  });
+
   it('should show the sync icon and link', async () => {
     await getIconAndServiceLink('Firefox Sync', 'sync-icon').then((result) => {
       expect(result.icon).toBeTruthy();
@@ -631,7 +638,7 @@ describe('Connected Services', () => {
   describe('scope-based sub row', () => {
     const baseMockClient = {
       deviceId: null,
-      sessionTokenId: null,
+      sessionTokenHandle: null,
       refreshTokenId: 'abc123',
       isCurrentSession: false,
       deviceType: null,
@@ -745,4 +752,16 @@ describe('Connected Services', () => {
       expect(screen.getByText('Firefox’s built-in VPN')).toBeInTheDocument();
     });
   });
+
+  it.each(['constructor', '__proto__', 'toString'])(
+    'groups a device named %s',
+    (name) => {
+      const client = { ...MOCK_SERVICES[0], name };
+      const { sortedAndUniqueClients, groupedByName } =
+        sortAndFilterConnectedClients([client, { ...client }]);
+
+      expect(sortedAndUniqueClients).toEqual([client]);
+      expect(groupedByName[name]).toEqual([client, client]);
+    }
+  );
 });

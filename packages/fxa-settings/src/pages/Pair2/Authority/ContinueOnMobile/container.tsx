@@ -12,6 +12,7 @@ import {
 } from '../../../../models';
 import ContinueOnMobile from '.';
 import { navigateWithQuery } from '../../../../lib/utilities';
+import { usePairingIdleTimeout } from '../../usePairingIdleTimeout';
 
 export type ContinueOnMobileContainerProps = {
   integration?: Integration | PairingAuthorityIntegration;
@@ -27,6 +28,7 @@ const ContinueOnMobileContainer = ({
   }
 
   const navigate = useNavigate();
+  usePairingIdleTimeout(integration, '/pair/authority/timeout_and_cancel');
 
   useEffect(() => {
     integration.onStateChange = (state: AuthorityState) => {
@@ -37,7 +39,18 @@ const ContinueOnMobileContainer = ({
         case AuthorityState.Failed:
           // The pairing request is dead — cancelled or timed out — so the
           // authority must not be shown a sign-in to approve for it.
-          navigateWithQuery('/pair/authority/timeout_and_cancel', {}, true);
+          navigateWithQuery(
+            '/pair/authority/timeout_and_cancel',
+            {
+              state: {
+                reason: integration.canceledBySupplicant
+                  ? 'canceled'
+                  : 'unknown',
+                cause: integration.failureCause,
+              },
+            },
+            true
+          );
           break;
         default:
           console.warn('Unexpected state change: ' + state);

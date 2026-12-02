@@ -8,7 +8,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation } from 'react-router';
 import { isEmail } from 'class-validator';
 
-import { isEmailMask } from 'fxa-shared/email/helpers';
+import { isEmailMask } from '@fxa/shared/email';
+import { isSigninEmail } from '../../lib/validation';
 
 import { firefox } from '../../lib/channels/firefox';
 import { AuthUiError, AuthUiErrors } from '../../lib/auth-errors/auth-errors';
@@ -19,10 +20,12 @@ import GleanMetrics from '../../lib/glean';
 import { useValidatedQueryParams, useNavigateWithQuery } from '../../lib/hooks';
 import { ModelValidationErrors } from '../../lib/model-data';
 import { AuthError } from '../../lib/oauth';
+import { queryParamsToMetricsContext } from '../../lib/metrics';
 
 import {
   isOAuthNativeIntegration,
   isProbablyFirefox,
+  PairingAuthorityIntegration,
   useAuthClient,
   useConfig,
   useFtlMsgResolver,
@@ -35,6 +38,7 @@ import { persistAccount, setCurrentAccount } from '../../lib/storage-utils';
 import Index from '.';
 import { getLocalizedEmailValidationErrorMessage } from './errorMessageMapper';
 import { IndexContainerProps, LocationState } from './interfaces';
+import { PasswordlessLocationState } from '../Signin/SigninPasswordlessCode/interfaces';
 import { hardNavigate } from 'fxa-react/lib/utils';
 import { isMobileDevice } from '../../lib/utilities';
 import AppLayout from '../../components/AppLayout';
@@ -101,15 +105,21 @@ const IndexContainer = ({
         tags: {
           source: 'IndexContainer',
           condition: validationError.condition,
+          clientId: integration.getClientId(),
         },
       });
 
       clearEmailParams();
     }
-  }, [validationError]);
+  }, [validationError, integration]);
 
-  const { prefillEmail, deleteAccountSuccess, hasBounced } =
-    location.state || {};
+  const {
+    prefillEmail,
+    deleteAccountSuccess,
+    deleteSyncDataSuccess,
+    hasBounced,
+    emailRequired,
+  } = location.state || {};
 
   // sessionToken is dropped unless verified===true; the browser's flag can be
   // stale (no follow-up fxaLogin after SyncOAuth token-code), so we re-prompt.
@@ -153,8 +163,35 @@ const IndexContainer = ({
   // localStorage to avoid stale closures when checking session state.
   const cachedAccount = currentAccount() || lastStoredAccount();
 
+  // Send the first OTP code here, so a blocked request is reported on the email
+  // form instead of on the code page, which offers no way forward. Returns true
+  // when the code was sent. Other failures return false and fall through to the
+  // code page, which sends again and reports them.
+  const sendPasswordlessCode = useCallback(
+    async (email: string) => {
+      const clientId = integration.getClientId();
+      try {
+        await authClient.passwordlessSendCode(email, {
+          clientId,
+          service: integration.getService(),
+          metricsContext: {
+            ...queryParamsToMetricsContext(flowQueryParams),
+            clientId,
+          },
+        });
+        return true;
+      } catch (error: any) {
+        if (error.errno === AuthUiErrors.REQUEST_BLOCKED.errno) {
+          throw error;
+        }
+        return false;
+      }
+    },
+    [authClient, flowQueryParams, integration]
+  );
+
   const handleSuccessNavigation = useCallback(
-    (
+    async (
       exists: boolean,
       hasLinkedAccount: boolean,
       hasPassword: boolean,
@@ -185,20 +222,30 @@ const IndexContainer = ({
       const canUsePasswordlessNew =
         passwordlessEnabled && passwordlessSupported && !integration.isSync();
 
+      const goToPasswordlessCode = async (
+        extraState: Partial<PasswordlessLocationState>
+      ) => {
+        const codeSent = await sendPasswordlessCode(email);
+        navigateWithQuery(
+          isOAuth
+            ? '/oauth/signin_passwordless_code'
+            : '/signin_passwordless_code',
+          {
+            state: {
+              ...extraState,
+              email,
+              service: integration.getService(),
+              codeSent,
+            },
+          }
+        );
+      };
+
       if (exists) {
         if (canUsePasswordlessExisting) {
           // Existing passwordless account - go to passwordless code page
           // For Sync, SigninPasswordlessCode will redirect to SetPassword after OTP
-          const passwordlessRoute = isOAuth
-            ? '/oauth/signin_passwordless_code'
-            : '/signin_passwordless_code';
-          navigateWithQuery(passwordlessRoute, {
-            state: {
-              email,
-              service: integration.getService(),
-              hasPasskey,
-            },
-          });
+          await goToPasswordlessCode({ hasPasskey });
         } else {
           const signinRoute = isOAuthWebIntegration(integration)
             ? '/oauth/signin'
@@ -216,16 +263,7 @@ const IndexContainer = ({
       } else {
         if (canUsePasswordlessNew) {
           // New account with passwordless support (non-Sync only)
-          const passwordlessRoute = isOAuth
-            ? '/oauth/signin_passwordless_code'
-            : '/signin_passwordless_code';
-          navigateWithQuery(passwordlessRoute, {
-            state: {
-              email,
-              service: integration.getService(),
-              isSignup: true,
-            },
-          });
+          await goToPasswordlessCode({ isSignup: true });
         } else {
           const signupRoute = isOAuthWebIntegration(integration)
             ? '/oauth/signup'
@@ -244,6 +282,7 @@ const IndexContainer = ({
       integration,
       navigateWithQuery,
       queryParamModel,
+      sendPasswordlessCode,
       config.featureFlags?.passwordlessEnabled,
     ]
   );
@@ -265,6 +304,7 @@ const IndexContainer = ({
           break;
         default:
           setErrorBannerMessage(localizedError);
+          setSuccessBannerMessage('');
       }
     },
     [ftlMsgResolver]
@@ -275,7 +315,7 @@ const IndexContainer = ({
       let accountExists;
       let canLinkAccountOk: boolean | undefined = undefined;
       try {
-        if (!isEmail(email)) {
+        if (!isSigninEmail(email)) {
           throw AuthUiErrors.EMAIL_REQUIRED;
         }
 
@@ -294,6 +334,9 @@ const IndexContainer = ({
         accountExists = exists;
 
         if (!exists) {
+          if (!isEmail(email)) {
+            throw AuthUiErrors.EMAIL_REQUIRED;
+          }
           if (isEmailMask(email)) {
             throw AuthUiErrors.EMAIL_MASK_NEW_ACCOUNT;
             // "@firefox" or "@firefox.com" email addresses are not valid
@@ -345,15 +388,7 @@ const IndexContainer = ({
           canLinkAccountOk = true;
         }
 
-        GleanMetrics.emailFirst.submitSuccess({
-          event: {
-            reason: `${accountExists ? 'login' : 'registration'}${
-              isManualSubmission ? '' : '-auto'
-            }`,
-          },
-        });
-
-        handleSuccessNavigation(
+        await handleSuccessNavigation(
           exists,
           hasLinkedAccount,
           hasPassword,
@@ -362,12 +397,20 @@ const IndexContainer = ({
           passwordlessSupported,
           hasPasskey
         );
+
+        GleanMetrics.emailFirst.submitSuccess({
+          event: {
+            reason: `${accountExists ? 'login' : 'registration'}${
+              isManualSubmission ? '' : '-auto'
+            }`,
+          },
+        });
       } catch (error) {
         // If we reach the catch before accountStatusByEmail resolved (e.g. a
         // network error), accountExists is undefined and we can't attribute
         // the failure to login vs registration. Skip the event in that case
         // rather than recording a misleading reason.
-        if (isEmail(email) && typeof accountExists === 'boolean') {
+        if (typeof accountExists === 'boolean') {
           GleanMetrics.emailFirst.submitFail({
             event: {
               reason: `${accountExists ? 'login' : 'registration'}${
@@ -379,6 +422,8 @@ const IndexContainer = ({
         // if email verification fails, clear from params to avoid re-use
         if (!isManualSubmission) {
           clearEmailParams();
+          // A failed auto-submit stays on email-first, so show the form.
+          setIsLoading(false);
         }
         handleEmailSubmissionError(email, error);
       }
@@ -397,13 +442,26 @@ const IndexContainer = ({
 
   // If we just came from another Mozilla accounts page with a prefill email in location state,
   // ignore suggested email. Prefill email is used for clicks on "Use different account" or "Change email".
-  const shouldTrySuggestedEmail = suggestedEmail && !prefillEmail;
+  // After signing out of the current device the success banner is the point
+  // of this page, so a remaining stored account must not be auto-submitted.
+  const shouldTrySuggestedEmail =
+    suggestedEmail && !prefillEmail && !deleteSyncDataSuccess;
 
   useEffect(() => {
-    // Pairing authority flow: redirect to /pair/auth/allow
-    // (Backbone equivalent: app-start.js isDevicePairingAsAuthority() → 'pair/auth/allow')
+    // Pairing authority flow: each protocol version has its own first screen.
+    // Version 2 lives entirely under /pair/authority, so an authority that
+    // lands here mid-flow restarts at the QR rather than dropping into the
+    // legacy v1 screens. Version 1 mirrors Backbone's app-start.js
+    // isDevicePairingAsAuthority() → 'pair/auth/allow'.
     if (integration.type === IntegrationType.PairingAuthority) {
-      navigateWithQuery('/pair/auth/allow');
+      if (
+        integration instanceof PairingAuthorityIntegration &&
+        integration.pairingVersion === 2
+      ) {
+        navigateWithQuery('/pair/authority/scan_qr', { replace: true });
+      } else {
+        navigateWithQuery('/pair/auth/allow');
+      }
       return;
     }
 
@@ -459,6 +517,14 @@ const IndexContainer = ({
   }, [ftlMsgResolver, hasBounced, prefillEmail]);
 
   useEffect(() => {
+    if (prefillEmail && emailRequired) {
+      setTooltipErrorMessage(
+        getLocalizedErrorMessage(ftlMsgResolver, AuthUiErrors.EMAIL_REQUIRED)
+      );
+    }
+  }, [ftlMsgResolver, emailRequired, prefillEmail]);
+
+  useEffect(() => {
     if (deleteAccountSuccess) {
       setSuccessBannerMessage(
         ftlMsgResolver.getMsg(
@@ -468,6 +534,15 @@ const IndexContainer = ({
       );
     }
   }, [ftlMsgResolver, deleteAccountSuccess]);
+
+  useEffect(() => {
+    if (deleteSyncDataSuccess) {
+      // TODO FXA-15112: final copy and .ftl string.
+      setSuccessBannerMessage(
+        'Deleting synced data from Mozilla’s servers. This may take some time.'
+      );
+    }
+  }, [deleteSyncDataSuccess]);
 
   const initialPrefill = prefillEmail || suggestedEmail;
   const isMobile = isMobileDevice();

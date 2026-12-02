@@ -4,12 +4,22 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { useEscKeydownEffect, useChangeFocusEffect } from '../../../lib/hooks';
-import { ReactComponent as CloseIcon } from '@fxa/shared/assets/images/close.svg';
-import { alertContent, alertType, alertVisible } from '../../../models';
+import { ReactComponent as CloseIconLegacy } from '@fxa/shared/assets/images/close.svg';
+import {
+  alertContent,
+  alertGleanId,
+  alertType,
+  alertVisible,
+} from '../../../models';
 import { useReactiveVar } from '../../../lib/reactive-var';
 import { useClickOutsideEffect } from 'fxa-react/lib/hooks';
 import { useLocalization } from '@fluent/react';
 import classNames from 'classnames';
+import GleanMetrics from '../../../lib/glean';
+import { ReactComponent as Close } from '../../Icons/nova/close.min.svg';
+import { withNova } from '../../../lib/nova';
+
+const CloseIcon = withNova(CloseIconLegacy, Close);
 
 /**
  * AlertBar component displays an alert message at the top of the screen.
@@ -27,6 +37,7 @@ export const AlertBar = () => {
   const visible = useReactiveVar(alertVisible);
   const content = useReactiveVar(alertContent);
   const type = useReactiveVar(alertType);
+  const gleanId = useReactiveVar(alertGleanId);
   const insideRef = useClickOutsideEffect<HTMLDivElement>(() => {
     // TODO: cleanup Portal component and references, FXA-2463
     // We don't want to automatically close the alert bar if a modal
@@ -67,6 +78,15 @@ export const AlertBar = () => {
     checkOverflow();
   }, [alertBarInnerRef.current?.scrollHeight]);
 
+  useEffect(() => {
+    if (!visible || !gleanId) return;
+    try {
+      GleanMetrics.alertBar.view({ event: { reason: gleanId } });
+    } catch {
+      // A metrics failure must never block the alert.
+    }
+  }, [visible, content, gleanId]);
+
   const tabFenceRef = useChangeFocusEffect();
   useEscKeydownEffect(() => alertVisible(false));
   const alertBar = visible && (
@@ -92,11 +112,12 @@ export const AlertBar = () => {
             data-testid="alert-bar-inner"
             className={classNames(
               'max-w-full desktop:max-w-2xl w-full desktop:min-w-sm flex shadow-md rounded-sm text-sm font-medium text-grey-700 border border-transparent',
+              'nova:text-default nova:font-semibold nova:rounded-xl nova:shadow nova:min-h-10 nova:items-center',
               {
-                'bg-red-100 error': type === 'error',
-                'bg-blue-50 info': type === 'info',
-                'bg-green-200 success': type === 'success',
-                'bg-orange-50 warning': type === 'warning',
+                'bg-critical error': type === 'error',
+                'bg-information info': type === 'info',
+                'bg-success success': type === 'success',
+                'bg-warning warning': type === 'warning',
               }
             )}
           >
@@ -113,6 +134,7 @@ export const AlertBar = () => {
             <button
               className={classNames(
                 'shrink-0 items-stretch justify-center py-2 px-3 focus-visible:rounded-sm focus-visible-default',
+                'nova:flex nova:items-center nova:w-8 nova:h-8 nova:p-0 nova:me-1 nova:rounded-full nova:transition-colors nova:hover:bg-hover-tint nova:active:bg-hover-tint nova:focus:bg-hover-tint',
                 {
                   'hover:bg-red-200 focus:bg-red-300': type === 'error',
                   'hover:bg-blue-100 focus:bg-blue-200': type === 'info',
@@ -121,13 +143,14 @@ export const AlertBar = () => {
                 }
               )}
               onClick={() => alertVisible(false)}
+              {...(gleanId && { 'data-glean-id': `${gleanId}_close` })}
               title={l10n.getString(
                 'alert-bar-close-message',
                 null,
                 'Close message'
               )}
             >
-              <CloseIcon className="w-3.5" />
+              <CloseIcon className="w-3.5 nova:w-4" />
             </button>
           </div>
         </div>

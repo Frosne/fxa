@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import {
   useNavigateWithQuery,
@@ -80,6 +80,10 @@ const ConfirmSignupCode = ({
   );
   const [resendCodeLoading, setResendCodeLoading] = useState<boolean>(false);
   const [resendCountdown, setResendCountdown] = useState<number>(0);
+  // The code is single-use, so block a resubmit once verifySession succeeds.
+  const [isNavigating, setIsNavigating] = useState<boolean>(false);
+  // Paste auto-submit can start a second attempt while the first is pending.
+  const verifyInFlight = useRef(false);
   const throttle = useThrottle();
 
   const navigateWithQuery = useNavigateWithQuery();
@@ -158,12 +162,21 @@ const ConfirmSignupCode = ({
     }
   }
 
+  function unlockForm() {
+    setIsNavigating(false);
+    verifyInFlight.current = false;
+  }
+
   function clearErrorMessages() {
     setLocalizedErrorBannerHeading('');
     setCodeErrorMessage('');
   }
 
   async function verifySession(code: string) {
+    if (verifyInFlight.current) {
+      return;
+    }
+    verifyInFlight.current = true;
     clearErrorMessages();
     logViewEvent(`flow.${viewName}`, 'submit', REACT_ENTRYPOINT);
     GleanMetrics.signupConfirmation.submit({ event: { reason } });
@@ -177,13 +190,12 @@ const ConfirmSignupCode = ({
         ...(isOAuthIntegration(integration) && {
           scopes: integration.getPermissions(),
         }),
-        // See oauth_client_info in the auth-server for details on service/clientId
-        // Sending up the clientId when the user is not signing in to the browser
-        // is used to show the correct service name in emails
+        // The auth-server expects an RP's client id in `service`; see resolveServiceOrClientId.
         ...(isFirefoxService(service) ? { service } : { service: clientId }),
       };
 
       await session.verifySession(code, options);
+      setIsNavigating(true);
 
       logViewEvent(
         `flow.${viewName}`,
@@ -245,6 +257,7 @@ const ConfirmSignupCode = ({
               unwrapBKey
             );
           if (error) {
+            unlockForm();
             setLocalizedErrorBannerHeading(
               getLocalizedErrorMessage(ftlMsgResolver, error)
             );
@@ -253,9 +266,8 @@ const ConfirmSignupCode = ({
 
           if (integration.isSync()) {
             firefox.fxaOAuthLogin({
-              // OAuth desktop looks at the sync engine list in fxaLogin. Oauth
-              // mobile currently looks at the engines provided here, but should
-              // eventually move to look at fxaLogin as well to prevent FXA-10596.
+              // Read by OAuth mobile. OAuth desktop reads sync engines from fxaLogin.
+              // See comment above OAuthLogin services.
               declinedSyncEngines,
               offeredSyncEngines,
               action: 'signup',
@@ -263,6 +275,7 @@ const ConfirmSignupCode = ({
               redirect,
               state,
               scope,
+              services: integration.getWebChannelServices(),
             });
             // Mobile sync will close the web view, OAuth Desktop mimics DesktopV3 behavior
             if (integration.isFirefoxDesktopClient()) {
@@ -296,6 +309,7 @@ const ConfirmSignupCode = ({
               redirect,
               state,
               scope,
+              services: integration.getWebChannelServices(),
             });
             if (integration.isFirefoxClientServiceVpn()) {
               // Don't navigate mobile users. The client controls the web view
@@ -330,6 +344,7 @@ const ConfirmSignupCode = ({
             // Even if the code submission is successful, show the user this error
             // message if the redirect is invalid to match parity with content-server.
             // This may but may be revisited when we look at our signup flows as a whole.
+            unlockForm();
             setLocalizedErrorBannerHeading(
               webRedirectCheck.localizedInvalidRedirectError
             );
@@ -339,6 +354,7 @@ const ConfirmSignupCode = ({
         }
       }
     } catch (error) {
+      unlockForm();
       GleanMetrics.signupConfirmation.error({
         event: { reason: error.errno?.toString() },
       });
@@ -379,16 +395,18 @@ const ConfirmSignupCode = ({
   const additionalAccessibilityInfo =
     cmsInfo?.shared.additionalAccessibilityInfo;
 
-  const title = cmsInfo?.SignupConfirmCodePage?.pageTitle
-    ? cmsInfo?.SignupConfirmCodePage?.pageTitle
-    : ftlMsgResolver.getMsg(
-        'confirm-signup-code-page-title',
-        'Enter confirmation code'
-      );
+  const cmsPageTitle = cmsInfo?.SignupConfirmCodePage?.pageTitle;
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'confirm-signup-code-page-title-2',
+    'Confirm your email'
+  );
   const splitLayout = cmsInfo?.SignupConfirmCodePage?.splitLayout;
 
   return (
-    <AppLayout {...{ cmsInfo, title, splitLayout, setCurrentSplitLayout }}>
+    <AppLayout
+      {...{ cmsInfo, cmsPageTitle, splitLayout, setCurrentSplitLayout }}
+      title={localizedPageTitle}
+    >
       {cmsInfo ? (
         <>
           {cmsInfo.shared.logoUrl && cmsInfo.shared.logoAltText && (
@@ -458,10 +476,11 @@ const ConfirmSignupCode = ({
             color: cmsInfo?.shared.buttonColor,
           },
           isThrottled: throttle.isThrottled,
+          disabled: isNavigating,
         }}
       />
 
-      <div className="animate-delayed-fade-in opacity-0 text-grey-500 text-sm inline-flex gap-1">
+      <div className="animate-delayed-fade-in opacity-0 text-grey-500 nova:text-deemphasized text-sm inline-flex gap-1">
         <FtlMsg id="confirm-signup-code-code-expired">
           <p>Code expired?</p>
         </FtlMsg>

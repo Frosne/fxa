@@ -13,17 +13,16 @@ const config = require('../config').default.getProperties();
 const crypto = require('crypto');
 const { AppError: error } = require('@fxa/accounts/errors');
 const knownIpLocation = require('./known-ip-location');
-const { normalizeEmail } = require('fxa-shared').email.helpers;
+const { normalizeEmail } = require('@fxa/shared/email');
 const { Container } = require('typedi');
 const { AccountEventsManager } = require('../lib/account-events');
 const { gleanMetrics } = require('../lib/metrics/glean');
-const { PriceManager } = require('@fxa/payments/customer');
 const { ProductConfigurationManager } = require('@fxa/shared/cms');
 
 // Patch Account.metricsEnabled before loading amplitude (replicates what
 // proxyquire used to do without replacing the entire auth models module).
-// Guard: some test files mock 'fxa-shared/db/models/auth' as {} before this runs.
-const _authModels = require('fxa-shared/db/models/auth');
+// Guard: some test files mock '@fxa/shared/db/mysql/legacy/models/auth' as {} before this runs.
+const _authModels = require('@fxa/shared/db/mysql/legacy/models/auth');
 const _Account = _authModels.Account;
 let _origMetricsEnabled;
 if (_Account) {
@@ -84,6 +83,7 @@ const DB_METHOD_NAMES = [
   'deleteRecoveryKey',
   'deleteTotpToken',
   'devices',
+  'deviceCount',
   'device',
   'emailBounces',
   'emailRecord',
@@ -206,6 +206,7 @@ const MAILER_METHOD_NAMES = [
 const METRICS_CONTEXT_METHOD_NAMES = [
   'clear',
   'gather',
+  'getStashed',
   'propagate',
   'setFlowCompleteSignal',
   'stash',
@@ -356,7 +357,6 @@ module.exports = {
   mockAppStoreSubscriptions,
   mockAccountEventsManager,
   unMockAccountEventsManager,
-  mockPriceManager,
   mockProductConfigurationManager,
   mockOAuthClientInfo,
 };
@@ -582,6 +582,10 @@ function mockDB(data, errors) {
     devices: jest.fn((uid) => {
       assert.ok(typeof uid === 'string');
       return Promise.resolve(data.devices || []);
+    }),
+    deviceCount: jest.fn((uid) => {
+      assert.ok(typeof uid === 'string');
+      return Promise.resolve(data.deviceCount ?? 0);
     }),
     device: jest.fn((uid, deviceId) => {
       assert.ok(typeof uid === 'string');
@@ -895,6 +899,8 @@ function mockMetricsContext(methods) {
         });
       }),
 
+    getStashed: methods.getStashed || jest.fn(() => Promise.resolve({})),
+
     setFlowCompleteSignal: jest.fn(function (flowCompleteSignal) {
       if (this.payload && this.payload.metricsContext) {
         this.payload.metricsContext.flowCompleteSignal = flowCompleteSignal;
@@ -1007,6 +1013,7 @@ function mockRequest(data, errors) {
     query: data.query || {},
     setMetricsFlowCompleteSignal: metricsContext.setFlowCompleteSignal,
     stashMetricsContext: metricsContext.stash,
+    getStashedMetricsContext: metricsContext.getStashed,
     validateMetricsContext: metricsContext.validate,
   };
 }
@@ -1109,14 +1116,6 @@ function mockGlean() {
   }
 
   return glean;
-}
-
-function mockPriceManager() {
-  const priceManager = {
-    retrieve: jest.fn(),
-  };
-  Container.set(PriceManager, priceManager);
-  return priceManager;
 }
 
 function mockProductConfigurationManager() {

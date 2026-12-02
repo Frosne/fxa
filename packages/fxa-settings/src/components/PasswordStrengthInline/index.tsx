@@ -3,10 +3,16 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import React, { useMemo } from 'react';
-import { ReactComponent as PassedIcon } from './icon-check.svg';
-import { ReactComponent as Failed } from './icon-x.svg';
+import { ReactComponent as PassedIconLegacy } from './icon-check.svg';
+import { ReactComponent as FailedLegacy } from './icon-x.svg';
 import { FtlMsg } from 'fxa-react/lib/utils';
 import { PasswordFormType } from '../FormPasswordWithInlineCriteria';
+import { ReactComponent as Checkmark } from '../Icons/nova/checkmark.min.svg';
+import { ReactComponent as Close } from '../Icons/nova/close.min.svg';
+import { withNova } from '../../lib/nova';
+
+const PassedIcon = withNova(PassedIconLegacy, Checkmark);
+const Failed = withNova(FailedLegacy, Close);
 
 export type PasswordStrengthInlineProps = {
   isPasswordEmpty: boolean;
@@ -21,9 +27,17 @@ export type PasswordStrengthInlineProps = {
 
 const ValidationIcon = ({ hasError }: { hasError: boolean }) => {
   return hasError ? (
-    <Failed role="img" className="inline-block" aria-label="failed" />
+    <Failed
+      role="img"
+      className="inline-block nova:w-3 nova:h-3 nova:text-icon-critical"
+      aria-label="failed"
+    />
   ) : (
-    <PassedIcon role="img" className="inline-block" aria-label="passed" />
+    <PassedIcon
+      role="img"
+      className="inline-block nova:w-3 nova:h-3 nova:text-icon-success"
+      aria-label="passed"
+    />
   );
 };
 
@@ -37,8 +51,12 @@ export const PasswordStrengthInline = ({
   passwordFormType,
   requirePasswordConfirmation,
 }: PasswordStrengthInlineProps) => {
+  const isNewPasswordForm =
+    passwordFormType === 'reset' ||
+    passwordFormType === 'force-password-change';
+
   const passwordInstruction = useMemo(() => {
-    if (passwordFormType === 'reset') {
+    if (isNewPasswordForm) {
       return (
         <FtlMsg id="password-strength-long-instruction">
           <p className="mb-2 text-start">
@@ -54,7 +72,7 @@ export const PasswordStrengthInline = ({
         <p className="mb-2 text-start">Pick a strong password:</p>
       </FtlMsg>
     );
-  }, [passwordFormType]);
+  }, [isNewPasswordForm]);
 
   return (
     <div
@@ -63,11 +81,14 @@ export const PasswordStrengthInline = ({
       aria-live="polite"
     >
       {passwordInstruction}
-      <ul className="mt-2 mb-2 text-grey-400 dark:text-grey-200">
+      <ul className="mt-2 mb-2 text-deemphasized">
         <li data-testid="password-min-char-req" className="flex -mb-1">
           <span className="w-7 h-7 text-center">
-            {isPasswordEmpty && '•'}
-            {!isPasswordEmpty && <ValidationIcon hasError={isTooShort} />}
+            {isPasswordEmpty ? (
+              <span translate="no">•</span>
+            ) : (
+              <ValidationIcon hasError={isTooShort} />
+            )}
           </span>
           <FtlMsg id="password-strength-inline-min-length">
             <span className="ps-2">At least 8 characters</span>
@@ -75,8 +96,9 @@ export const PasswordStrengthInline = ({
         </li>
         <li data-testid="password-not-email-req" className="flex -mb-1">
           <span className="w-7 h-7 text-center">
-            {isPasswordEmpty && '•'}
-            {!isPasswordEmpty && (
+            {isPasswordEmpty ? (
+              <span translate="no">•</span>
+            ) : (
               <ValidationIcon hasError={!isTooShort && isSameAsEmail} />
             )}
           </span>
@@ -86,18 +108,22 @@ export const PasswordStrengthInline = ({
         </li>
         <li data-testid="password-not-common-req" className="flex -mb-1">
           <span className="w-7 h-7 text-center">
-            {isPasswordEmpty && '•'}
-            {!isPasswordEmpty && <ValidationIcon hasError={isCommon} />}
+            {isPasswordEmpty ? (
+              <span translate="no">•</span>
+            ) : (
+              <ValidationIcon hasError={isCommon} />
+            )}
           </span>
           <FtlMsg id="password-strength-inline-not-common">
             <span className="ps-2">Not a commonly used password</span>
           </FtlMsg>
         </li>
-        {isUnconfirmed !== undefined && passwordFormType === 'reset' && (
+        {isUnconfirmed !== undefined && isNewPasswordForm && (
           <li data-testid="passwords-match" className="flex">
             <span className="w-7 h-7 text-center">
-              {(isPasswordEmpty || isConfirmedPasswordEmpty) && '•'}
-              {!(isPasswordEmpty || isConfirmedPasswordEmpty) && (
+              {isPasswordEmpty || isConfirmedPasswordEmpty ? (
+                <span translate="no">•</span>
+              ) : (
                 <ValidationIcon hasError={isUnconfirmed} />
               )}
             </span>
@@ -114,8 +140,9 @@ export const PasswordStrengthInline = ({
             passwordFormType === 'post-verify-set-password') && (
             <li data-testid="passwords-match" className="flex">
               <span className="w-7 h-7 text-center">
-                {(isPasswordEmpty || isConfirmedPasswordEmpty) && '•'}
-                {!(isPasswordEmpty || isConfirmedPasswordEmpty) && (
+                {isPasswordEmpty || isConfirmedPasswordEmpty ? (
+                  <span translate="no">•</span>
+                ) : (
                   <ValidationIcon hasError={isUnconfirmed} />
                 )}
               </span>

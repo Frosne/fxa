@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import { useLocation } from 'react-router';
+import { isEmail } from 'class-validator';
 import {
   useNavigateWithQuery,
   UseFxAStatusResult,
@@ -14,7 +15,6 @@ import {
   useAuthClient,
   useFtlMsgResolver,
   useConfig,
-  useSession,
   useSensitiveDataClient,
   isOAuthIntegration,
   isOAuthNativeIntegrationSync,
@@ -53,6 +53,7 @@ import { MetricsContext } from '@fxa/shared/metrics/glean';
 import {
   getHandledError,
   getLocalizedErrorMessage,
+  HandledError,
 } from '../../lib/error-utils';
 import { SensitiveDataClient } from '../../lib/sensitive-data-client';
 import { Constants } from '../../lib/constants';
@@ -137,6 +138,7 @@ const SigninContainer = ({
   flowQueryParams,
   useFxAStatusResult,
   isSignedIntoFirefox = false,
+  hasBrowserAccount = false,
   setCurrentSplitLayout,
 }: {
   integration: Integration;
@@ -144,6 +146,7 @@ const SigninContainer = ({
   flowQueryParams?: QueryParams;
   useFxAStatusResult: UseFxAStatusResult;
   isSignedIntoFirefox?: boolean;
+  hasBrowserAccount?: boolean;
   setCurrentSplitLayout?: (value: boolean) => void;
 }) => {
   const config = useConfig();
@@ -153,7 +156,6 @@ const SigninContainer = ({
   const location = useLocation() as ReturnType<typeof useLocation> & {
     state?: LocationState;
   };
-  const session = useSession();
   const sensitiveDataClient = useSensitiveDataClient();
 
   const { queryParamModel, validationError } = useValidatedQueryParams(
@@ -276,6 +278,12 @@ const SigninContainer = ({
               service: integration.getService(),
             });
             if (!exists) {
+              if (!isEmail(email)) {
+                navigateWithQuery('/', {
+                  state: { prefillEmail: email, emailRequired: true },
+                });
+                return;
+              }
               // For new accounts, passwordless requires the feature flag + server support
               // The forcePasswordless query param will be respected if it's provided
               const passwordlessEnabled =
@@ -340,15 +348,10 @@ const SigninContainer = ({
 
   const { avatarData, avatarLoading } = useSigninAvatar(sessionToken);
 
-  // For Firefox non-Sync flows, validate the cached session token before rendering.
-  // This is because if users "sign out" from the browser menu, FxA doesn't know
-  // about it (and can't, because even with a web channel message, FxA would need
-  // to be pulled up in a tab) and Fx non-Sync flows will see cached sign-in.
-  // This provides those users with slightly less friction since they'd see an error
-  // message and then be asked to enter their password. If the session token is
-  // invalid, we discard it so the user sees the password field right away.
+  // A browser-menu sign-out leaves a dead token in local storage that FxA can't
+  // know about, so discard it before Firefox flows try to use it.
   const needsSessionValidation =
-    integration.isFirefoxNonSync() && !!sessionToken;
+    (integration.isSync() || integration.isFirefoxNonSync()) && !!sessionToken;
   const [sessionValidationComplete, setSessionValidationComplete] = useState(
     !needsSessionValidation
   );
@@ -365,13 +368,21 @@ const SigninContainer = ({
     }
 
     (async () => {
-      const isValid = await session.isValid(sessionToken!);
-      if (!isValid) {
-        discardSessionToken();
+      try {
+        await authClient.sessionStatus(sessionToken!);
+      } catch (error) {
+        // Keep the token for other errors; cachedSignIn handles them.
+        const isDeadToken =
+          error?.errno === AuthUiErrors.INVALID_TOKEN.errno ||
+          error?.errno === AuthUiErrors.UNKNOWN_ACCOUNT.errno;
+        // Another tab may have stored a new token while the check was in flight.
+        if (isDeadToken && currentAccount()?.sessionToken === sessionToken) {
+          discardSessionToken();
+        }
       }
       setSessionValidationComplete(true);
     })();
-  }, [needsSessionValidation, session, sessionToken]);
+  }, [needsSessionValidation, authClient, sessionToken]);
 
   const beginSigninHandler: BeginSigninHandler = useCallback(
     async (email: string, password: string) => {
@@ -451,12 +462,7 @@ const SigninContainer = ({
         authClient,
         options,
         sensitiveDataClient,
-        async (correctedEmail: string) => {
-          return {
-            v1Credentials: await getCredentials(correctedEmail, password),
-            v2Credentials: v2Credentials,
-          };
-        }
+        (correctedEmail: string) => getCredentials(correctedEmail, password)
       );
 
       if ('data' in result && result.data) {
@@ -701,6 +707,7 @@ const SigninContainer = ({
         flowQueryParams,
         useFxAStatusResult,
         isSignedIntoFirefox,
+        hasBrowserAccount,
         setCurrentSplitLayout,
         passwordlessSupported: accountStatus.passwordlessSupported,
         skipPasswordlessRedirect,
@@ -745,12 +752,9 @@ export async function trySignIn(
     originalLoginEmail?: string;
   },
   sensitiveDataClient: SensitiveDataClient,
-  onRetryCorrectedEmail?: (correctedEmail: string) => Promise<{
-    v1Credentials: { authPW: string; unwrapBKey: string };
-    v2Credentials:
-      | { authPW: string; unwrapBKey: string; clientSalt: string }
-      | undefined;
-  }>
+  onRetryCorrectedEmail?: (
+    correctedEmail: string
+  ) => Promise<{ authPW: string; unwrapBKey: string }>
 ) {
   try {
     const authPW = v2Credentials?.authPW || v1Credentials.authPW;
@@ -811,6 +815,15 @@ export async function trySignIn(
   } catch (error) {
     const result = getHandledError(error);
 
+    // A v2 authPW is salted with clientSalt, not the email, so a retry with the
+    // signup email would send the same authPW: 120 here is a wrong password.
+    if (
+      v2Credentials &&
+      result.error.errno === AuthUiErrors.INCORRECT_EMAIL_CASE.errno
+    ) {
+      return { error: AuthUiErrors.INCORRECT_PASSWORD as HandledError };
+    }
+
     // Special case for incorrect email error.
     if (
       onRetryCorrectedEmail &&
@@ -820,14 +833,14 @@ export async function trySignIn(
       result.error.email != null &&
       result.error.email !== email
     ) {
-      const { v1Credentials, v2Credentials } = await onRetryCorrectedEmail(
+      const correctedV1Credentials = await onRetryCorrectedEmail(
         result.error.email
       );
       // Try one more time with the corrected email
       return await trySignIn(
         result.error.email,
-        v1Credentials,
-        v2Credentials,
+        correctedV1Credentials,
+        undefined,
         authClient,
         {
           ...options,

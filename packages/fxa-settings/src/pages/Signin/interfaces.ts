@@ -9,14 +9,17 @@ import { AuthUiError } from '../../lib/auth-errors/auth-errors';
 import { BeginSigninError } from '../../lib/error-utils';
 import { AccountAvatar } from '../../lib/interfaces';
 import { FinishOAuthFlowHandler } from '../../lib/oauth/hooks';
-import { PasskeyMetricsSurface } from '../../lib/passkeys/signin-flow';
+import type {
+  PasskeyFallbackCause,
+  PasskeyMetricsSurface,
+} from '../../lib/passkeys/signin-flow';
 import { MozServices } from '../../lib/types';
 import type { NavigateFunction } from 'react-router';
 import { Integration } from '../../models';
 import { QueryParams } from '../..';
 import { UseFxAStatusResult } from '../../lib/hooks';
 import AuthClient from 'fxa-auth-client/browser';
-import type { PairGleanReason } from 'fxa-shared/metrics/glean/pair-reasons';
+import type { PairGleanReason } from '../../lib/glean/pair-reasons';
 import type { PasswordCreationReason } from '../PostVerify/SetPassword/interfaces';
 
 export interface AvatarResponse {
@@ -102,6 +105,7 @@ export type SigninOAuthIntegration = Pick<
   | 'isFirefoxMobileClient'
   | 'isFirefoxDesktopClient'
   | 'getLegalTerms'
+  | 'isUntrusted'
 >;
 
 export interface LocationState {
@@ -133,7 +137,7 @@ interface SigninSharedProps {
   localizedSuccessBannerHeading?: string;
   localizedSuccessBannerDescription?: string;
   flowQueryParams?: QueryParams;
-  isSignedIntoFirefox?: boolean;
+  hasBrowserAccount?: boolean;
   setCurrentSplitLayout?: (value: boolean) => void;
 }
 
@@ -262,6 +266,8 @@ export interface NavigationOptions {
   };
   // unwrapBKey is included if integration.wantsKeys()
   unwrapBKey?: hexstring;
+  // Hex kB already recovered client-side (passkey wrap). Sync OAuth only.
+  kB?: hexstring;
   integration: SigninIntegration;
   finishOAuthFlowHandler: FinishOAuthFlowHandler;
   redirectTo?: string;
@@ -355,4 +361,9 @@ export interface SigninLocationState {
    * events.
    */
   passkeySurface?: PasskeyMetricsSurface;
+  /**
+   * Why SigninPasskeyFallback was reached. Decides whether the unusable-wrap
+   * banner shows.
+   */
+  passkeyFallbackCause?: PasskeyFallbackCause;
 }

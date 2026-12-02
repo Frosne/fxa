@@ -2,7 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { createTestServer, TestServerInstance } from '../support/helpers/test-server';
+import {
+  createTestServer,
+  TestServerInstance,
+} from '../support/helpers/test-server';
 
 const Client = require('../client')();
 
@@ -37,7 +40,11 @@ describe.each(testVersions)(
         const email = server.uniqueEmail();
         const password = 'foobar';
         const client = await Client.createAndVerify(
-          server.publicUrl, email, password, server.mailbox, testOptions
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
+          testOptions
         );
 
         await client.sessionStatus();
@@ -57,24 +64,29 @@ describe.each(testVersions)(
       it('deletes a different custom token', async () => {
         const email = server.uniqueEmail();
         const password = 'foobar';
-        const client = await Client.create(server.publicUrl, email, password, testOptions);
+        const client = await Client.createAndVerify(
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
+          testOptions
+        );
 
         const sessionTokenCreate = client.sessionToken;
-        const sessions = await client.api.sessions(sessionTokenCreate);
-        const tokenId = sessions[0].id;
-
         const c = await client.login();
         const sessionTokenLogin = c.sessionToken;
 
-        const status = await client.api.sessionStatus(sessionTokenCreate);
-        expect(status.uid).toBeTruthy();
+        const clients = await client.api.attachedClients(sessionTokenCreate);
+        const handle = clients.find(
+          (c: any) => c.sessionTokenHandle && !c.isCurrentSession
+        ).sessionTokenHandle;
 
-        await client.api.sessionDestroy(sessionTokenLogin, {
-          customSessionToken: tokenId,
+        await client.api.sessionDestroy(sessionTokenCreate, {
+          customSessionTokenHandle: handle,
         });
 
         try {
-          await client.api.sessionStatus(sessionTokenCreate);
+          await client.api.sessionStatus(sessionTokenLogin);
           throw new Error('got status with destroyed session');
         } catch (err: any) {
           expect(err.code).toBe(401);
@@ -82,10 +94,49 @@ describe.each(testVersions)(
         }
       });
 
+      it('refuses an unverified session that targets another session', async () => {
+        const email = server.uniqueEmail();
+        const password = 'foobar';
+        const client = await Client.createAndVerify(
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
+          testOptions
+        );
+
+        const sessionTokenCreate = client.sessionToken;
+        const clients = await client.api.attachedClients(sessionTokenCreate);
+        const handle = clients.find(
+          (c: any) => c.isCurrentSession
+        ).sessionTokenHandle;
+
+        const c = await client.login();
+        const sessionTokenLogin = c.sessionToken;
+
+        try {
+          await client.api.sessionDestroy(sessionTokenLogin, {
+            customSessionTokenHandle: handle,
+          });
+          throw new Error('unverified session destroyed another session');
+        } catch (err: any) {
+          expect(err.code).toBe(400);
+          expect(err.errno).toBe(138);
+        }
+
+        const status = await client.api.sessionStatus(sessionTokenCreate);
+        expect(status.uid).toBeTruthy();
+      });
+
       it('fails with a bad custom token', async () => {
         const email = server.uniqueEmail();
         const password = 'foobar';
-        const client = await Client.create(server.publicUrl, email, password, testOptions);
+        const client = await Client.create(
+          server.publicUrl,
+          email,
+          password,
+          testOptions
+        );
 
         const sessionTokenCreate = client.sessionToken;
         const c = await client.login();
@@ -98,7 +149,7 @@ describe.each(testVersions)(
         // With async/await we must catch errors from either call.
         try {
           await client.api.sessionDestroy(sessionTokenLogin, {
-            customSessionToken:
+            customSessionTokenHandle:
               'eff779f59ab974f800625264145306ce53185bb22ee01fe80280964ff2766504',
           });
           await client.api.sessionStatus(sessionTokenCreate);
@@ -107,7 +158,7 @@ describe.each(testVersions)(
           expect(err.code).toBe(401);
           expect(err.errno).toBe(110);
           expect(err.error).toBe('Unauthorized');
-          expect(err.message).toBe('The authentication token could not be found');
+          expect(err.message).toBe('Invalid session token');
         }
       });
     });
@@ -117,7 +168,11 @@ describe.each(testVersions)(
         const email = server.uniqueEmail();
         const password = 'foobar';
         const client1 = await Client.createAndVerify(
-          server.publicUrl, email, password, server.mailbox, testOptions
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
+          testOptions
         );
 
         const client2 = await client1.duplicate();
@@ -150,7 +205,12 @@ describe.each(testVersions)(
       it('creates independent verification state for the new token', async () => {
         const email = server.uniqueEmail();
         const password = 'foobar';
-        const client1 = await Client.create(server.publicUrl, email, password, testOptions);
+        const client1 = await Client.create(
+          server.publicUrl,
+          email,
+          password,
+          testOptions
+        );
         const client2 = await client1.duplicate();
 
         expect(client1.verified).toBeFalsy();
@@ -183,7 +243,10 @@ describe.each(testVersions)(
         const email = server.uniqueEmail();
         const password = 'foobar';
         const client = await Client.createAndVerify(
-          server.publicUrl, email, password, server.mailbox,
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
           { ...testOptions, keys: true }
         );
 
@@ -205,7 +268,11 @@ describe.each(testVersions)(
         const email = server.uniqueEmail();
         const password = 'foobar';
         const client = await Client.createAndVerify(
-          server.publicUrl, email, password, server.mailbox, testOptions
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
+          testOptions
         );
 
         await client.setupCredentials(email, 'fiibar');
@@ -225,7 +292,12 @@ describe.each(testVersions)(
       it('has sane account-verification behaviour', async () => {
         const email = server.uniqueEmail();
         const password = 'foobar';
-        const client = await Client.create(server.publicUrl, email, password, testOptions);
+        const client = await Client.create(
+          server.publicUrl,
+          email,
+          password,
+          testOptions
+        );
         expect(client.verified).toBeFalsy();
 
         // Clear the verification email, without verifying.
@@ -247,7 +319,10 @@ describe.each(testVersions)(
         const email = server.uniqueEmail();
         const password = 'foobar';
         await Client.createAndVerify(
-          server.publicUrl, email, password, server.mailbox,
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
           { ...testOptions, keys: false }
         );
 
@@ -288,7 +363,10 @@ describe.each(testVersions)(
         const email = server.uniqueEmail();
         const password = 'foobar';
         const client = await Client.createAndVerify(
-          server.publicUrl, email, password, server.mailbox,
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
           { ...testOptions, keys: true }
         );
 
@@ -307,7 +385,11 @@ describe.each(testVersions)(
         const email = server.uniqueEmail();
         const password = 'testx';
         const c = await Client.createAndVerify(
-          server.publicUrl, email, password, server.mailbox, testOptions
+          server.publicUrl,
+          email,
+          password,
+          server.mailbox,
+          testOptions
         );
         const uid = c.uid;
         await c.login();

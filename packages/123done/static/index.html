@@ -105,6 +105,9 @@
           height="70"
         />
         <h1>123done</h1>
+        <p id="untrusted-badge" class="untrusted-badge" hidden>
+          Untrusted OAuth client
+        </p>
 
         <button
           class="btn btn-large btn-info btn-persona sign-in-button signup"
@@ -237,6 +240,12 @@
           <div id="introspect-amr"></div>
         </div>
       </div>
+    </section>
+
+    <section class="capabilities-data">
+      <h4>Capabilities</h4>
+      <ul id="capabilities"></ul>
+      <a href="/api/webhook_events" target="_blank">Webhook events</a>
     </section>
 
     <section class="keys-data">

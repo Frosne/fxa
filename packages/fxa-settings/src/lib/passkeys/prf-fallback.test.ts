@@ -12,6 +12,7 @@ import {
   extractPrfOutput,
 } from './prf-fallback';
 import { createCredential, getCredential } from './webauthn';
+import { MAC_FIREFOX_UA } from '../test-utils';
 import type {
   PublicKeyCredentialCreationOptionsJSON,
   PublicKeyCredentialRequestOptionsJSON,
@@ -216,6 +217,23 @@ describe('createCredentialWithPrfFallback', () => {
     expect(mockCreateCredential).toHaveBeenCalledTimes(1);
   });
 
+  it('does not retry an UnknownError on macOS and rethrows it', async () => {
+    const userAgent = jest
+      .spyOn(navigator, 'userAgent', 'get')
+      .mockReturnValue(MAC_FIREFOX_UA);
+    try {
+      const unknown = new DOMException('unknown', 'UnknownError');
+      mockCreateCredential.mockRejectedValueOnce(unknown);
+
+      await expect(
+        createCredentialWithPrfFallback(optionsWithPrf)
+      ).rejects.toBe(unknown);
+      expect(mockCreateCredential).toHaveBeenCalledTimes(1);
+    } finally {
+      userAgent.mockRestore();
+    }
+  });
+
   it('surfaces the retry error when the second attempt also fails', async () => {
     const second = new DOMException('still broken', 'UnknownError');
     mockCreateCredential
@@ -412,9 +430,21 @@ describe('extractPrfSupport', () => {
 });
 
 describe('stripPrfResults', () => {
-  it('removes the prf results from clientExtensionResults', () => {
+  it('removes prf when results is its only key', () => {
     const stripped = stripPrfResults(assertionWithPrfOutput);
-    expect(stripped.clientExtensionResults).not.toHaveProperty('prf');
+    expect(stripped.clientExtensionResults).toEqual({});
+  });
+
+  it('keeps prf.enabled', () => {
+    const stripped = stripPrfResults({
+      ...assertionResult,
+      clientExtensionResults: {
+        prf: { enabled: true, results: { first: new ArrayBuffer(32) } },
+      },
+    });
+    expect(stripped.clientExtensionResults).toEqual({
+      prf: { enabled: true },
+    });
   });
 
   it('preserves other clientExtensionResults entries', () => {
@@ -432,6 +462,14 @@ describe('stripPrfResults', () => {
 
   it('returns the same reference when there is no prf result', () => {
     expect(stripPrfResults(assertionResult)).toBe(assertionResult);
+  });
+
+  it('returns the same reference when prf has no results', () => {
+    const registration = {
+      ...assertionResult,
+      clientExtensionResults: { prf: { enabled: true } },
+    };
+    expect(stripPrfResults(registration)).toBe(registration);
   });
 });
 

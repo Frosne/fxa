@@ -71,7 +71,9 @@ describe('#integration - Redis', () => {
       await redis.touchSessionToken(uid, sessionToken);
       await redis.touchSessionToken(uid, { ...sessionToken, id: 'token2' });
       const tokens = await redis.getSessionTokens(uid);
-      expect(Object.keys(tokens)).toEqual([sessionToken.id, 'token2']);
+      expect(Object.keys(tokens).sort()).toEqual(
+        [sessionToken.id, 'token2'].sort()
+      );
     });
 
     it('updates existing tokens with new data', async () => {
@@ -184,7 +186,9 @@ describe('#integration - Redis', () => {
     it('does nothing for unknown token ids', async () => {
       await redis.pruneSessionTokens(uid, ['x', 'y']);
       const tokens = await redis.getSessionTokens(uid);
-      expect(Object.keys(tokens)).toEqual([sessionToken.id, 'token2']);
+      expect(Object.keys(tokens).sort()).toEqual(
+        [sessionToken.id, 'token2'].sort()
+      );
     });
 
     it('deletes a given token id', async () => {
@@ -197,6 +201,61 @@ describe('#integration - Redis', () => {
       await redis.pruneSessionTokens(uid, [sessionToken.id, 'token2']);
       const rawData = await redis.get(uid);
       expect(rawData).toBeNull();
+    });
+
+    it('skips the prune when a token is touched between its read and write', async () => {
+      // The first prune creates the prune connection, which the spy below needs.
+      await redis.pruneSessionTokens(uid, []);
+      const pruneRedis = redis.pruneRedis;
+      const get = pruneRedis.get.bind(pruneRedis);
+      // Another client adds token3 right after the prune reads the key, so the
+      // key changes between the prune's WATCH and its EXEC.
+      jest.spyOn(pruneRedis, 'get').mockImplementationOnce(async (key) => {
+        const value = await get(key);
+        await redis.touchSessionToken(uid, { ...sessionToken, id: 'token3' });
+        return value;
+      });
+
+      // WATCH aborts the EXEC, and the prune gives up without retrying.
+      await redis.pruneSessionTokens(uid, ['token2']);
+
+      // token3 survives because the prune's stale copy was never written.
+      // token2 survives because the prune was skipped.
+      const tokens = await redis.getSessionTokens(uid);
+      expect(Object.keys(tokens).sort()).toEqual(
+        [sessionToken.id, 'token2', 'token3'].sort()
+      );
+    });
+
+    describe('when pruneSessionTokensServerSide is false', () => {
+      const luaRedis = require('./redis')(
+        {
+          ...config.redis.accessTokens,
+          ...config.redis.sessionTokens,
+          password: config.redis.password,
+          prefix,
+          recordLimit,
+          maxttl,
+          pruneSessionTokensServerSide: false,
+        },
+        createMock<AuthLogger>()
+      );
+
+      afterAll(async () => {
+        await luaRedis.close();
+      });
+
+      it('deletes a given token id with the Lua script', async () => {
+        await luaRedis.pruneSessionTokens(uid, ['token2']);
+        const tokens = await redis.getSessionTokens(uid);
+        expect(Object.keys(tokens)).toEqual([sessionToken.id]);
+        expect(luaRedis.pruneRedis).toBeUndefined();
+      });
+
+      it('deletes the uid record when no tokens remain', async () => {
+        await luaRedis.pruneSessionTokens(uid, [sessionToken.id, 'token2']);
+        expect(await redis.get(uid)).toBeNull();
+      });
     });
   });
 
@@ -531,6 +590,7 @@ describe('Redis down', () => {
   });
 
   afterAll(() => {
+    downRedis.pruneRedis?.disconnect();
     downRedis.redis.disconnect();
   });
 
@@ -548,9 +608,9 @@ describe('Redis down', () => {
   });
 
   describe('pruneSessionTokens', () => {
-    it('throws a timeout error', async () => {
+    it('rejects when Redis does not answer', async () => {
       await expect(downRedis.pruneSessionTokens(uid)).rejects.toThrow(
-        'redis timeout'
+        'Command timed out'
       );
     });
   });

@@ -5,6 +5,7 @@
 // `grant.js` captures `JWT_ACCESS_TOKENS_ENABLED` and the allow-list at
 // module load, so the config is fixed once here. validateRequestedGrant
 // tests don't depend on those values; generateTokens tests do.
+let mockSubscriptionsEnabled = true;
 jest.mock('../../config', () => {
   const realConfig = jest.requireActual('../../config').config;
   return {
@@ -15,6 +16,8 @@ jest.mock('../../config', () => {
             return true;
           case 'oauthServer.jwtAccessTokens.enabledClientIds':
             return ['9876543210'];
+          case 'subscriptions.enabled':
+            return mockSubscriptionsEnabled;
           default:
             return realConfig.get(key);
         }
@@ -47,10 +50,9 @@ jest.mock('./jwt', () => ({
   },
 }));
 
-import fxaShared from 'fxa-shared';
+import { scopeSetHelpers as ScopeSet } from '@fxa/accounts/oauth';
 import { Container } from 'typedi';
 
-const ScopeSet = (fxaShared as any).oauth.scopes;
 import * as grantModule from './grant';
 import * as mockDBModule from './db';
 import * as mockJWTAccessTokenModule from './jwt_access_token';
@@ -183,6 +185,54 @@ describe('validateRequestedGrant', () => {
         requestedGrant
       )
     ).rejects.toThrow('Requested scopes are not allowed');
+  });
+
+  describe('untrusted client scopes', () => {
+    const UNTRUSTED_CLIENT = { ...CLIENT, trusted: false };
+
+    it('grants profile:avatar alongside the other allowed scopes', async () => {
+      const scopes = [
+        'openid',
+        'profile:email',
+        'profile:display_name',
+        'profile:avatar',
+      ];
+      const grant = await validateRequestedGrant(CLAIMS, UNTRUSTED_CLIENT, {
+        scope: ScopeSet.fromArray(scopes),
+      });
+      expect(grant.scope.getScopeValues().sort()).toEqual([...scopes].sort());
+    });
+
+    it('rejects a scope outside the allow-list', async () => {
+      await expect(
+        validateRequestedGrant(CLAIMS, UNTRUSTED_CLIENT, {
+          scope: ScopeSet.fromArray([
+            'profile:avatar',
+            'profile:subscriptions',
+          ]),
+        })
+      ).rejects.toMatchObject({
+        errno: 114,
+        output: {
+          payload: { invalidScopes: ['profile:subscriptions'] },
+        },
+      });
+    });
+
+    it('rejects the write scope for the avatar', async () => {
+      await expect(
+        validateRequestedGrant(CLAIMS, UNTRUSTED_CLIENT, {
+          scope: ScopeSet.fromArray(['profile:avatar:write']),
+        })
+      ).rejects.toMatchObject({ errno: 114 });
+    });
+  });
+
+  it('grants profile:avatar to a trusted client', async () => {
+    const grant = await validateRequestedGrant(CLAIMS, CLIENT, {
+      scope: ScopeSet.fromArray(['profile:avatar']),
+    });
+    expect(grant.scope.toString()).toBe('profile:avatar');
   });
 
   describe('max_age (RFC 9470 freshness)', () => {
@@ -531,6 +581,7 @@ describe('generateTokens', () => {
       jwt_token: 'signed jwt access token',
     }));
 
+    mockSubscriptionsEnabled = true;
     mockCapabilityService = {};
     Container.set(CapabilityService, mockCapabilityService);
     setStripeHelper(undefined);
@@ -590,6 +641,21 @@ describe('generateTokens', () => {
     expect('id_token' in result).toBe(false);
   });
 
+  it('omits fxa-subscriptions from the JWT access token when subscriptions are disabled', async () => {
+    mockSubscriptionsEnabled = false;
+    mockCapabilityService.subscriptionCapabilities = jest.fn();
+    requestedGrant.clientId = Buffer.from('9876543210', 'hex');
+
+    const result = await generateTokens(requestedGrant);
+
+    expect(result.access_token).toBe('signed jwt access token');
+    expect(mockCapabilityService.subscriptionCapabilities).not.toHaveBeenCalled();
+    expect(mockJWTAccessToken.create).toHaveBeenCalledWith(
+      mockAccessToken,
+      requestedGrant
+    );
+  });
+
   it('should return authAt from grant', async () => {
     // authAt is seconds since the epoch (from session_token.lastAuthAt()).
     const authAtSeconds = 1_700_000_000;
@@ -619,16 +685,13 @@ describe('generateTokens', () => {
     expect(jwt.claims.aud).toBe('0123456789');
   });
 
-  it('should propagate `resource` and `clientId` in the `aud` claim', async () => {
+  it('does not put resource in the id_token aud claim', async () => {
     requestedGrant.scope = ScopeSet.fromArray(['openid']);
     requestedGrant.resource = 'https://resource.server1.com';
     const result = await generateTokens(requestedGrant);
     expect(result.id_token).toBeTruthy();
     const jwt = decodeJWT(result.id_token);
-    expect(jwt.claims.aud).toEqual([
-      '0123456789',
-      'https://resource.server1.com',
-    ]);
+    expect(jwt.claims.aud).toBe('0123456789');
   });
 
   // No token is minted for a rejected request, so RFC 9470 section 5 reduces to:

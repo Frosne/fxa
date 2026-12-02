@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { renderWithLocalizationProvider } from 'fxa-react/lib/test-utils/localizationProvider';
 import * as Sentry from '@sentry/browser';
@@ -15,6 +15,7 @@ import {
   SupplicantState,
 } from '../../../../models';
 import { navigateWithQuery } from '../../../../lib/utilities';
+import { getDefault } from '../../../../lib/config';
 
 // The channel credentials reach this page in router state rather than the URL,
 // so the location is mocked instead of driving a real router entry.
@@ -36,7 +37,7 @@ jest.mock('../../../../lib/utilities', () => ({
 type MockSupplicantIntegration = PairingSupplicantIntegration & {
   openChannel: jest.Mock;
   supplicantApprove: jest.Mock;
-  destroy: jest.Mock;
+  cancel: jest.Mock;
   /** Mirrors the real fail(): moves to Failed, then emits the state change. */
   mockFail: () => void;
 };
@@ -68,7 +69,7 @@ function mockSupplicantIntegration({
   return Object.assign(integration, {
     openChannel: jest.fn().mockResolvedValue(undefined),
     supplicantApprove: jest.fn().mockResolvedValue(undefined),
-    destroy: jest.fn().mockResolvedValue(undefined),
+    cancel: jest.fn().mockResolvedValue(undefined),
     onStateChange: null,
     mockFail: () => {
       state = SupplicantState.Failed;
@@ -80,7 +81,10 @@ function mockSupplicantIntegration({
 const emitState = (
   integration: MockSupplicantIntegration,
   state: SupplicantState
-) => (integration as PairingSupplicantIntegration).onStateChange?.(state);
+) =>
+  act(() => {
+    (integration as PairingSupplicantIntegration).onStateChange?.(state);
+  });
 
 // This container owns the supplicant's end of the channel: it opens one from
 // the credentials the QR carried, then waits for the authority's metadata
@@ -163,7 +167,7 @@ describe('Pair2/Supplicant/ConnectThisDevice container', () => {
     );
   });
 
-  it('blames a timeout when pairing fails on its own', async () => {
+  it('reports an unknown reason when pairing fails on its own', async () => {
     renderContainer();
     await waitFor(() => expect(integration.onStateChange).toBeTruthy());
 
@@ -171,7 +175,7 @@ describe('Pair2/Supplicant/ConnectThisDevice container', () => {
 
     expect(navigateWithQuery).toHaveBeenCalledWith(
       '/pair/supplicant/timeout_and_cancel',
-      { state: { reason: 'timeout' } },
+      { state: { reason: 'unknown' } },
       true
     );
   });
@@ -208,7 +212,7 @@ describe('Pair2/Supplicant/ConnectThisDevice container', () => {
     await waitFor(() => expect(captureException).toHaveBeenCalledWith(err));
     expect(navigateWithQuery).toHaveBeenCalledWith(
       '/pair/supplicant/timeout_and_cancel',
-      { state: { reason: 'timeout' } },
+      { state: { reason: 'unknown' } },
       true
     );
     expect(navigateWithQuery).toHaveBeenCalledTimes(1);
@@ -261,7 +265,7 @@ describe('Pair2/Supplicant/ConnectThisDevice container', () => {
       await waitFor(() => expect(captureException).toHaveBeenCalledWith(err));
       expect(navigateWithQuery).toHaveBeenCalledWith(
         '/pair/supplicant/timeout_and_cancel',
-        { state: { reason: 'timeout' } },
+        { state: { reason: 'unknown' } },
         true
       );
       expect(navigateWithQuery).toHaveBeenCalledTimes(1);
@@ -280,20 +284,22 @@ describe('Pair2/Supplicant/ConnectThisDevice container', () => {
       await waitFor(() => expect(captureException).toHaveBeenCalledWith(err));
       expect(navigateWithQuery).toHaveBeenCalledWith(
         '/pair/supplicant/timeout_and_cancel',
-        { replace: true, state: { reason: 'timeout' } }
+        { replace: true, state: { reason: 'unknown', cause: 'error' } }
       );
       expect(navigateWithQuery).toHaveBeenCalledTimes(1);
     });
 
-    // The reason has to travel with the navigation: without it the dead-end
-    // screen blames a timeout for a pairing the user deliberately stopped.
-    it('closes the channel before leaving for the cancel screen', async () => {
+    // The authority is left waiting on this channel, so it has to be told the
+    // pairing is over rather than left to infer it from the channel closing.
+    // The reason travels with the navigation for the same reason: without it
+    // this dead-end screen blames a timeout for a pairing the user stopped.
+    it('cancels the pairing before leaving for the cancel screen', async () => {
       const user = userEvent.setup();
       await renderReady();
 
       await user.click(screen.getByRole('button', { name: 'Cancel' }));
 
-      await waitFor(() => expect(integration.destroy).toHaveBeenCalled());
+      await waitFor(() => expect(integration.cancel).toHaveBeenCalled());
       expect(navigateWithQuery).toHaveBeenCalledWith(
         '/pair/supplicant/timeout_and_cancel',
         { state: { reason: 'canceled' } },
@@ -306,7 +312,7 @@ describe('Pair2/Supplicant/ConnectThisDevice container', () => {
     it('still leaves for the cancel screen when the channel cannot be closed', async () => {
       const user = userEvent.setup();
       const err = new Error('channel server unreachable');
-      integration.destroy.mockRejectedValue(err);
+      integration.cancel.mockRejectedValue(err);
       await renderReady();
 
       await user.click(screen.getByRole('button', { name: 'Cancel' }));
@@ -329,7 +335,7 @@ describe('Pair2/Supplicant/ConnectThisDevice container', () => {
 
     unmount();
 
-    expect(integration.destroy).not.toHaveBeenCalled();
+    expect(integration.cancel).not.toHaveBeenCalled();
   });
 
   // The flip side: the handler must not outlive the page. The integration lasts
@@ -359,6 +365,28 @@ describe('Pair2/Supplicant/ConnectThisDevice container', () => {
 
     expect(() => renderContainer()).toThrow(
       'Invalid location state. Expecting version of 2.'
+    );
+  });
+
+  // Neither device can tell an expired channel from a closed one, so a page
+  // that idles is the only timeout either side can report as one.
+  it('leaves for the timeout screen after idling for the pairing timeout', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(integration, 'destroy').mockResolvedValue(undefined);
+    renderContainer();
+
+    await act(() =>
+      jest.advanceTimersByTimeAsync(
+        getDefault().pairing.qrTimeoutMinutes * 60 * 1000
+      )
+    );
+    jest.useRealTimers();
+
+    expect(integration.destroy).toHaveBeenCalled();
+    expect(navigateWithQuery).toHaveBeenCalledWith(
+      '/pair/supplicant/timeout_and_cancel',
+      { state: { reason: 'timeout' } },
+      true
     );
   });
 });

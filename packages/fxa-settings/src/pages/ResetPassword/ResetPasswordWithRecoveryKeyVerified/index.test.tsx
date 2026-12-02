@@ -6,11 +6,10 @@ import { screen, waitFor } from '@testing-library/react';
 import ResetPasswordWithRecoveryKeyVerified, { viewName } from '.';
 import { logViewEvent } from '../../../lib/metrics';
 import { REACT_ENTRYPOINT } from '../../../constants';
-import {
-  renderWithRouter,
-} from '../../../models/mocks';
+import { renderWithRouter } from '../../../models/mocks';
 import GleanMetrics from '../../../lib/glean';
 import userEvent from '@testing-library/user-event';
+import { OAUTH_ERRORS } from '../../../lib/oauth';
 
 jest.mock('react-router', () => ({
   ...jest.requireActual('react-router'),
@@ -38,6 +37,7 @@ jest.mock('../../../lib/glean', () => ({
     passwordReset: {
       recoveryKeyResetSuccessView: jest.fn(),
     },
+    recoveryKey: { hintView: jest.fn() },
   },
 }));
 
@@ -76,6 +76,25 @@ describe('ResetPasswordWithRecoveryKeyVerified', () => {
     );
   });
 
+  it.each([
+    { state: 'success', props: {}, title: 'Password reset successful' },
+    {
+      state: 'hint',
+      props: { showHint: true },
+      title: 'Add a recovery key hint',
+    },
+    {
+      state: 'OAuth error',
+      props: { oAuthError: OAUTH_ERRORS.UNKNOWN_CLIENT },
+      title: 'Bad request',
+    },
+  ])('sets the $state page title', ({ props, title }) => {
+    render(
+      <ResetPasswordWithRecoveryKeyVerified {...defaultProps} {...props} />
+    );
+    expect(document.title).toBe(`${title} – Mozilla accounts`);
+  });
+
   it('emits the expected metrics when a user generates new recovery keys', async () => {
     render(<ResetPasswordWithRecoveryKeyVerified {...defaultProps} />);
     await waitFor(() => {
@@ -84,6 +103,14 @@ describe('ResetPasswordWithRecoveryKeyVerified', () => {
         'generate-new-key',
         REACT_ENTRYPOINT
       );
+    });
+  });
+
+  it('records the hint view once with the reset flow', () => {
+    render(<ResetPasswordWithRecoveryKeyVerified {...defaultProps} showHint />);
+    expect(GleanMetrics.recoveryKey.hintView).toHaveBeenCalledTimes(1);
+    expect(GleanMetrics.recoveryKey.hintView).toHaveBeenCalledWith({
+      event: { flow: 'reset' },
     });
   });
 

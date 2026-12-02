@@ -5,6 +5,8 @@
 import * as assert from 'assert';
 import AuthClient from '../server';
 import * as crypto from '../lib/crypto';
+import { isWafBlockedError, PublicKeyCredentialJSON } from '../lib/client';
+import { createSaltV2 } from '../lib/salt';
 
 // TODO: Use proper mocks when we move to jest. Not going to add sinon dep just for this...
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -75,6 +77,25 @@ describe('lib/client', () => {
       await httpsClient.signInWithAuthPW('user@example.com', '00'.repeat(32), {
         keys: true,
       });
+      assert.equal(lastInit?.credentials, 'include');
+    });
+
+    it('sets credentials=include on POST /account/credentials/status', async () => {
+      await httpsClient.getCredentialStatusV2({ primary: 'user@example.com' });
+      assert.equal(lastInit?.credentials, 'include');
+    });
+
+    it('sets credentials=include on POST /passkey/authentication/start', async () => {
+      await httpsClient.beginPasskeyAuthentication();
+      assert.equal(lastInit?.credentials, 'include');
+    });
+
+    it('sets credentials=include on POST /passkey/authentication/finish', async () => {
+      await httpsClient.completePasskeyAuthentication(
+        {} as PublicKeyCredentialJSON,
+        'challenge',
+        { keysRequired: false }
+      );
       assert.equal(lastInit?.credentials, 'include');
     });
 
@@ -269,66 +290,38 @@ describe('lib/client', () => {
       );
     });
 
-    it('forwards scope to the assertion challenge when set', async () => {
-      responseBody = '{"challenge":"abc","userVerification":"required"}';
-
-      await httpsClient.beginPasskeyAuthentication({
-        keysRequired: true,
-        scope: 'passkey',
-      });
-
-      assert.deepEqual(JSON.parse(lastInit?.body as string), {
-        keysRequired: true,
-        scope: 'passkey',
-      });
-    });
-
-    it('omits scope from the assertion challenge when not set', async () => {
+    it('sends only the keysRequired hint to the assertion challenge', async () => {
       responseBody = '{"challenge":"abc","userVerification":"required"}';
 
       await httpsClient.beginPasskeyAuthentication({ keysRequired: true });
 
-      assert.ok(!('scope' in JSON.parse(lastInit?.body as string)));
+      assert.deepEqual(JSON.parse(lastInit?.body as string), {
+        keysRequired: true,
+      });
     });
 
-    it('posts the verification challenge to the step-up route with a scope', async () => {
+    it('posts the verification challenge to the step-up route', async () => {
       responseBody = '{"challenge":"abc","userVerification":"required"}';
 
-      await httpsClient.beginPasskeyVerification(sessionToken, {
-        scope: 'recovery_key',
-      });
+      await httpsClient.beginPasskeyVerification(sessionToken);
 
       assert.equal(
         lastUrl,
         'https://localhost:9000/v1/passkey/verification/start'
       );
-      assert.deepEqual(JSON.parse(lastInit?.body as string), {
-        scope: 'recovery_key',
-      });
+      assert.deepEqual(JSON.parse(lastInit?.body as string), {});
     });
 
     it('forwards a pinned credentialId to the verification challenge', async () => {
       responseBody = '{"challenge":"abc","userVerification":"required"}';
 
       await httpsClient.beginPasskeyVerification(sessionToken, {
-        scope: 'passkey',
         credentialId,
       });
 
       assert.deepEqual(JSON.parse(lastInit?.body as string), {
-        scope: 'passkey',
         credentialId,
       });
-    });
-
-    it('omits credentialId from the verification challenge when not set', async () => {
-      responseBody = '{"challenge":"abc","userVerification":"required"}';
-
-      await httpsClient.beginPasskeyVerification(sessionToken, {
-        scope: 'passkey',
-      });
-
-      assert.ok(!('credentialId' in JSON.parse(lastInit?.body as string)));
     });
 
     it('returns the mfaToken from the verification finish route', async () => {
@@ -436,6 +429,7 @@ describe('lib/client', () => {
         }
         assert.equal(caught?.errno, 125);
         assert.equal(caught?.code, 406);
+        assert.ok(isWafBlockedError(caught));
       });
 
       it('throws errno 114 with status 429 when body is not JSON', async () => {
@@ -449,6 +443,7 @@ describe('lib/client', () => {
         }
         assert.equal(caught?.errno, 114);
         assert.equal(caught?.code, 429);
+        assert.ok(isWafBlockedError(caught));
       });
 
       it('still rethrows the parse error on non-2xx with non-JSON body and a non-WAF status', async () => {
@@ -485,6 +480,7 @@ describe('lib/client', () => {
         }
         assert.equal(caught?.errno, 114);
         assert.equal(caught?.retryAfter, 30);
+        assert.ok(!isWafBlockedError(caught));
       });
     });
   });
@@ -654,6 +650,46 @@ describe('lib/client', () => {
       assert.equal(calls[1].body.authPW, signupAuthPW);
     });
 
+    it('accountDestroy: sends originalLoginEmail only on the signup-salt retry', async () => {
+      responses = [() => emailCaseError(signupEmail), () => ok({})];
+
+      await saltClient.accountDestroy(
+        { primary: primaryEmail, original: signupEmail },
+        password,
+        {},
+        sessionToken
+      );
+
+      assert.strictEqual(calls[0].body.originalLoginEmail, undefined);
+      assert.equal(calls[1].body.originalLoginEmail, primaryEmail);
+    });
+
+    it('signIn: returns INCORRECT_PASSWORD without retrying when v2 credentials get INCORRECT_EMAIL_CASE', async () => {
+      const v2Client = new AuthClient('http://localhost:9000', {
+        keyStretchVersion: 2,
+      });
+      responses = [
+        () =>
+          ok({
+            upgradeNeeded: false,
+            currentVersion: 'v2',
+            clientSalt: createSaltV2('0123456789abcdef0123456789abcdef'),
+          }),
+        () => emailCaseError(signupEmail),
+      ];
+
+      await assert.rejects(
+        v2Client.signIn(
+          { primary: primaryEmail, original: primaryEmail },
+          password
+        ),
+        { errno: 103 }
+      );
+
+      const loginCalls = calls.filter((c) => c.url.includes('/account/login'));
+      assert.equal(loginCalls.length, 1);
+    });
+
     it('passwordChangeWithJWT: falls back to the signup email salt, and the change payload keeps the signup email', async () => {
       // Stub the key-bundle fetch/derivation so the test can focus on the salt
       // fallback rather than a real /account/keys crypto bundle.
@@ -692,9 +728,11 @@ describe('lib/client', () => {
         assert.ok(calls[0].url.includes('/session/reauth'));
         assert.equal(calls[0].body.email, primaryEmail);
         assert.equal(calls[0].body.authPW, primaryAuthPW);
+        assert.strictEqual(calls[0].body.originalLoginEmail, undefined);
         assert.ok(calls[1].url.includes('/session/reauth'));
         assert.equal(calls[1].body.email, primaryEmail);
         assert.equal(calls[1].body.authPW, signupAuthPW);
+        assert.equal(calls[1].body.originalLoginEmail, primaryEmail);
         // The change payload keeps the signup email (so the server's match against
         // accounts.email holds) with the matching signup-derived oldAuthPW.
         assert.ok(calls[2].url.includes('/mfa/password/change'));

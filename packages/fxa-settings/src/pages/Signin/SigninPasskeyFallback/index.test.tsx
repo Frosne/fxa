@@ -8,6 +8,7 @@ import { renderWithRouter } from '../../../models/mocks';
 import SigninPasskeyFallback from '.';
 import GleanMetrics from '../../../lib/glean';
 import { AuthUiErrors } from '../../../lib/auth-errors/auth-errors';
+import { MOCK_CMS_INFO } from '../../mocks';
 
 jest.mock('../../../lib/glean', () => ({
   __esModule: true,
@@ -18,6 +19,7 @@ jest.mock('../../../lib/glean', () => ({
       submit: jest.fn(),
       submitFrontendError: jest.fn(),
       success: jest.fn(),
+      wrapUnusableBannerView: jest.fn(),
     },
   },
 }));
@@ -50,6 +52,22 @@ describe('SigninPasskeyFallback', () => {
     expect(onContinue).toHaveBeenCalledWith('hunter2-the-sequel');
   });
 
+  it('renders Continue with the default style without CMS info', () => {
+    renderWithRouter(<SigninPasskeyFallback email="user@example.com" />);
+    const button = screen.getByRole('button', { name: 'Continue' });
+    expect(button).toHaveClass('cta-primary', 'cta-xl');
+    expect(button).not.toHaveClass('cta-primary-cms');
+  });
+
+  it('renders Continue with the CMS style when CMS info has a button color', () => {
+    renderWithRouter(
+      <SigninPasskeyFallback email="user@example.com" cmsInfo={MOCK_CMS_INFO} />
+    );
+    const button = screen.getByRole('button', { name: 'Continue' });
+    expect(button).toHaveClass('cta-primary-cms', 'cta-xl');
+    expect(button).not.toHaveClass('cta-primary');
+  });
+
   describe('password error handling', () => {
     const incorrectPassword = {
       errno: AuthUiErrors.INCORRECT_PASSWORD.errno,
@@ -76,22 +94,36 @@ describe('SigninPasskeyFallback', () => {
       expect(onContinue).not.toHaveBeenCalled();
     });
 
-    it('shows an incorrect-password error in the field tooltip, not the banner', async () => {
-      const user = userEvent.setup();
-      const onContinue = jest.fn().mockResolvedValue(incorrectPassword);
-      renderWithRouter(
-        <SigninPasskeyFallback
-          email="user@example.com"
-          onContinue={onContinue}
-        />
-      );
-      await user.type(passwordField(), 'wrong-password');
-      await user.click(continueButton());
-      expect(await screen.findByTestId('tooltip')).toHaveTextContent(
-        'Incorrect password'
-      );
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    });
+    it.each([
+      {
+        name: 'INCORRECT_PASSWORD',
+        errno: AuthUiErrors.INCORRECT_PASSWORD.errno,
+      },
+      {
+        name: 'INCORRECT_EMAIL_CASE',
+        errno: AuthUiErrors.INCORRECT_EMAIL_CASE.errno,
+      },
+    ])(
+      'shows an incorrect-password error in the field tooltip, not the banner, for $name',
+      async ({ errno }) => {
+        const user = userEvent.setup();
+        const onContinue = jest
+          .fn()
+          .mockResolvedValue({ ...incorrectPassword, errno });
+        renderWithRouter(
+          <SigninPasskeyFallback
+            email="user@example.com"
+            onContinue={onContinue}
+          />
+        );
+        await user.type(passwordField(), 'wrong-password');
+        await user.click(continueButton());
+        expect(await screen.findByTestId('tooltip')).toHaveTextContent(
+          'Incorrect password'
+        );
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      }
+    );
 
     it('disables Continue after an incorrect password until the field is edited', async () => {
       const user = userEvent.setup();
@@ -291,5 +323,65 @@ describe('SigninPasskeyFallback', () => {
         event: { reason: 'emailfirst' },
       });
     });
+  });
+
+  describe('unusable-wrap banner', () => {
+    it.each([
+      ['no_prf', 'Password needed on this device'],
+      ['unwrap_failed', 'Your passkey couldn’t unlock sync'],
+    ] as const)(
+      'explains a %s fallback and links to troubleshooting',
+      (cause, heading) => {
+        renderWithRouter(
+          <SigninPasskeyFallback
+            email="user@example.com"
+            passkeyFallbackCause={cause}
+          />
+        );
+        expect(screen.getByText(heading)).toBeInTheDocument();
+        expect(
+          screen.getByRole('link', { name: /Learn more/ })
+        ).toHaveAttribute(
+          'href',
+          'https://support.mozilla.org/kb/troubleshoot-passkey-mozilla-account'
+        );
+      }
+    );
+
+    it.each(['no_prf', 'unwrap_failed'] as const)(
+      'records one banner view for a %s fallback',
+      (cause) => {
+        renderWithRouter(
+          <SigninPasskeyFallback
+            email="user@example.com"
+            passkeyFallbackCause={cause}
+          />
+        );
+        expect(
+          GleanMetrics.passkeyEnterPassword.wrapUnusableBannerView
+        ).toHaveBeenCalledTimes(1);
+        expect(
+          GleanMetrics.passkeyEnterPassword.wrapUnusableBannerView
+        ).toHaveBeenCalledWith({ event: { reason: cause } });
+      }
+    );
+
+    it.each(['no_wrap', 'stale', 'fetch_failed', undefined] as const)(
+      'shows no banner and records no banner view for cause %s',
+      (cause) => {
+        renderWithRouter(
+          <SigninPasskeyFallback
+            email="user@example.com"
+            passkeyFallbackCause={cause}
+          />
+        );
+        expect(
+          screen.queryByRole('link', { name: /Learn more/ })
+        ).not.toBeInTheDocument();
+        expect(
+          GleanMetrics.passkeyEnterPassword.wrapUnusableBannerView
+        ).not.toHaveBeenCalled();
+      }
+    );
   });
 });

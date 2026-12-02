@@ -14,13 +14,6 @@ $(document).ready(function () {
   window.loggedInEmail = null;
   window.loggedInSubscriptions = [];
 
-  const paymentURL = {
-    local: 'http://localhost:3030/subscriptions/products/',
-    dev: 'https://latest.dev.lcip.org/subscriptions/products/',
-    stage: 'https://accounts.stage.mozaws.net/subscriptions/products/',
-    prod: 'https://accounts.firefox.com/subscriptions/products',
-  };
-
   const sp3URL = {
     local: 'http://localhost:3035/',
     dev: '',
@@ -126,6 +119,10 @@ $(document).ready(function () {
     loggedInEmail = loggedInState.email;
     loggedInSubscriptions = loggedInState.subscriptions;
 
+    // The two instances serve identical assets, so the badge is the only thing
+    // on the page that tells them apart.
+    $('#untrusted-badge').prop('hidden', !loggedInState.untrusted);
+
     if (loggedInState.acr === 'AAL2') {
       loggedInEmail += ' ' + String.fromCodePoint(0x1f512);
     }
@@ -161,6 +158,21 @@ $(document).ready(function () {
       }
 
       renderStepUpClaims(email);
+      renderCapabilities(email);
+    }
+
+    function renderCapabilities(email) {
+      const list = $('#capabilities').empty();
+      if (!email) {
+        return;
+      }
+      const capabilities = loggedInSubscriptions || [];
+      if (!capabilities.length) {
+        list.append($('<li>').text('(none)'));
+      }
+      capabilities.forEach(function (capability) {
+        list.append($('<li>').text(capability));
+      });
     }
 
     // auth_time is seconds since the epoch; show the raw value and a readable one.

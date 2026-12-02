@@ -12,53 +12,39 @@ import {
   EventMapKeys,
   EventsMap,
   GleanPingMetrics,
-  booleanEventPropertyNames,
-  stringEventPropertyNames,
-} from 'fxa-shared/metrics/glean/web/index';
-import { accountsEvents } from 'fxa-shared/metrics/glean/web/pings';
-import * as event from 'fxa-shared/metrics/glean/web/event';
-import * as email from 'fxa-shared/metrics/glean/web/email';
-import * as error from 'fxa-shared/metrics/glean/web/error';
-import * as promoQrMobile from 'fxa-shared/metrics/glean/web/promoQrMobile';
-import * as dtmDesktop from 'fxa-shared/metrics/glean/web/dtmDesktop';
-import * as reg from 'fxa-shared/metrics/glean/web/reg';
-import * as login from 'fxa-shared/metrics/glean/web/login';
-import * as cachedLogin from 'fxa-shared/metrics/glean/web/cachedLogin';
-import * as passwordReset from 'fxa-shared/metrics/glean/web/passwordReset';
-import * as cad from 'fxa-shared/metrics/glean/web/cad';
-import * as cadFirefox from 'fxa-shared/metrics/glean/web/cadFirefox';
-import * as cadApproveDevice from 'fxa-shared/metrics/glean/web/cadApproveDevice';
-import * as cadMobilePair from 'fxa-shared/metrics/glean/web/cadMobilePair';
-import * as cadMobilePairUseApp from 'fxa-shared/metrics/glean/web/cadMobilePairUseApp';
-import * as cadRedirectDesktop from 'fxa-shared/metrics/glean/web/cadRedirectDesktop';
-import * as cadRedirectMobile from 'fxa-shared/metrics/glean/web/cadRedirectMobile';
-import * as accountPref from 'fxa-shared/metrics/glean/web/accountPref';
-import * as accountBanner from 'fxa-shared/metrics/glean/web/accountBanner';
-import * as firefoxPromo from 'fxa-shared/metrics/glean/web/firefoxPromo';
-import * as deleteAccount from 'fxa-shared/metrics/glean/web/deleteAccount';
-import * as thirdPartyAuth from 'fxa-shared/metrics/glean/web/thirdPartyAuth';
-import * as postVerifySetPassword from 'fxa-shared/metrics/glean/web/postVerifySetPassword';
-import * as passkeyEnterPassword from 'fxa-shared/metrics/glean/web/passkeyEnterPassword';
-import * as passkey from 'fxa-shared/metrics/glean/web/passkey';
-import { userIdSha256, userId } from 'fxa-shared/metrics/glean/web/account';
-import {
-  appFramework,
-  cmsCustomizationEnrollment,
-} from 'fxa-shared/metrics/glean/web/event';
-import {
-  oauthClientId,
-  service,
-} from 'fxa-shared/metrics/glean/web/relyingParty';
+} from './web/index';
+import * as email from './web/email';
+import * as error from './web/error';
+import * as cadFirefox from './web/cadFirefox';
+import * as dtmMobile from './web/dtmMobile';
+import * as promoQrMobile from './web/promoQrMobile';
+import * as reg from './web/reg';
+import * as login from './web/login';
+import * as cachedLogin from './web/cachedLogin';
+import * as passwordReset from './web/passwordReset';
+import * as thirdPartyAuth from './web/thirdPartyAuth';
+import * as postVerifySetPassword from './web/postVerifySetPassword';
+import * as forcePasswordChange from './web/forcePasswordChange';
+import * as passkeyEnterPassword from './web/passkeyEnterPassword';
+import * as passkey from './web/passkey';
+import * as alertBar from './web/alertBar';
+import * as banner from './web/banner';
+import * as oauthPermissions from './web/oauthPermissions';
+import { userIdSha256, userId } from './web/account';
+import { oauthClientId, service } from './web/relyingParty';
 import {
   deviceType,
   entrypoint,
   flowId,
-} from 'fxa-shared/metrics/glean/web/session';
-import * as utm from 'fxa-shared/metrics/glean/web/utm';
-import * as entrypointQuery from 'fxa-shared/metrics/glean/web/entrypoint';
+  pairingChannelHash,
+} from './web/session';
+import * as utm from './web/utm';
+import * as entrypointQuery from './web/entrypoint';
 import { Integration } from '../../models';
 import { MetricsFlow } from '../metrics-flow';
 import { currentAccount } from '../../lib/cache';
+import { getPairingChannelId } from '../pairing-channel-params';
+import { loadLazyEvents } from './load-lazy-events';
 
 type DeviceTypes = 'mobile' | 'tablet' | 'desktop';
 export type GleanMetricsContext = {
@@ -96,7 +82,12 @@ const submitPing = async (fn: SubmitPingFn) => {
   let f: SubmitPingFn | undefined;
 
   while ((f = lambdas.shift())) {
-    await f();
+    try {
+      await f();
+    } catch (e) {
+      // A failed ping must not hold the mutex: isDone() polls it, and callers
+      // navigate only once it resolves.
+    }
   }
 
   EXEC_MUTEX = false;
@@ -107,8 +98,8 @@ let metricsContext: GleanMetricsContext;
 let ua: UAParser | null;
 
 const encoder = new TextEncoder();
-const hashUid = async (uid: string) => {
-  const data = encoder.encode(uid);
+const sha256Hex = async (value: string) => {
+  const data = encoder.encode(value);
   const hash = await crypto.subtle.digest('SHA-256', data);
   const uint8View = new Uint8Array(hash);
   const hex = uint8View.reduce(
@@ -148,7 +139,7 @@ const initMetrics = async () => {
   try {
     if (account?.uid) {
       userId.set(account.uid);
-      userIdSha256.set(await hashUid(account.uid));
+      userIdSha256.set(await sha256Hex(account.uid));
     }
   } catch (e) {
     // noop
@@ -160,6 +151,14 @@ const initMetrics = async () => {
   deviceType.set(getDeviceType() || '');
   entrypoint.set(metricsContext.integration.data.entrypoint || '');
   flowId.set(metricsContext.metricsFlow?.flowId || '');
+
+  // The join key across the two devices in a pairing. Re-derived on every event
+  // rather than set once, so an event fired before the channel existed does not
+  // leave the rest of the flow unjoinable.
+  const pairingChannelId = getPairingChannelId();
+  pairingChannelHash.set(
+    pairingChannelId ? await sha256Hex(pairingChannelId) : ''
+  );
 
   utm.campaign.set(metricsContext.integration.data.utmCampaign || '');
   utm.content.set(metricsContext.integration.data.utmContent || '');
@@ -173,34 +172,9 @@ const initMetrics = async () => {
   entrypointQuery.experiment.set(
     metricsContext.integration.data.entrypointExperiment || ''
   );
-
-  appFramework.set('react');
-
-  // If the user has any cms info, they are considered enrolled in CMS customization.
-  const cmsInfo = !!metricsContext.integration?.getCmsInfo();
-  cmsCustomizationEnrollment.set(cmsInfo);
 };
 
-const populateMetrics = async (gleanPingMetrics: GleanPingMetrics) => {
-  await initMetrics();
-
-  if (gleanPingMetrics?.event) {
-    // The event here is the Glean `event` metric type, not an "metrics event" in
-    // a more general sense
-
-    for (const name of booleanEventPropertyNames) {
-      const eventValue = gleanPingMetrics.event[name];
-      if (eventValue) {
-        event[name].set(eventValue);
-      }
-    }
-    for (const name of stringEventPropertyNames) {
-      event[name].set(gleanPingMetrics.event[name] || '');
-    }
-  }
-};
-
-const recordEventMetric = (
+const recordEventMetric = async (
   eventName: string,
   gleanPingMetrics: GleanPingMetrics
 ) => {
@@ -319,8 +293,28 @@ const recordEventMetric = (
     case 'login_backup_choice_view':
       login.backupChoiceView.record();
       break;
+    case 'login_signin_bounced_view':
+      login.signinBouncedView.record();
+      break;
+    case 'login_signin_bounced_back_click':
+      login.signinBouncedBackClick.record();
+      break;
+    case 'login_signin_bounced_create_account_click':
+      login.signinBouncedCreateAccountClick.record();
+      break;
+    case 'login_signin_bounced_support_click':
+      login.signinBouncedSupportClick.record();
+      break;
+    case 'login_report_signin_view':
+      login.reportSigninView.record();
+      break;
+    case 'login_signin_reported_view':
+      login.signinReportedView.record();
+      break;
     case 'login_backup_choice_submit':
-      login.backupChoiceSubmit.record();
+      login.backupChoiceSubmit.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
       break;
     case 'login_engage':
       login.engage.record();
@@ -498,338 +492,6 @@ const recordEventMetric = (
     case 'third_party_auth_apple_login_start':
       thirdPartyAuth.appleLoginStart.record();
       break;
-    case 'cad_view':
-      cad.view.record();
-      break;
-    case 'cad_submit':
-      cad.submit.record();
-      break;
-    case 'cad_startbrowsing_submit':
-      cad.startbrowsingSubmit.record();
-      break;
-    case 'cad_firefox_view':
-      cadFirefox.view.record();
-      break;
-    case 'cad_firefox_choice_view':
-      cadFirefox.choiceView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'cad_firefox_choice_engage':
-      cadFirefox.choiceEngage.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'cad_firefox_choice_submit':
-      cadFirefox.choiceSubmit.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'cad_firefox_choice_notnow_submit':
-      cadFirefox.choiceNotnowSubmit.record();
-      break;
-    case 'cad_firefox_sync_device_submit':
-      cadFirefox.syncDeviceSubmit.record();
-      break;
-    case 'cad_firefox_notnow_submit':
-      cadFirefox.notnowSubmit.record();
-      break;
-    case 'cad_firefox_download_firefox_view':
-      cadFirefox.downloadFirefoxView.record();
-      break;
-    case 'cad_approve_device_view':
-      cadApproveDevice.view.record();
-      break;
-    case 'cad_approve_device_submit':
-      cadApproveDevice.submit.record();
-      break;
-    case 'cad_mobile_pair_view':
-      cadMobilePair.view.record();
-      break;
-    case 'cad_mobile_pair_submit':
-      cadMobilePair.submit.record();
-      break;
-    case 'cad_mobile_pair_use_app_view':
-      cadMobilePairUseApp.view.record();
-      break;
-    case 'cad_redirect_desktop_view':
-      cadRedirectDesktop.view.record();
-      break;
-    case 'cad_redirect_desktop_default_view':
-      cadRedirectDesktop.defaultView.record();
-      break;
-    case 'cad_redirect_desktop_download':
-      cadRedirectDesktop.download.record();
-      break;
-    case 'cad_redirect_mobile_view':
-      cadRedirectMobile.view.record();
-      break;
-    case 'account_pref_view':
-      accountPref.view.record();
-      break;
-    case 'account_pref_recovery_key_submit':
-      accountPref.recoveryKeySubmit.record();
-      break;
-    case 'account_pref_two_step_auth_submit':
-      accountPref.twoStepAuthSubmit.record();
-      break;
-    case 'account_pref_two_step_auth_scan_code_link':
-      accountPref.twoStepAuthScanCodeLink.record();
-      break;
-    case 'account_pref_two_step_auth_qr_view':
-      accountPref.twoStepAuthQrView.record();
-      break;
-    case 'account_pref_two_step_auth_qr_code_success':
-      accountPref.twoStepAuthQrCodeSuccess.record();
-      break;
-    case 'account_pref_two_step_auth_manual_code_view':
-      accountPref.twoStepAuthManualCodeView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_two_step_auth_codes_view':
-      accountPref.twoStepAuthCodesView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_two_step_auth_enter_code_view':
-      accountPref.twoStepAuthEnterCodeView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_two_step_auth_backup_choice_view':
-      accountPref.twoStepAuthBackupChoiceView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_two_step_auth_backup_choice_submit':
-      accountPref.twoStepAuthBackupChoiceSubmit.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-        choice: gleanPingMetrics?.event?.['choice'] || '',
-      });
-      break;
-    case 'account_pref_change_password_submit':
-      accountPref.changePasswordSubmit.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_google_unlink_submit':
-      accountPref.googleUnlinkSubmit.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_google_unlink_submit_confirm':
-      accountPref.googleUnlinkSubmitConfirm.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_apple_unlink_submit':
-      accountPref.appleUnlinkSubmit.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_apple_unlink_submit_confirm':
-      accountPref.appleUnlinkSubmitConfirm.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_device_signout':
-      accountPref.deviceSignout.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_google_play_submit':
-      accountPref.googlePlaySubmit.record();
-      break;
-    case 'account_pref_apple_submit':
-      accountPref.appleSubmit.record();
-      break;
-    case 'account_pref_display_name_submit':
-      accountPref.displayNameSubmit.record();
-      break;
-    case 'account_pref_secondary_email_submit':
-      accountPref.secondaryEmailSubmit.record();
-      break;
-    case 'account_pref_help':
-      accountPref.help.record();
-      break;
-    case 'account_pref_bento_view':
-      accountPref.bentoView.record({
-        nimbus_user_id: gleanPingMetrics?.event?.['nimbusUserId'] || '',
-      });
-      break;
-    case 'account_pref_bento_firefox_desktop':
-      accountPref.bentoFirefoxDesktop.record();
-      break;
-    case 'account_pref_bento_firefox_mobile':
-      accountPref.bentoFirefoxMobile.record();
-      break;
-    case 'account_pref_bento_monitor':
-      accountPref.bentoMonitor.record();
-      break;
-    case 'account_pref_bento_relay':
-      accountPref.bentoRelay.record();
-      break;
-    case 'account_pref_bento_vpn':
-      accountPref.bentoVpn.record();
-      break;
-    case 'account_pref_two_step_auth_enter_code_success_view':
-      accountPref.twoStepAuthEnterCodeSuccessView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_two_step_auth_phone_submit_view':
-      accountPref.twoStepAuthPhoneSubmitView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_two_step_auth_phone_verify_view':
-      accountPref.twoStepAuthPhoneVerifyView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_two_step_auth_phone_remove_success_view':
-      accountPref.twoStepAuthPhoneRemoveSuccessView.record();
-      break;
-    case 'account_pref_two_step_auth_disable_modal_view':
-      accountPref.twoStepAuthDisableModalView.record();
-      break;
-    case 'account_pref_two_step_auth_disable_success_view':
-      accountPref.twoStepAuthDisableSuccessView.record();
-      break;
-    case 'account_pref_two_step_auth_complete_view':
-      accountPref.twoStepAuthCompleteView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'delete_account_settings_submit':
-      deleteAccount.settingsSubmit.record();
-      break;
-    case 'delete_account_view':
-      deleteAccount.view.record();
-      break;
-    case 'delete_account_engage':
-      deleteAccount.engage.record();
-      break;
-    case 'delete_account_submit':
-      deleteAccount.submit.record();
-      break;
-    case 'delete_account_password_view':
-      deleteAccount.passwordView.record();
-      break;
-    case 'delete_account_password_submit':
-      deleteAccount.passwordSubmit.record();
-      break;
-    case 'account_pref_promo_monitor_view':
-      accountPref.promoMonitorView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_promo_monitor_submit':
-      accountPref.promoMonitorSubmit.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_promo_vpn_view':
-      accountPref.promoVpnView.record();
-      break;
-    case 'account_pref_promo_vpn_submit':
-      accountPref.promoVpnSubmit.record();
-      break;
-    case 'account_pref_mfa_guard_view':
-      accountPref.mfaGuardView.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_mfa_guard_submit_success':
-      accountPref.mfaGuardSubmitSuccess.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_passkey_create_view':
-      accountPref.passkeyCreateView.record();
-      break;
-    case 'account_pref_passkey_create_submit_frontend_error':
-      accountPref.passkeyCreateSubmitFrontendError.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_passkey_create_success_view':
-      accountPref.passkeyCreateSuccessView.record();
-      break;
-    case 'account_pref_passkey_create_retry_without_prf_request':
-      accountPref.passkeyCreateRetryWithoutPrfRequest.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-        outcome: gleanPingMetrics?.event?.['outcome'] || '',
-      });
-      break;
-    case 'account_pref_passkey_delete_view':
-      accountPref.passkeyDeleteView.record();
-      break;
-    case 'account_pref_passkey_delete_submit_frontend_error':
-      accountPref.passkeyDeleteSubmitFrontendError.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_passkey_delete_success_view':
-      accountPref.passkeyDeleteSuccessView.record();
-      break;
-    case 'account_pref_passkey_rename_view':
-      accountPref.passkeyRenameView.record();
-      break;
-    case 'account_pref_passkey_rename_submit_frontend_error':
-      accountPref.passkeyRenameSubmitFrontendError.record({
-        reason: gleanPingMetrics?.event?.['reason'] || '',
-      });
-      break;
-    case 'account_pref_passkey_rename_success_view':
-      accountPref.passkeyRenameSuccessView.record();
-      break;
-    case 'account_banner_create_recovery_key_view':
-      accountBanner.createRecoveryKeyView.record();
-      break;
-    case 'account_banner_add_recovery_phone_view':
-      accountBanner.addRecoveryPhoneView.record();
-      break;
-    case 'account_banner_reactivation_success_view':
-      accountBanner.reactivationSuccessView.record();
-      break;
-    case 'firefox_promo_connect_mobile_view':
-      firefoxPromo.connectMobileView.record({
-        mobile_device_count:
-          gleanPingMetrics?.event?.['mobile_device_count'] || '',
-      });
-      break;
-    case 'firefox_promo_connect_mobile_submit':
-      firefoxPromo.connectMobileSubmit.record({
-        mobile_device_count:
-          gleanPingMetrics?.event?.['mobile_device_count'] || '',
-      });
-      break;
-    case 'firefox_promo_connect_mobile_dismiss':
-      firefoxPromo.connectMobileDismiss.record({
-        mobile_device_count:
-          gleanPingMetrics?.event?.['mobile_device_count'] || '',
-      });
-      break;
-    case 'firefox_promo_switch_to_firefox_view':
-      firefoxPromo.switchToFirefoxView.record({
-        mobile_device_count:
-          gleanPingMetrics?.event?.['mobile_device_count'] || '',
-      });
-      break;
-    case 'firefox_promo_switch_to_firefox_submit':
-      firefoxPromo.switchToFirefoxSubmit.record({
-        mobile_device_count:
-          gleanPingMetrics?.event?.['mobile_device_count'] || '',
-      });
-      break;
-    case 'firefox_promo_switch_to_firefox_dismiss':
-      firefoxPromo.switchToFirefoxDismiss.record({
-        mobile_device_count:
-          gleanPingMetrics?.event?.['mobile_device_count'] || '',
-      });
-      break;
     case 'reg_otp_view':
       reg.otpView.record();
       break;
@@ -906,6 +568,12 @@ const recordEventMetric = (
         reason: gleanPingMetrics?.event?.['reason'] || '',
       });
       break;
+    case 'force_password_change_view':
+      forcePasswordChange.view.record();
+      break;
+    case 'force_password_change_submit':
+      forcePasswordChange.submit.record();
+      break;
     case 'passkey_button_view':
       passkey.buttonView.record({
         reason: gleanPingMetrics?.event?.['reason'] || '',
@@ -921,6 +589,16 @@ const recordEventMetric = (
         reason: gleanPingMetrics?.event?.['reason'] || '',
       });
       break;
+    case 'alert_bar_view':
+      alertBar.view.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'banner_view':
+      banner.view.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
     case 'passkey_signin_prf_support':
       passkey.signinPrfSupport.record({
         supported: gleanPingMetrics?.event?.['supported'] || '',
@@ -932,8 +610,38 @@ const recordEventMetric = (
         outcome: gleanPingMetrics?.event?.['outcome'] || '',
       });
       break;
+    case 'passkey_upgrade_prompt_view':
+      passkey.upgradePromptView.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'passkey_upgrade_prompt_submit':
+      passkey.upgradePromptSubmit.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'passkey_upgrade_prompt_success':
+      passkey.upgradePromptSuccess.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'passkey_upgrade_prompt_notnow':
+      passkey.upgradePromptNotnow.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'passkey_upgrade_prompt_frontend_error':
+      passkey.upgradePromptFrontendError.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
     case 'passkey_enter_password_view':
       passkeyEnterPassword.view.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'passkey_enter_password_wrap_unusable_banner_view':
+      passkeyEnterPassword.wrapUnusableBannerView.record({
         reason: gleanPingMetrics?.event?.['reason'] || '',
       });
       break;
@@ -963,9 +671,58 @@ const recordEventMetric = (
         nimbus_user_id: gleanPingMetrics?.event?.['nimbusUserId'] || '',
       });
       break;
-    case 'dtm_desktop_qr_skip':
-      dtmDesktop.qrSkip.record();
+    // The pairing hand-off navigates right after these, so they cannot wait on a chunk.
+    case 'cad_firefox_download_firefox_view':
+      cadFirefox.downloadFirefoxView.record({
+        browser_family: gleanPingMetrics?.event?.['browser_family'] || '',
+      });
       break;
+    case 'cad_firefox_download_firefox_redirect':
+      cadFirefox.downloadFirefoxRedirect.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+        firefox_version: gleanPingMetrics?.event?.['firefox_version'] || '',
+      });
+      break;
+    case 'cad_firefox_scan_qr_redirect':
+      cadFirefox.scanQrRedirect.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'dtm_mobile_timeout_view':
+      dtmMobile.timeoutView.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+        cause: gleanPingMetrics?.event?.['cause'] || '',
+      });
+      break;
+    case 'dtm_mobile_connect_hint_view':
+      dtmMobile.connectHintView.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+        firefox_version: gleanPingMetrics?.event?.['firefox_version'] || '',
+      });
+      break;
+    case 'dtm_mobile_deeplink_attempt':
+      dtmMobile.deeplinkAttempt.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'dtm_mobile_deeplink_firefox_detected':
+      dtmMobile.deeplinkFirefoxDetected.record();
+      break;
+    case 'dtm_mobile_deeplink_store_redirect':
+      dtmMobile.deeplinkStoreRedirect.record({
+        reason: gleanPingMetrics?.event?.['reason'] || '',
+      });
+      break;
+    case 'dtm_mobile_deeplink_webview_fallback':
+      dtmMobile.deeplinkWebviewFallback.record();
+      break;
+    case 'oauth_permissions_view':
+      oauthPermissions.view.record();
+      break;
+    default: {
+      const { recordLazyEventMetric } = await loadLazyEvents();
+      recordLazyEventMetric(eventName, gleanPingMetrics);
+    }
   }
 };
 
@@ -977,13 +734,10 @@ const createEventFn =
     }
 
     const fn = async () => {
-      event.name.set(eventName);
-      await populateMetrics(gleanPingMetrics);
+      await initMetrics();
 
       // recording the event metric triggers the event ping because Glean is initialized with `maxEvents: 1`
-      recordEventMetric(eventName, gleanPingMetrics);
-
-      accountsEvents.submit();
+      await recordEventMetric(eventName, gleanPingMetrics);
     };
 
     submitPing(fn);

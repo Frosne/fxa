@@ -248,6 +248,25 @@ describe('Signin component', () => {
     jest.clearAllMocks();
   });
 
+  describe('sent from set_password', () => {
+    it('labels the submit button as starting Sync', () => {
+      render({ locationState: { origin: 'post-verify-set-password' } });
+      expect(
+        screen.getByRole('button', { name: 'Start syncing' })
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole('button', { name: 'Sign in' })
+      ).not.toBeInTheDocument();
+    });
+
+    it('keeps the Sign in label otherwise', () => {
+      render();
+      expect(
+        screen.getByRole('button', { name: 'Sign in' })
+      ).toBeInTheDocument();
+    });
+  });
+
   describe('passkey signin CTA gating', () => {
     beforeEach(() => {
       (isWebAuthnSupported as jest.Mock).mockReturnValue(true);
@@ -327,18 +346,19 @@ describe('Signin component', () => {
       });
 
       it('does not render third party auth for sync, emits expected Glean event', async () => {
-        const hardNavigateSpy = jest
-          .spyOn(utils, 'hardNavigate')
-          .mockImplementation(() => {});
-
         const integration = createMockSigninOAuthNativeSyncIntegration();
         render({ integration });
         await enterPasswordAndSubmit();
 
-        // There is a hardNavigate that happens in this flow, if we don't
-        // mock/spy on it then it logs an error the next time a test tries
-        // to `enterPasswordAndSubmit()` because it's wrapped in a `setTimeout`
-        expect(hardNavigateSpy).toHaveBeenCalled();
+        await waitFor(() => {
+          expect(navigate).toHaveBeenCalledWith('/pair', {
+            state: expect.objectContaining({
+              origin: 'signin',
+              pairReason: 'password_login',
+            }),
+            replace: true,
+          });
+        });
 
         thirdPartyAuthNotRendered();
         expect(GleanMetrics.login.view).toHaveBeenCalledWith({
@@ -726,12 +746,13 @@ describe('Signin component', () => {
                   unwrapBKey: MOCK_UNWRAP_BKEY,
                 });
               });
-              expect(hardNavigateSpy).toHaveBeenCalledWith(
-                '/pair?showSuccessMessage=true&pairReason=password_login',
-                undefined,
-                undefined,
-                false
-              );
+              expect(navigate).toHaveBeenCalledWith('/pair', {
+                state: expect.objectContaining({
+                  origin: 'signin',
+                  pairReason: 'password_login',
+                }),
+                replace: false,
+              });
             });
             it('is not sent if user has 2FA enabled', async () => {
               const beginSigninHandler = jest.fn().mockReturnValueOnce(
@@ -888,6 +909,7 @@ describe('Signin component', () => {
                   redirect: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.redirect,
                   state: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.state,
                   scope: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.scope,
+                  services: { sync: {} },
                 });
 
                 const fxaLoginCallOrder =
@@ -897,12 +919,13 @@ describe('Signin component', () => {
                 // Ensure fxaLogin is called first
                 expect(fxaLoginCallOrder).toBeLessThan(fxaOAuthLoginCallOrder);
 
-                expect(hardNavigateSpy).toHaveBeenCalledWith(
-                  '/pair?showSuccessMessage=true&pairReason=password_login',
-                  undefined,
-                  undefined,
-                  true
-                );
+                expect(navigate).toHaveBeenCalledWith('/pair', {
+                  state: expect.objectContaining({
+                    origin: 'signin',
+                    pairReason: 'password_login',
+                  }),
+                  replace: true,
+                });
               });
             });
 
@@ -938,6 +961,7 @@ describe('Signin component', () => {
                   redirect: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.redirect,
                   state: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.state,
                   scope: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.scope,
+                  services: { relay: {} },
                 });
 
                 const fxaLoginCallOrder =
@@ -972,6 +996,22 @@ describe('Signin component', () => {
           });
           expect(GleanMetrics.login.error).toHaveBeenCalledTimes(1);
         });
+
+        it('shows INCORRECT_EMAIL_CASE as the incorrect-password tooltip, not a banner', async () => {
+          const beginSigninHandler = jest.fn().mockReturnValueOnce(
+            createBeginSigninResponseError({
+              errno: AuthUiErrors.INCORRECT_EMAIL_CASE.errno,
+            })
+          );
+          render({ beginSigninHandler });
+
+          await enterPasswordAndSubmit();
+
+          expect(await screen.findByTestId('tooltip')).toHaveTextContent(
+            'Incorrect password'
+          );
+          expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+        });
       });
 
       it('handles error due to throttled or blocked request', async () => {
@@ -998,6 +1038,30 @@ describe('Signin component', () => {
           });
         });
       });
+
+      it.each([
+        ['406', AuthUiErrors.REQUEST_BLOCKED, /blocked for security reasons/],
+        ['429', AuthUiErrors.THROTTLED, /tried too many times/],
+      ])(
+        'shows a banner instead of the unblock flow for a WAF %s',
+        async (_, authUiError, bannerText) => {
+          const { error } = createBeginSigninResponseError({
+            errno: authUiError.errno,
+          });
+          const beginSigninHandler = jest
+            .fn()
+            .mockReturnValueOnce({ error: { ...error, error: 'WAF blocked' } });
+          const sendUnblockEmailHandler = jest.fn();
+          render({ beginSigninHandler, sendUnblockEmailHandler });
+
+          await enterPasswordAndSubmit();
+          await waitFor(() => {
+            expect(screen.getByText(bannerText)).toBeInTheDocument();
+          });
+          expect(sendUnblockEmailHandler).not.toHaveBeenCalled();
+          expect(mockNavigate).not.toHaveBeenCalled();
+        }
+      );
 
       it('handles error on request to send unblock email', async () => {
         const beginSigninHandler = jest.fn().mockReturnValueOnce(
@@ -1699,7 +1763,7 @@ describe('Signin component', () => {
           <Subject
             integration={integration}
             sessionToken={MOCK_SESSION_TOKEN}
-            isSignedIntoFirefox={true}
+            hasBrowserAccount={true}
           />
         );
 
@@ -1718,7 +1782,7 @@ describe('Signin component', () => {
           <Subject
             integration={integration}
             sessionToken={MOCK_SESSION_TOKEN}
-            isSignedIntoFirefox={true}
+            hasBrowserAccount={true}
             supportsKeysOptionalLogin={true}
           />
         );
@@ -1814,14 +1878,14 @@ describe('Signin component', () => {
       render({ integration: createMockSigninWebIntegration(cmsProps) });
 
       expect(document.title).toBe(
-        `${cmsProps.cmsInfo.shared.pageTitle} | Mozilla accounts`
+        `${cmsProps.cmsInfo.shared.pageTitle} – Mozilla accounts`
       );
     });
 
-    it('sets the shared page title without CMS', () => {
+    it('sets the localized page title without CMS', () => {
       render({ integration: createMockSigninWebIntegration() });
 
-      expect(document.title).toBe('Mozilla accounts');
+      expect(document.title).toBe('Enter your password – Mozilla accounts');
     });
 
     it('renders CardHeader with CMS content when password is needed', () => {
@@ -1973,6 +2037,7 @@ describe('Signin component', () => {
             cmsInfo: cachedCmsInfo,
           }),
           isSignedIntoFirefox: true,
+          hasBrowserAccount: true,
           supportsKeysOptionalLogin: true,
           sessionToken: MOCK_SESSION_TOKEN,
           hasPassword: true,

@@ -2,13 +2,27 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { ReactComponent as IconFolder } from './icon-folder.svg';
-import { ReactComponent as IconGlobe } from './icon-globe.svg';
-import { ReactComponent as IconKey } from './icon-key.svg';
-import { ReactComponent as IconLock } from './icon-lock.svg';
-import { ReactComponent as IconPrinter } from './icon-printer.svg';
-import { ReactComponent as IconShield } from './icon-shield.svg';
+import { ReactComponent as IconFolderLegacy } from './icon-folder.svg';
+import { ReactComponent as IconGlobeLegacy } from './icon-globe.svg';
+import { ReactComponent as IconKeyLegacy } from './icon-key.svg';
+import { ReactComponent as IconLockLegacy } from './icon-lock.svg';
+import { ReactComponent as IconPrinterLegacy } from './icon-printer.svg';
+import { ReactComponent as IconShieldLegacy } from './icon-shield.svg';
 import { ReactElement } from 'react';
+import { ReactComponent as Folder } from '../Icons/nova/folder.min.svg';
+import { ReactComponent as Globe } from '../Icons/nova/globe.min.svg';
+import { ReactComponent as Passkey } from '../Icons/nova/passkey.min.svg';
+import { ReactComponent as Lock } from '../Icons/nova/lock.min.svg';
+import { ReactComponent as Print } from '../Icons/nova/print.min.svg';
+import { ReactComponent as Shield } from '../Icons/nova/shield.min.svg';
+import { withNova } from '../../lib/nova';
+
+const IconFolder = withNova(IconFolderLegacy, Folder);
+const IconGlobe = withNova(IconGlobeLegacy, Globe);
+const IconKey = withNova(IconKeyLegacy, Passkey);
+const IconLock = withNova(IconLockLegacy, Lock);
+const IconPrinter = withNova(IconPrinterLegacy, Print);
+const IconShield = withNova(IconShieldLegacy, Shield);
 
 interface IconListItemProps {
   icon: ReactElement;
@@ -20,7 +34,7 @@ interface IconListItemProps {
 export const IconListItem = ({
   icon,
   listItemClassnames,
-  spanClassNames = 'me-1 text-grey-400 dark:text-grey-200',
+  spanClassNames = 'me-1 text-deemphasized',
   children,
 }: IconListItemProps) => {
   return (
@@ -43,7 +57,7 @@ export const FolderIconListItem = ({
 }: Omit<IconListItemProps, 'icon'>) => {
   return (
     <IconListItem
-      spanClassNames="text-grey-600 dark:text-grey-200"
+      spanClassNames="text-grey-600 dark:text-grey-200 nova:text-deemphasized"
       icon={<IconFolder className="w-4 h-4 items-center justify-center" />}
       {...{ listItemClassnames }}
     >
@@ -59,7 +73,7 @@ export const GlobeIconListItem = ({
   return (
     <IconListItem
       {...{ listItemClassnames }}
-      spanClassNames="text-grey-600 dark:text-grey-200"
+      spanClassNames="text-grey-600 dark:text-grey-200 nova:text-deemphasized"
       icon={<IconGlobe className="w-4 h-4 items-center justify-center" />}
     >
       {children}
@@ -87,7 +101,7 @@ export const LockIconListItem = ({
 }: Omit<IconListItemProps, 'icon'>) => {
   return (
     <IconListItem
-      spanClassNames="text-grey-600 dark:text-grey-200"
+      spanClassNames="text-grey-600 dark:text-grey-200 nova:text-deemphasized"
       icon={<IconLock className="w-4 h-4 items-center justify-center" />}
       {...{ listItemClassnames }}
     >
@@ -102,7 +116,7 @@ export const PrinterIconListItem = ({
 }: Omit<IconListItemProps, 'icon'>) => {
   return (
     <IconListItem
-      spanClassNames="text-grey-600 dark:text-grey-200"
+      spanClassNames="text-grey-600 dark:text-grey-200 nova:text-deemphasized"
       icon={<IconPrinter className="w-4 h-4 items-center justify-center" />}
       {...{ listItemClassnames }}
     >

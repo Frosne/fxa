@@ -16,7 +16,7 @@ const { FxaMailer } = require('../senders/fxa-mailer');
 const { FxaMailerFormat } = require('../senders/fxa-mailer-format');
 const validators = require('./validators');
 const { reportSentryError } = require('../sentry');
-const { emailsMatch, normalizeEmail } = require('fxa-shared').email.helpers;
+const { emailsMatch, normalizeEmail } = require('@fxa/shared/email');
 const { recordSecurityEvent } = require('./utils/security-event');
 const { OAuthClientInfoServiceName } = require('../senders/oauth_client_info');
 const EMAILS_DOCS = require('../../docs/swagger/emails-api').default;
@@ -25,11 +25,12 @@ const HEX_STRING = validators.HEX_STRING;
 const MAX_SECONDARY_EMAILS = 3;
 
 async function updateZendeskPrimaryEmail(
-  zendeskClient,
+  zendeskClientProvider,
   uid,
   currentPrimaryEmail,
   newPrimaryEmail
 ) {
+  const zendeskClient = await zendeskClientProvider.getClient();
   const searchResult = await zendeskClient.search.queryAll(
     `type:user user_id:${uid}`
   );
@@ -134,7 +135,7 @@ module.exports = (
   verificationReminders,
   cadReminders,
   signupUtils,
-  zendeskClient,
+  zendeskClientProvider,
   /** @type import('../payments/stripe').StripeHelper */
   stripeHelper,
   authServerCacheRedis,
@@ -1254,7 +1255,7 @@ module.exports = (
           };
 
           updateZendeskPrimaryEmail(
-            zendeskClient,
+            zendeskClientProvider,
             uid,
             currentEmail,
             newEmailRecord.email

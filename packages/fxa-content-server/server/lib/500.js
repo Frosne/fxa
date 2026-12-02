@@ -4,6 +4,7 @@
 
 'use strict';
 const logger = require('./logging/log')('route.500');
+const { serveSettingsPage } = require('./settings');
 
 // It's a 500 server error response.
 
@@ -13,14 +14,15 @@ module.exports = function (err, req, res, next) {
   logger.error(err);
 
   if (req.accepts('html')) {
-    return res.render('500');
+    res.locals.errorPage = 500;
+    return serveSettingsPage(req, res, next);
   }
 
   if (req.accepts('json')) {
     return res.send({
-      error: res.gettext('System unavailable, try again soon'),
+      error: 'System unavailable, try again soon',
     });
   }
 
-  res.type('txt').send(res.gettext('System unavailable, try again soon'));
+  res.type('txt').send('System unavailable, try again soon');
 };

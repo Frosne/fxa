@@ -57,6 +57,10 @@ describe('PasskeyService', () => {
   const MOCK_CREDENTIAL_ID = MOCK_CREDENTIAL_ID_BUFFER.toString('base64url');
   const MOCK_PUBLIC_KEY = Buffer.alloc(64, 0xcc);
   const MOCK_AAGUID_ZEROS = '00000000-0000-0000-0000-000000000000';
+  const MOCK_DEFAULT_NAMES = {
+    passkey: 'test-passkey-name',
+    securityKey: 'test-security-key-name',
+  };
 
   // PasskeyRecord shape: uid is Buffer (DB-row); credentialId is base64url
   // string; aaguid is hyphenated-UUID string.
@@ -139,6 +143,7 @@ describe('PasskeyService', () => {
       | 'listPasskeysForUser'
       | 'listPasskeysWithWrapStateForUser'
       | 'countPasskeys'
+      | 'countPasskeyWraps'
       | 'findPasskeyByCredentialId'
       | 'findPasskeyByUidAndCredentialId'
       | 'updatePasskeyAfterAuth'
@@ -155,6 +160,7 @@ describe('PasskeyService', () => {
     listPasskeysForUser: jest.fn(),
     listPasskeysWithWrapStateForUser: jest.fn(),
     countPasskeys: jest.fn(),
+    countPasskeyWraps: jest.fn(),
     findPasskeyByCredentialId: jest.fn(),
     findPasskeyByUidAndCredentialId: jest.fn(),
     updatePasskeyAfterAuth: jest.fn(),
@@ -368,7 +374,8 @@ describe('PasskeyService', () => {
         service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         )
       ).rejects.toMatchObject({
         errno: 229,
@@ -386,7 +393,8 @@ describe('PasskeyService', () => {
         service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         )
       ).rejects.toMatchObject({
         errno: 228,
@@ -403,7 +411,8 @@ describe('PasskeyService', () => {
         service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         )
       ).rejects.toMatchObject({
         errno: 228,
@@ -419,7 +428,8 @@ describe('PasskeyService', () => {
         service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         )
       ).rejects.toThrow();
       expect(mockCaptureException).toHaveBeenCalledWith(err);
@@ -437,7 +447,8 @@ describe('PasskeyService', () => {
         service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         )
       ).rejects.toMatchObject(AppError.passkeyUserVerificationRequired());
     });
@@ -450,7 +461,8 @@ describe('PasskeyService', () => {
         service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         )
       ).rejects.toThrow();
       expect(mockCaptureException).not.toHaveBeenCalled();
@@ -464,7 +476,8 @@ describe('PasskeyService', () => {
       await service.createPasskeyFromRegistrationResponse(
         MOCK_UID,
         mockResponse,
-        MOCK_CHALLENGE
+        MOCK_CHALLENGE,
+        MOCK_DEFAULT_NAMES
       );
       expect(
         mockChallengeManager.consumeRegistrationChallenge
@@ -475,7 +488,8 @@ describe('PasskeyService', () => {
       await service.createPasskeyFromRegistrationResponse(
         MOCK_UID,
         mockResponse,
-        MOCK_CHALLENGE
+        MOCK_CHALLENGE,
+        MOCK_DEFAULT_NAMES
       );
 
       expect(mockManager.registerPasskey).toHaveBeenCalledWith(
@@ -492,11 +506,12 @@ describe('PasskeyService', () => {
       const result = await service.createPasskeyFromRegistrationResponse(
         MOCK_UID,
         mockResponse,
-        MOCK_CHALLENGE
+        MOCK_CHALLENGE,
+        MOCK_DEFAULT_NAMES
       );
       expect(result).toEqual(
         expect.objectContaining({
-          name: expect.any(String),
+          name: MOCK_DEFAULT_NAMES.passkey,
           credentialId: MOCK_CREDENTIAL_ID,
           publicKey: MOCK_PUBLIC_KEY,
           signCount: 0,
@@ -527,7 +542,8 @@ describe('PasskeyService', () => {
         service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         )
       ).rejects.toThrow(AppError.passkeyAlreadyRegistered());
     });
@@ -541,100 +557,107 @@ describe('PasskeyService', () => {
         service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         )
       ).rejects.toMatchObject(AppError.passkeyLimitReached(1));
     });
 
     describe('passkey name generation (via createPasskeyFromRegistrationResponse)', () => {
       async function getRegisteredPasskeyName(
-        transports: string[],
-        aaguid: string = MOCK_AAGUID_ZEROS
+        transports: string[]
       ): Promise<string> {
         mockVerifyWebauthnRegistrationResponse.mockResolvedValue({
           verified: true,
-          data: { ...mockVerifiedData, transports, aaguid },
+          data: { ...mockVerifiedData, transports },
         });
         await service.createPasskeyFromRegistrationResponse(
           MOCK_UID,
           mockResponse,
-          MOCK_CHALLENGE
+          MOCK_CHALLENGE,
+          MOCK_DEFAULT_NAMES
         );
         const [, data] = mockManager.registerPasskey.mock.calls[0];
         return data.name;
       }
 
-      it('returns "Platform Passkey" for transport ["internal"]', async () => {
-        expect(await getRegisteredPasskeyName(['internal'])).toBe(
-          'Platform Passkey'
-        );
-      });
-
-      it('returns "Security Key" for transport ["usb"]', async () => {
-        expect(await getRegisteredPasskeyName(['usb'])).toBe('Security Key');
-      });
-
-      it('returns "NFC Security Key" for transport ["nfc"]', async () => {
-        expect(await getRegisteredPasskeyName(['nfc'])).toBe(
-          'NFC Security Key'
-        );
-      });
+      it.each([
+        { transports: ['usb'] },
+        { transports: ['nfc'] },
+        { transports: ['usb', 'nfc'] },
+        { transports: ['ble', 'smart-card'] },
+      ])(
+        'uses the security key name for roaming transports $transports',
+        async ({ transports }) => {
+          expect(await getRegisteredPasskeyName(transports)).toBe(
+            'test-security-key-name'
+          );
+        }
+      );
 
       it.each([
-        { transports: ['hybrid'], label: 'hybrid' },
-        { transports: ['usb', 'nfc'], label: 'mixed/multiple transports' },
-        { transports: [] as string[], label: 'empty transports array' },
-        { transports: ['ble'], label: 'unknown single transport' },
-      ])('returns "Passkey" for $label', async ({ transports }) => {
-        expect(await getRegisteredPasskeyName(transports)).toBe('Passkey');
-      });
+        { transports: ['internal'] },
+        { transports: ['hybrid'] },
+        { transports: ['internal', 'hybrid'] },
+        { transports: ['hybrid', 'usb'] },
+        { transports: [] as string[] },
+        { transports: ['cable'] },
+        { transports: ['cable', 'usb'] },
+      ])(
+        'uses the passkey name for transports $transports',
+        async ({ transports }) => {
+          expect(await getRegisteredPasskeyName(transports)).toBe(
+            'test-passkey-name'
+          );
+        }
+      );
 
       it('appends " 2" when a passkey with the same base name already exists', async () => {
         mockManager.listPasskeysForUser.mockResolvedValue([
-          passkeyRecord({ name: 'Platform Passkey' }),
+          passkeyRecord({ name: 'test-passkey-name' }),
         ]);
         expect(await getRegisteredPasskeyName(['internal'])).toBe(
-          'Platform Passkey 2'
+          'test-passkey-name 2'
         );
       });
 
       it('appends " 3" when base name and " 2" both exist', async () => {
         mockManager.listPasskeysForUser.mockResolvedValue([
-          passkeyRecord({ name: 'Platform Passkey' }),
-          passkeyRecord({ name: 'Platform Passkey 2' }),
+          passkeyRecord({ name: 'test-passkey-name' }),
+          passkeyRecord({ name: 'test-passkey-name 2' }),
         ]);
         expect(await getRegisteredPasskeyName(['internal'])).toBe(
-          'Platform Passkey 3'
+          'test-passkey-name 3'
         );
       });
 
       it('does not enumerate when existing passkeys have a different base name', async () => {
         mockManager.listPasskeysForUser.mockResolvedValue([
-          passkeyRecord({ name: 'Security Key' }),
-          passkeyRecord({ name: 'Security Key 2' }),
+          passkeyRecord({ name: 'test-security-key-name' }),
+          passkeyRecord({ name: 'test-security-key-name 2' }),
         ]);
         expect(await getRegisteredPasskeyName(['internal'])).toBe(
-          'Platform Passkey'
+          'test-passkey-name'
         );
       });
 
       it('increments past the highest suffix, never reuses a gap left by a rename', async () => {
         mockManager.listPasskeysForUser.mockResolvedValue([
-          passkeyRecord({ name: 'Platform Passkey' }),
-          passkeyRecord({ name: 'Platform Passkey 3' }),
+          passkeyRecord({ name: 'test-passkey-name' }),
+          passkeyRecord({ name: 'test-passkey-name 3' }),
         ]);
         expect(await getRegisteredPasskeyName(['internal'])).toBe(
-          'Platform Passkey 4'
+          'test-passkey-name 4'
         );
       });
 
       it('ignores user-renamed passkeys when computing the next suffix', async () => {
         mockManager.listPasskeysForUser.mockResolvedValue([
-          passkeyRecord({ name: 'Platform Passkey' }),
+          passkeyRecord({ name: 'test-passkey-name' }),
           passkeyRecord({ name: 'My Yubikey' }),
         ]);
         expect(await getRegisteredPasskeyName(['internal'])).toBe(
-          'Platform Passkey 2'
+          'test-passkey-name 2'
         );
       });
     });
@@ -913,6 +936,17 @@ describe('PasskeyService', () => {
       ).rejects.toMatchObject({ errno: 224 });
     });
 
+    it('consumes the challenge when the credential is not registered', async () => {
+      mockManager.findPasskeyByCredentialId.mockResolvedValue(undefined);
+
+      await expect(
+        service.verifyAuthenticationResponse(mockResponse, MOCK_CHALLENGE)
+      ).rejects.toMatchObject({ errno: 224 });
+      expect(
+        mockChallengeManager.consumeAuthenticationChallenge
+      ).toHaveBeenCalledWith(MOCK_CHALLENGE);
+    });
+
     it('throws a passkeyChallengeNotFound AppError when the challenge is not found or expired', async () => {
       mockChallengeManager.consumeAuthenticationChallenge.mockResolvedValue(
         null
@@ -953,11 +987,9 @@ describe('PasskeyService', () => {
           wrongUid
         )
       ).rejects.toMatchObject({ errno: 227 });
-
-      // do not consumeAuthenticationChallenge when uid does not match, so the challenge is not burned.
       expect(
         mockChallengeManager.consumeAuthenticationChallenge
-      ).not.toHaveBeenCalled();
+      ).toHaveBeenCalledWith(MOCK_CHALLENGE);
     });
 
     it('logs a signCount rollback warning when simplewebauthn throws a counter error', async () => {
@@ -1166,6 +1198,28 @@ describe('PasskeyService', () => {
     it('propagates manager rejections', async () => {
       mockManager.countPasskeys.mockRejectedValue(new Error('db down'));
       await expect(service.hasPasskey(MOCK_UID)).rejects.toThrow('db down');
+    });
+  });
+
+  describe('hasPasskeyWraps', () => {
+    it('returns true when the manager reports one or more wraps', async () => {
+      mockManager.countPasskeyWraps.mockResolvedValue(1);
+      const result = await service.hasPasskeyWraps(MOCK_UID);
+      expect(result).toBe(true);
+      expect(mockManager.countPasskeyWraps).toHaveBeenCalledWith(MOCK_UID);
+    });
+
+    it('returns false when the manager reports zero wraps', async () => {
+      mockManager.countPasskeyWraps.mockResolvedValue(0);
+      const result = await service.hasPasskeyWraps(MOCK_UID);
+      expect(result).toBe(false);
+    });
+
+    it('propagates manager rejections', async () => {
+      mockManager.countPasskeyWraps.mockRejectedValue(new Error('db down'));
+      await expect(service.hasPasskeyWraps(MOCK_UID)).rejects.toThrow(
+        'db down'
+      );
     });
   });
 
@@ -1567,7 +1621,7 @@ describe('PasskeyService', () => {
         KEYS_CHANGED_AT
       );
 
-      expect(result).toBe('created');
+      expect(result).toBe('replaced');
       // The staleness test travels with the delete rather than being decided here.
       expect(mockManager.deletePasskeyWrap).toHaveBeenCalledWith(
         MOCK_UID,
@@ -1643,6 +1697,32 @@ describe('PasskeyService', () => {
       ).resolves.toBe('created');
       expect(mockMetrics.increment).not.toHaveBeenCalledWith(
         'passkey.wrap.store.replaced_stale'
+      );
+    });
+
+    it('reports invalidated when its delete removed the stale wrap but a concurrent identical insert won', async () => {
+      mockManager.deletePasskeyWrap.mockResolvedValue(true);
+      mockManager.createPasskeyWrap.mockRejectedValue({ code: 'ER_DUP_ENTRY' });
+      mockManager.findPasskeyWrap
+        .mockResolvedValueOnce(
+          storedWrap({ hpkeSealedKb: Buffer.alloc(48, 0xff) })
+        )
+        .mockResolvedValueOnce(storedWrap());
+
+      await expect(
+        service.storePasskeyWrap(
+          MOCK_UID,
+          MOCK_CREDENTIAL_ID,
+          MOCK_ENVELOPE,
+          MOCK_NOW,
+          MOCK_NOW + 1
+        )
+      ).resolves.toBe('invalidated');
+      expect(mockMetrics.increment).toHaveBeenCalledWith(
+        'passkey.wrap.store.replaced_stale'
+      );
+      expect(mockMetrics.increment).not.toHaveBeenCalledWith(
+        'passkey.wrap.store.unchanged'
       );
     });
 
@@ -1996,6 +2076,9 @@ describe('PasskeyService', () => {
           MOCK_UID
         )
       ).rejects.toThrow(AppError.passkeyNotFound());
+      expect(
+        mockChallengeManager.consumeVerificationChallenge
+      ).toHaveBeenCalledWith(MOCK_CHALLENGE, MOCK_UID);
     });
 
     it('throws passkeyChallengeNotFound when the challenge is unknown or expired', async () => {

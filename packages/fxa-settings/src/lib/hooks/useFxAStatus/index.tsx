@@ -18,6 +18,7 @@ import {
 } from '../../sync-engines';
 import firefox, { FxAStatusResponse } from '../../channels/firefox';
 import { Constants } from '../../constants';
+import { detectDevice, Devices } from '../../utilities';
 
 type FxAStatusIntegration = Pick<
   Integration,
@@ -28,6 +29,14 @@ type SyncEngineConfigs = typeof syncEngineConfigs | undefined;
 
 export type FxAStatusState = 'pending' | 'unanswered' | 'answered';
 
+/**
+ * How long a pairing page on a phone waits for fxa_status before treating the
+ * browser as one that will never answer: a WebView or a spoofed user agent that
+ * only looks like Firefox. Firefox desktop never pays this deadline. It has no
+ * Firefox app to hand the flow to, so an early default buys nothing there, and
+ * a real desktop answer routinely takes longer than this when several tabs
+ * load at once. Desktop waits on `firefox.fxaStatus`'s own retries instead.
+ */
 export const PAIRING_FXA_STATUS_TIMEOUT_MS = 500;
 
 /**
@@ -57,9 +66,11 @@ const DEFAULT_FXA_STATUS: FxAStatusResponse = {
  * capabilities. Their integration is whatever the URL built — a plain /pair
  * with no context is a Web integration — so the pathname, not the integration,
  * says the browser has to be asked. Guessing a version instead sends a v2
- * browser down the v1 flow.
+ * browser down the v1 flow. /pair/auth/totp keeps the answer /pair got, so it
+ * verifies the code for the Sync account that /pair checked.
  */
-const PAIRING_ENTRY_PATHNAME = /^\/(pair|connect_another_device)\/?$/;
+const PAIRING_ENTRY_PATHNAME =
+  /^\/(pair(\/auth\/totp)?|connect_another_device)\/?$/;
 
 export function isPairingEntryPathname(pathname: string | undefined) {
   return !!pathname && PAIRING_ENTRY_PATHNAME.test(pathname);
@@ -82,8 +93,9 @@ export function useFxAStatus(
   const isSyncOAuth = isOAuthIntegration(integration) && integration.isSync();
   const isSyncDesktopV3 = isSyncDesktopV3Integration(integration);
   const isSync = integration.isSync();
-  const isPairing =
-    integration.isPairing() || isPairingEntryPathname(pathname);
+  const isPairing = integration.isPairing() || isPairingEntryPathname(pathname);
+  const hasPairingDeadline =
+    isPairing && detectDevice() !== Devices.FIREFOX_DESKTOP;
   const isOAuthNative = isOAuthNativeIntegration(integration);
   const [webChannelEngines, setWebChannelEngines] = useState<string[]>();
   const [offeredSyncEngineConfigs, setOfferedSyncEngineConfigs] =
@@ -102,6 +114,14 @@ export function useFxAStatus(
   const [fxaStatusState, setFxaStatusState] =
     useState<FxAStatusState>('pending');
 
+  // Reset during render, not in the effect: pages' effects run before this
+  // hook's and would otherwise read an answer from before sign-in.
+  const [askedForPairing, setAskedForPairing] = useState(isPairing);
+  if (askedForPairing !== isPairing) {
+    setAskedForPairing(isPairing);
+    setFxaStatusState('pending');
+  }
+
   useEffect(() => {
     // This sends a web channel message to the browser to prompt a response
     // that we listen for.
@@ -116,9 +136,10 @@ export function useFxAStatus(
           service: Constants.SYNC_SERVICE,
         });
 
-        // `status` is undefined when the browser never answered, and very old
-        // versions of Firefox iOS answer without `capabilities`. Falling back to
-        // the defaults in both cases means callers settle rather than wait.
+        // `status` is undefined when the browser never answered within
+        // firefox.fxaStatus's attempts, and very old versions of Firefox iOS
+        // answer without `capabilities`. Falling back to the defaults in both
+        // cases means callers settle rather than wait.
         const capabilities = {
           ...DEFAULT_FXA_STATUS.capabilities,
           ...status?.capabilities,
@@ -131,13 +152,18 @@ export function useFxAStatus(
           ...status,
           capabilities: {
             ...capabilities,
-            pairing: !!capabilities.pairing,
+            // Left undefined when the browser answered without it: Firefox
+            // for iOS and Android never send `pairing`, while a desktop with
+            // pairing turned off sends false. detectV2PairingType reads that.
+            pairing: status?.capabilities
+              ? status.capabilities.pairing
+              : DEFAULT_PAIRING_CAPABILITIES.pairing,
             pairingVersion:
               capabilities.pairingVersion ||
               DEFAULT_PAIRING_CAPABILITIES.pairingVersion,
           },
         });
-        setFxaStatusState('answered');
+        setFxaStatusState(status ? 'answered' : 'unanswered');
 
         if (!webChannelEngines && capabilities.engines) {
           // choose_what_to_sync may be disabled for mobile sync, see:
@@ -185,7 +211,7 @@ export function useFxAStatus(
   ]);
 
   // Give up waiting on a browser that looks like Firefox but never answers —
-  // an in-app WebView, or a spoofed user agent. Pairing only: see
+  // an in-app WebView, or a spoofed user agent. Pairing on a phone only: see
   // PAIRING_FXA_STATUS_TIMEOUT_MS.
   //
   // Keyed on the pending state rather than on "did we send the message", so the
@@ -194,7 +220,7 @@ export function useFxAStatus(
   // itself. A reply that lands after the deadline still wins, because the effect
   // above sets both values unconditionally.
   useEffect(() => {
-    if (!isPairing || fxaStatusState !== 'pending') {
+    if (!hasPairingDeadline || fxaStatusState !== 'pending') {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -204,7 +230,7 @@ export function useFxAStatus(
       );
     }, PAIRING_FXA_STATUS_TIMEOUT_MS);
     return () => window.clearTimeout(timer);
-  }, [isPairing, fxaStatusState]);
+  }, [hasPairingDeadline, fxaStatusState]);
 
   useEffect(() => {
     if (webChannelEngines) {

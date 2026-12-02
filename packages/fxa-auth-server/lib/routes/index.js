@@ -16,7 +16,7 @@ module.exports = function (
   Password,
   config,
   customs,
-  zendeskClient,
+  zendeskClientProvider,
   statsd,
   profile,
   stripeHelper,
@@ -111,7 +111,8 @@ module.exports = function (
     log,
     db,
     devicesImpl,
-    clientUtils
+    clientUtils,
+    config
   );
   const emails = require('./emails')(
     log,
@@ -123,7 +124,7 @@ module.exports = function (
     verificationReminders,
     cadReminders,
     signupUtils,
-    zendeskClient,
+    zendeskClientProvider,
     stripeHelper,
     authServerCacheRedis,
     statsd,
@@ -166,7 +167,8 @@ module.exports = function (
     push,
     customs,
     glean,
-    statsd
+    statsd,
+    authServerCacheRedis
   );
   const unblockCodes = require('./unblock-codes')(
     log,
@@ -213,7 +215,7 @@ module.exports = function (
     mailer,
     profile,
     stripeHelper,
-    zendeskClient
+    zendeskClientProvider
   );
   const newsletters = require('./newsletters')(log, db);
   const util = require('./util')(log, config, config.smtp.redirectDomain);
@@ -254,11 +256,15 @@ module.exports = function (
     statsd,
     glean,
     log,
-    mailer
+    mailer,
+    authServerCacheRedis
   );
 
   const { passkeyWrapsRoutes } = require('./passkey-wraps');
-  const passkeyWraps = passkeyWrapsRoutes(customs, db, config, log);
+  const passkeyWraps = passkeyWrapsRoutes(customs, db, config, log, glean);
+
+  const { syncDataRoutes } = require('./sync-data');
+  const syncData = syncDataRoutes(customs, db, config, log, glean, statsd);
 
   const { passwordlessRoutes } = require('./passwordless');
   const passwordless = passwordlessRoutes(
@@ -302,6 +308,7 @@ module.exports = function (
     mfa,
     passkeys,
     passkeyWraps,
+    syncData,
     riskSignal
   );
 

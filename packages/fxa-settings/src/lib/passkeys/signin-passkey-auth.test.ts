@@ -65,6 +65,7 @@ const COMPLETION = {
   sessionToken: 'session-token',
   verified: true,
   hasPassword: true,
+  mfaToken: 'mfa-token',
 };
 const OPTIONS_WITH_PRF = {
   challenge: CHALLENGE,
@@ -204,21 +205,35 @@ describe('authenticateWithPasskey', () => {
         'NotSupportedError',
         'passkey-authentication-error-not-supported-v2',
         'support passkeys',
+        'not_supported',
       ],
-      ['SecurityError', 'passkey-authentication-error-security', 'this page'],
+      [
+        'SecurityError',
+        'passkey-authentication-error-security',
+        'this page',
+        'security',
+      ],
       [
         'InvalidStateError',
         'passkey-authentication-error-invalid-state',
         'wrong with your passkey',
+        'not_allowed',
       ],
       [
         'NotReadableError',
         'passkey-authentication-error-not-readable',
         'access the authenticator',
+        'not_readable',
+      ],
+      [
+        'UnknownError',
+        'passkey-authentication-error-unexpected',
+        'Something went wrong',
+        'unexpected',
       ],
     ])(
       'returns the error banner for %s (%s)',
-      async (errorName, expectedFtlId, fallbackSubstring) => {
+      async (errorName, expectedFtlId, fallbackSubstring, expectedReason) => {
         (getCredential as jest.Mock).mockRejectedValue(
           new DOMException('failed', errorName)
         );
@@ -233,12 +248,18 @@ describe('authenticateWithPasskey', () => {
           expectedFtlId,
           expect.stringContaining(fallbackSubstring)
         );
+        expect(
+          GleanMetrics.emailFirst.passkeySubmitFrontendError
+        ).toHaveBeenCalledWith({ event: { reason: expectedReason } });
       }
     );
 
-    it.each([['NotAllowedError'], ['AbortError']])(
+    it.each([
+      ['NotAllowedError', 'not_allowed'],
+      ['AbortError', 'not_allowed'],
+    ])(
       'returns the neutral warning banner for a cancelled ceremony (%s) without reporting to Sentry',
-      async (errorName) => {
+      async (errorName, expectedReason) => {
         (getCredential as jest.Mock).mockRejectedValue(
           new DOMException('cancelled', errorName)
         );
@@ -262,7 +283,7 @@ describe('authenticateWithPasskey', () => {
         );
         expect(
           GleanMetrics.emailFirst.passkeySubmitFrontendError
-        ).toHaveBeenCalledWith({ event: { reason: 'not_allowed' } });
+        ).toHaveBeenCalledWith({ event: { reason: expectedReason } });
         expect(Sentry.captureException).not.toHaveBeenCalled();
       }
     );
@@ -284,6 +305,24 @@ describe('authenticateWithPasskey', () => {
       expect(result.banner.link).toBeUndefined();
       expect(Sentry.captureException).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ['SecurityError', 'passkey_signin_error'],
+      ['NotAllowedError', 'passkey_signin_trouble'],
+      ['TimeoutError', 'passkey_signin_timeout'],
+    ])(
+      'returns a banner for %s with the gleanId %s',
+      async (errorName, expectedGleanId) => {
+        (getCredential as jest.Mock).mockRejectedValue(
+          new DOMException('failed', errorName)
+        );
+        const { args } = build();
+
+        const result = await authenticateWithPasskey(args);
+
+        expect(!result.ok && result.banner.gleanId).toBe(expectedGleanId);
+      }
+    );
 
     // Email-first sends users to the "what is a passkey" article; the other
     // surfaces (where the user already has a passkey) go to troubleshooting.
@@ -327,7 +366,7 @@ describe('authenticateWithPasskey', () => {
   });
 
   describe('PRF', () => {
-    it('asks for the passkey scope and returns the PRF output when wrap material is wanted', async () => {
+    it('returns the PRF output when wrap material is wanted', async () => {
       const { args, spies } = build({
         keysRequired: true,
         withWrapMaterial: true,
@@ -337,10 +376,6 @@ describe('authenticateWithPasskey', () => {
 
       const result = await authenticateWithPasskey(args);
 
-      expect(spies.beginPasskeyAuthentication).toHaveBeenCalledWith({
-        keysRequired: true,
-        scope: 'passkey',
-      });
       expect(result.ok && result.prfOut).toEqual(PRF_OUT);
     });
 

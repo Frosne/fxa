@@ -256,12 +256,13 @@ describe('Sign in with TOTP code page', () => {
           renderAndSubmitTotpCode({}, undefined, integration)
         );
         expect(fxaLoginSpy).toHaveBeenCalled();
-        expect(hardNavigateSpy).toHaveBeenCalledWith(
-          '/pair?showSuccessMessage=true&pairReason=password_login',
-          undefined,
-          undefined,
-          true
-        );
+        expect(mockNavigate).toHaveBeenCalledWith('/pair', {
+          state: expect.objectContaining({
+            origin: 'signin',
+            pairReason: 'password_login',
+          }),
+          replace: true,
+        });
       });
       it('is not sent otherwise', async () => {
         await renderAndSubmitTotpCode({});
@@ -275,7 +276,7 @@ describe('Sign in with TOTP code page', () => {
         error: AuthUiErrors.INVALID_TOTP_CODE,
       });
 
-      screen.getByText('Invalid two-step authentication code');
+      await screen.findByText('Invalid two-step authentication code');
       expect(GleanMetrics.totpForm.view).toHaveBeenCalledTimes(1);
       expect(GleanMetrics.totpForm.submit).toHaveBeenCalledTimes(1);
       expect(GleanMetrics.totpForm.success).toHaveBeenCalledTimes(0);
@@ -287,7 +288,7 @@ describe('Sign in with TOTP code page', () => {
         error: AuthUiErrors.UNEXPECTED_ERROR,
       });
 
-      screen.getByText('Unexpected error');
+      await screen.findByText('Unexpected error');
       expect(GleanMetrics.totpForm.view).toHaveBeenCalledTimes(1);
       expect(GleanMetrics.totpForm.submit).toHaveBeenCalledTimes(1);
       expect(GleanMetrics.totpForm.success).toHaveBeenCalledTimes(0);

@@ -6,18 +6,19 @@ const crypto = require('crypto');
 const Joi = require('joi');
 const { Container } = require('typedi');
 const { AppError: AuthError, OAUTH_ERRNO } = require('@fxa/accounts/errors');
-const ScopeSet = require('fxa-shared').oauth.scopes;
+const ScopeSet = require('@fxa/accounts/oauth').scopeSetHelpers;
 
 const {
   OAUTH_SCOPE_OLD_SYNC,
   OAUTH_SCOPE_RELAY,
   OAUTH_SCOPE_SESSION_TOKEN,
-} = require('fxa-shared/oauth/constants');
-const encrypt = require('fxa-shared/auth/encrypt');
+} = require('@fxa/accounts/oauth');
+const encrypt = require('@fxa/shared/crypto');
 const { OAuthNativeClients } = require('@fxa/accounts/oauth');
 const {
   excludeDauCacheKey,
 } = require('../../oauth/desktop-sync-dau-authorization-bandaid');
+const { pairingCodeCacheKey } = require('../../oauth/pairing-code');
 
 function buf(v: any) {
   return Buffer.isBuffer(v) ? v : Buffer.from(v, 'hex');
@@ -811,6 +812,99 @@ describe('token exchange grant_type', () => {
       expect(getRefreshToken).not.toHaveBeenCalled();
     });
   });
+
+  describe('refresh_token grant scope expansion', () => {
+    function refreshRoutes(tokenScope: string, getScope: jest.Mock) {
+      resetAndMockDeps();
+      jest.doMock('../../oauth/client', () => ({
+        ...tokenRoutesDepMocks['../../oauth/client'],
+        authenticateClient: (_: any, params: any) => ({
+          id: buf(params.client_id),
+          trusted: true,
+          publicClient: true,
+          allowedScopes: `profile:write ${OAUTH_SCOPE_OLD_SYNC}`,
+        }),
+      }));
+      return require('./token')({
+        ...tokenRoutesArgMocks,
+        oauthDB: {
+          ...tokenRoutesArgMocks.oauthDB,
+          async getRefreshToken() {
+            return {
+              userId: buf(UID),
+              clientId: buf(CLIENT_ID),
+              scope: ScopeSet.fromString(tokenScope),
+            };
+          },
+          getScope,
+        },
+      });
+    }
+
+    function refreshRequest(scope: string) {
+      return {
+        app: {},
+        headers: {},
+        payload: {
+          grant_type: 'refresh_token',
+          client_id: CLIENT_ID,
+          refresh_token: REFRESH_TOKEN,
+          scope: ScopeSet.fromString(scope),
+        },
+        emitMetricsEvent: () => {},
+      };
+    }
+
+    it('rejects expansion to a keyed scope', async () => {
+      const getScope = jest.fn().mockResolvedValue({ hasScopedKeys: true });
+      const routes = refreshRoutes('profile', getScope);
+
+      await expect(
+        routes[0].config.handler(
+          refreshRequest(`profile ${OAUTH_SCOPE_OLD_SYNC}`)
+        )
+      ).rejects.toMatchObject({ errno: 114 });
+      expect(getScope).toHaveBeenCalledWith(OAUTH_SCOPE_OLD_SYNC);
+    });
+
+    it('rejects expansion to a sub-scope of a keyed allowed scope', async () => {
+      const getScope = jest.fn(async (scope: string) =>
+        scope === OAUTH_SCOPE_OLD_SYNC ? { hasScopedKeys: true } : null
+      );
+      const routes = refreshRoutes('profile', getScope);
+
+      await expect(
+        routes[0].config.handler(
+          refreshRequest(`profile ${OAUTH_SCOPE_OLD_SYNC}/bookmarks`)
+        )
+      ).rejects.toMatchObject({ errno: 114 });
+      expect(getScope).toHaveBeenCalledWith(OAUTH_SCOPE_OLD_SYNC);
+    });
+
+    it('refreshes a keyed scope the token already holds', async () => {
+      const getScope = jest.fn();
+      const routes = refreshRoutes(`profile ${OAUTH_SCOPE_OLD_SYNC}`, getScope);
+
+      const result = await routes[0].config.handler(
+        refreshRequest(OAUTH_SCOPE_OLD_SYNC)
+      );
+
+      expect(result.scope.toString()).toBe(OAUTH_SCOPE_OLD_SYNC);
+      expect(getScope).not.toHaveBeenCalled();
+    });
+
+    it('allows trusted expansion to a non-keyed allowed scope', async () => {
+      const getScope = jest.fn().mockResolvedValue(null);
+      const routes = refreshRoutes('email', getScope);
+
+      const result = await routes[0].config.handler(
+        refreshRequest('email profile:write')
+      );
+
+      expect(result.scope.toString()).toBe('email profile:write');
+      expect(getScope).toHaveBeenCalledWith('profile:write');
+    });
+  });
 });
 
 describe('/oauth/token POST', () => {
@@ -1010,7 +1104,7 @@ describe('/oauth/token POST', () => {
   });
 
   describe('token exchange via /oauth/token', () => {
-    const ScopeSet = require('fxa-shared').oauth.scopes;
+    const ScopeSet = require('@fxa/accounts/oauth').scopeSetHelpers;
     const MOCK_DEVICE_ID = 'device1234567890abcdef';
 
     it('handles token exchange and passes existingDeviceId to newTokenNotification', async () => {
@@ -1748,6 +1842,48 @@ describe('exclude_dau carried on the authorization code', () => {
     return { glean, request };
   }
 
+  it('skips the new-device email when the sign-in flow already sent it', async () => {
+    const SESSION_TOKEN_ID = 'ab'.repeat(32);
+    const newTokenNotificationStub = jest.fn().mockResolvedValue(undefined);
+    const redis = {
+      get: jest.fn(async (key: string) =>
+        key === `newDeviceEmailSent:${SESSION_TOKEN_ID}` ? '1' : null
+      ),
+    };
+    resetAndMockDeps();
+    jest.doMock('../../oauth/grant', () => ({
+      ...tokenRoutesDepMocks['../../oauth/grant'],
+      generateTokens: (grant: any) => ({
+        ...grant,
+        scope: grant.scope.toString(),
+        refresh_token: '00ff',
+      }),
+    }));
+    jest.doMock('../utils/oauth', () => ({
+      newTokenNotification: newTokenNotificationStub,
+    }));
+    const routes = require('./token')({
+      ...tokenRoutesArgMocks,
+      oauthDB: buildOauthDB({ sessionTokenId: buf(SESSION_TOKEN_ID) }),
+      glean: { oauth: { tokenCreated: jest.fn() } },
+      authServerCacheRedis: redis,
+    });
+
+    const result = await routes[1].handler(codeRequest());
+    const legacyResult = await routes[0].config.handler(codeRequest());
+
+    expect(result._sessionTokenId).toBeUndefined();
+    expect(legacyResult._sessionTokenId).toBeUndefined();
+    expect(newTokenNotificationStub).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ skipEmail: true })
+    );
+  });
+
   it('tags the token created event when the code was flagged', async () => {
     const redis = { get: jest.fn().mockResolvedValue('1') };
 
@@ -1830,6 +1966,8 @@ describe('exclude_dau carried on the authorization code', () => {
       expect(redis.get).not.toHaveBeenCalled();
     });
 
+    // A mobile code still gets the pairing-flag read, so pin the assertion
+    // to this flag's key.
     it('does not read for a non-Desktop client', async () => {
       const redis = { get: jest.fn() };
 
@@ -1839,8 +1977,134 @@ describe('exclude_dau carried on the authorization code', () => {
         payload: { client_id: FIREFOX_IOS_CLIENT_ID },
       });
 
-      expect(redis.get).not.toHaveBeenCalled();
+      expect(redis.get).not.toHaveBeenCalledWith(EXPECTED_KEY);
     });
+  });
+});
+
+// Read side of the pairing carry: /oauth/authorization recognises a pairing
+// from the requesting browser and leaves the verdict in Redis against the
+// code's hash. Redemption is the phone's last step, so this is where a
+// completed pairing is counted.
+describe('pairing verdict carried on the authorization code', () => {
+  const FENIX_CLIENT_ID = OAuthNativeClients.Fenix;
+  const EXPECTED_KEY = pairingCodeCacheKey(
+    encrypt.hash(CODE_WITH_KEYS).toString('hex')
+  );
+
+  function codeRequest(clientId: string) {
+    return {
+      app: {},
+      // Code redemption is client-authenticated; no session token rides along.
+      auth: { credentials: undefined },
+      headers: {},
+      payload: {
+        client_id: clientId,
+        grant_type: 'authorization_code',
+        code: CODE_WITH_KEYS,
+      },
+      emitMetricsEvent: () => {},
+    };
+  }
+
+  function buildOauthDB(clientId: string) {
+    return {
+      ...tokenRoutesArgMocks.oauthDB,
+      async getCode() {
+        return {
+          userId: buf(UID),
+          clientId: buf(clientId),
+          createdAt: Date.now(),
+          scope: ScopeSet.fromArray([OAUTH_SCOPE_OLD_SYNC, 'profile']),
+          keysJwe: 'mykeys',
+          offline: true,
+        };
+      },
+    };
+  }
+
+  async function run({
+    redis,
+    clientId = FENIX_CLIENT_ID,
+  }: {
+    redis?: { get: jest.Mock };
+    clientId?: string;
+  }) {
+    resetAndMockDeps();
+    // The shared generateTokens stub passes `scope` through untouched, but the
+    // real one emits `access.scope.toString()`. These tests carry a real
+    // ScopeSet on the code, so match production or the route throws.
+    jest.doMock('../../oauth/grant', () => ({
+      ...tokenRoutesDepMocks['../../oauth/grant'],
+      generateTokens: (grant: any) => ({
+        ...grant,
+        scope: grant.scope.toString(),
+        keys_jwe: grant.keysJwe,
+        refresh_token: '00ff',
+      }),
+    }));
+    const routes = require('./token')({
+      ...tokenRoutesArgMocks,
+      oauthDB: buildOauthDB(clientId),
+      glean: { oauth: { tokenCreated: jest.fn() } },
+      authServerCacheRedis: redis,
+    });
+    await routes[1].handler(codeRequest(clientId));
+  }
+
+  it('counts a completed pairing against the client when the code was flagged', async () => {
+    const redis = { get: jest.fn().mockResolvedValue('1') };
+
+    await run({ redis });
+
+    expect(redis.get).toHaveBeenCalledWith(EXPECTED_KEY);
+    expect(mockStatsD.increment).toHaveBeenCalledWith(
+      'oauth.pairing.completed',
+      { clientId: FENIX_CLIENT_ID }
+    );
+  });
+
+  it('counts nothing when no verdict was recorded for the code', async () => {
+    const redis = { get: jest.fn().mockResolvedValue(null) };
+
+    await run({ redis });
+
+    expect(redis.get).toHaveBeenCalledWith(EXPECTED_KEY);
+    expect(mockStatsD.increment).not.toHaveBeenCalledWith(
+      'oauth.pairing.completed',
+      expect.anything()
+    );
+  });
+
+  it('issues the tokens and reports the failure when Redis is unavailable', async () => {
+    const redis = { get: jest.fn().mockRejectedValue(new Error('no redis')) };
+
+    await expect(run({ redis })).resolves.toBeUndefined();
+
+    expect(mockStatsD.increment).toHaveBeenCalledWith(
+      'oauth.pairing.read_failed'
+    );
+    expect(mockStatsD.increment).not.toHaveBeenCalledWith(
+      'oauth.pairing.completed',
+      expect.anything()
+    );
+  });
+
+  it("does not read Redis for a code that is not a mobile client's", async () => {
+    const redis = { get: jest.fn() };
+
+    await run({ redis, clientId: CLIENT_ID });
+
+    expect(redis.get).not.toHaveBeenCalled();
+  });
+
+  it('counts nothing when no cache is wired up', async () => {
+    await run({ redis: undefined });
+
+    expect(mockStatsD.increment).not.toHaveBeenCalledWith(
+      'oauth.pairing.completed',
+      expect.anything()
+    );
   });
 });
 

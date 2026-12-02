@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { isMacOS } from '../utilities';
+
 export type WebAuthnOperation = 'registration' | 'authentication';
 
 /**
@@ -38,12 +40,14 @@ export enum WebAuthnErrorType {
 
 /**
  * Reason value reported in Glean `*_submit_frontend_error` events. The
- * taxonomy in FXA-13475 collapses the larger DOMException set to five
+ * taxonomy in FXA-13475 collapses the larger DOMException set to a few
  * buckets, so error-shape changes inside the same bucket don't fragment
- * the metric.
+ * the metric. Every entry reporting 'unexpected' logs to Sentry, where the
+ * error name is visible.
  */
 export type WebAuthnGleanReason =
   | 'not_allowed'
+  | 'not_readable'
   | 'not_supported'
   | 'security'
   | 'timeout'
@@ -51,10 +55,15 @@ export type WebAuthnGleanReason =
 
 /**
  * Superset of `WebAuthnGleanReason` used by the passkey sign-in submit
- * events. Adds `no_passkey_found` for the server-side errno path that
- * never reaches a WebAuthn ceremony.
+ * events. Adds the reasons for known server errnos.
  */
-export type PasskeySignInGleanReason = WebAuthnGleanReason | 'no_passkey_found';
+export type PasskeySignInGleanReason =
+  | WebAuthnGleanReason
+  | 'no_passkey_found'
+  | 'throttled'
+  | 'request_blocked'
+  | 'authentication_failed'
+  | 'challenge_expired';
 
 export interface CategorizedWebAuthnError {
   category: WebAuthnErrorCategory;
@@ -182,7 +191,9 @@ export const ERROR_MAP: Record<string, ErrorEntry> = {
     category: WebAuthnErrorCategory.DevicePlatform,
     errorType: WebAuthnErrorType.InvalidState,
     logToSentry: false,
-    gleanReason: 'unexpected',
+    // Chromium's duplicate-passkey error; reported like a cancel, as
+    // AuthenticatorAlreadyRegistered is.
+    gleanReason: 'not_allowed',
     ftlId: {
       registration: 'passkey-registration-error-invalid-state',
       authentication: 'passkey-authentication-error-invalid-state',
@@ -198,7 +209,7 @@ export const ERROR_MAP: Record<string, ErrorEntry> = {
     category: WebAuthnErrorCategory.DevicePlatform,
     errorType: WebAuthnErrorType.NotReadable,
     logToSentry: false,
-    gleanReason: 'unexpected',
+    gleanReason: 'not_readable',
     ftlId: {
       registration: 'passkey-registration-error-not-readable',
       authentication: 'passkey-authentication-error-not-readable',
@@ -265,9 +276,9 @@ export const ERROR_MAP: Record<string, ErrorEntry> = {
   },
   AuthenticatorAlreadyRegistered: {
     category: WebAuthnErrorCategory.UserAction,
-    errorType: WebAuthnErrorType.NotSupported,
-    logToSentry: true,
-    gleanReason: 'not_supported',
+    errorType: WebAuthnErrorType.NotAllowed,
+    logToSentry: false,
+    gleanReason: 'not_allowed',
     ftlId: AUTHENTICATOR_ALREADY_REGISTERED_FTL_ID,
     fallbackText: AUTHENTICATOR_ALREADY_REGISTERED_FALLBACK,
   },
@@ -275,9 +286,9 @@ export const ERROR_MAP: Record<string, ErrorEntry> = {
 
 /**
  * Extra ceremony context that refines error categorization. Currently used to
- * disambiguate NotAllowedError during registration: Firefox collapses user-cancel
- * and excludeCredentials-duplicate into the same DOMException, so we lean on
- * context to choose a more helpful user-facing message.
+ * disambiguate NotAllowedError (and UnknownError on macOS) during registration:
+ * Firefox collapses user-cancel and excludeCredentials-duplicate into the same
+ * DOMException, so we lean on context to choose a more helpful user-facing message.
  */
 export interface WebAuthnErrorContext {
   /**
@@ -300,10 +311,12 @@ export function categorizeWebAuthnError(
 
     // There is a special error message when authentication is not allowed due to the authenticator already being
     // registered.
+    // macOS reports an already-registered cross-device passkey as UnknownError.
     if (
       error instanceof DOMException &&
-      error.name === 'NotAllowedError' &&
-      context?.hadExcludeCredentials === true
+      context?.hadExcludeCredentials === true &&
+      (error.name === 'NotAllowedError' ||
+        (error.name === 'UnknownError' && isMacOS()))
     ) {
       return 'AuthenticatorAlreadyRegistered';
     }

@@ -142,7 +142,7 @@ export const ERRNO = {
   PASSKEY_WRAP_NOT_FOUND: 234,
   PASSKEY_WRAP_CONFLICT: 235,
   PASSKEY_WRAP_STALE: 236,
-  // Jump to 238 to leave room for future passkey errors
+  PASSWORD_REAUTH_REQUIRED: 237,
   PASSKEY_CHALLENGE_EXPIRED: 238,
   ACCOUNT_DELETION_FAILED: 239,
   ACCOUNT_DISABLED: 240,
@@ -277,7 +277,6 @@ export const DEBUGGABLE_PAYLOAD_KEYS = new Set([
   'messageId',
   'metricsContext',
   'name',
-  'preVerified',
   'publicKey',
   'reason',
   'redirectTo',

@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import type { RateLimiterAbstract } from 'rate-limiter-flexible';
+
 export interface MeteringEventInput {
   eventIdHash: string;
   clientId: string;
@@ -40,7 +42,7 @@ export interface DedupePipeline {
     setMode?: string
   ): unknown;
   get(key: string): unknown;
-  exec(): Promise<Array<[Error | null, unknown]>>;
+  exec(): Promise<Array<[Error | null, unknown]> | null>;
 }
 
 export interface DedupeRedis {
@@ -48,6 +50,11 @@ export interface DedupeRedis {
   del(...keys: string[]): Promise<number>;
   quit(): Promise<'OK'>;
   disconnect(): void;
+}
+
+export interface ClickHouseRateLimiters {
+  read: RateLimiterAbstract;
+  write: RateLimiterAbstract;
 }
 
 export interface SentNotification {
@@ -130,6 +137,29 @@ export interface RecordedNotification extends MeterKey {
 export interface SessionStartRecord extends MeterKey {
   subject: string;
   sessionStart: Date;
+}
+
+export type MetricsReportOutcome = 'meter-not-configured' | 'reported';
+
+export interface MetricsReportAllResult {
+  total: number;
+  failed: number;
+}
+
+export interface FindActiveSubjectCountParams extends MeterKey {
+  from: Date;
+  to: Date;
+}
+
+export interface FindNotifiedSubjectCountsParams extends MeterKey {
+  from: Date;
+  to: Date;
+  thresholds: number[];
+}
+
+export interface NotifiedSubjectCount {
+  threshold: number;
+  subjectCount: number;
 }
 
 export interface WebhookDispatchParams {

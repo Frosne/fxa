@@ -13,7 +13,7 @@ import {
 
 const mocks = require('../../test/mocks');
 const getRoute = require('../../test/routes_helpers').getRoute;
-const { OAUTH_SCOPE_OLD_SYNC } = require('fxa-shared/oauth/constants');
+const { OAUTH_SCOPE_OLD_SYNC } = require('@fxa/accounts/oauth');
 
 let log: any,
   db: any,
@@ -320,7 +320,6 @@ describe('POST /recoveryKey', () => {
     });
 
     it('returned the correct response', () => {
-      expect(error).toBeDefined();
       expect(error.errno).toBe(errors.ERRNO.RECOVERY_KEY_EXISTS);
     });
 
@@ -689,31 +688,6 @@ describe('POST /recoveryKey/exists', () => {
     });
   });
 
-  describe('should return estimatedSyncDeviceCount=0 with no sync devices', () => {
-    beforeEach(async () => {
-      const requestOptions = {
-        credentials: { uid },
-        log,
-      };
-      response = await setup(
-        {
-          db: {
-            recoveryData,
-            devices: [],
-          },
-        },
-        {},
-        '/recoveryKey/exists',
-        requestOptions
-      );
-    });
-
-    it('returned the correct response', () => {
-      expect(response.exists).toBe(true);
-      expect(response.estimatedSyncDeviceCount).toBe(0);
-    });
-  });
-
   describe('should return estimatedSyncDeviceCount=1 with sync devices', () => {
     beforeEach(async () => {
       const requestOptions = {
@@ -724,14 +698,7 @@ describe('POST /recoveryKey/exists', () => {
         {
           db: {
             recoveryData,
-            devices: [
-              {
-                type: 'desktop',
-                id: 'desktop1',
-                lastAccess: new Date(),
-                lastAccessVersion: '1.0',
-              },
-            ],
+            deviceCount: 1,
           },
         },
         {},
@@ -741,6 +708,7 @@ describe('POST /recoveryKey/exists', () => {
     });
 
     it('returned the correct response', () => {
+      expect(db.deviceCount).toHaveBeenCalledWith(uid);
       expect(response.exists).toBe(true);
       expect(response.estimatedSyncDeviceCount).toBe(1);
     });
@@ -767,7 +735,7 @@ describe('POST /recoveryKey/exists', () => {
           },
           db: {
             recoveryData,
-            devices: [],
+            deviceCount: 0,
           },
         },
         {},

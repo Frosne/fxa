@@ -4,6 +4,7 @@
 
 import { getSyncEngineIds, syncEngineConfigs } from '../../sync-engines';
 import type { FxAStatusState, UseFxAStatusResult } from '.';
+import type { SignedInUser } from '../../channels/firefox';
 
 export function mockUseFxAStatus({
   pairingEnabled = true,
@@ -14,13 +15,16 @@ export function mockUseFxAStatus({
   // Defaults to a browser that replied, since that is what most callers assume.
   // Pass 'unanswered' for a browser with no WebChannel.
   fxaStatusState = 'answered',
+  signedInUser,
 }: {
-  pairingEnabled?: boolean;
+  /** 'absent' is a browser that answered without `pairing`: a phone. */
+  pairingEnabled?: boolean | 'absent';
   pairingVersion?: number;
   offeredSyncEnginesOverride?: ReturnType<typeof getSyncEngineIds>;
   supportsKeysOptionalLogin?: boolean;
   supportsCanLinkAccountUid?: boolean | undefined;
   fxaStatusState?: FxAStatusState;
+  signedInUser?: SignedInUser;
 } = {}) {
   const offeredSyncEngineConfigs = syncEngineConfigs;
   const offeredSyncEngines =
@@ -47,13 +51,14 @@ export function mockUseFxAStatus({
     supportsCanLinkAccountUid,
     fxaStatusState,
     fxaStatus: {
+      signedInUser,
       capabilities: {
         engines: [],
         multiService: true,
         choose_what_to_sync: true,
         keys_optional: true,
         can_link_account_uid: true,
-        pairing: pairingEnabled,
+        pairing: pairingEnabled === 'absent' ? undefined : pairingEnabled,
         pairingVersion,
       },
     },

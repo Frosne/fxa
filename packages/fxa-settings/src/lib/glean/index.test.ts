@@ -5,40 +5,59 @@
 import Glean from '@mozilla/glean/web';
 import * as GleanMetricsAPI from '@mozilla/glean/metrics';
 import { testResetGlean } from '@mozilla/glean/testing';
+import { InternalEventMetricType } from '@mozilla/glean/private/metrics/event';
 import sinon, { SinonStub } from 'sinon';
 
 import GleanMetrics, { GleanMetricsContext } from './index';
-import * as pings from 'fxa-shared/metrics/glean/web/pings';
-import * as event from 'fxa-shared/metrics/glean/web/event';
-import * as reg from 'fxa-shared/metrics/glean/web/reg';
-import * as login from 'fxa-shared/metrics/glean/web/login';
-import * as accountPref from 'fxa-shared/metrics/glean/web/accountPref';
-import * as passkey from 'fxa-shared/metrics/glean/web/passkey';
-import * as promoQrMobile from 'fxa-shared/metrics/glean/web/promoQrMobile';
-import * as dtmDesktop from 'fxa-shared/metrics/glean/web/dtmDesktop';
-import * as accountBanner from 'fxa-shared/metrics/glean/web/accountBanner';
-import * as deleteAccount from 'fxa-shared/metrics/glean/web/deleteAccount';
-import * as thirdPartyAuth from 'fxa-shared/metrics/glean/web/thirdPartyAuth';
-import * as postVerifySetPassword from 'fxa-shared/metrics/glean/web/postVerifySetPassword';
-import { userIdSha256, userId } from 'fxa-shared/metrics/glean/web/account';
-import {
-  oauthClientId,
-  service,
-} from 'fxa-shared/metrics/glean/web/relyingParty';
+import * as reg from './web/reg';
+import * as login from './web/login';
+import * as accountPref from './web/accountPref';
+import * as passkey from './web/passkey';
+import * as passkeyEnterPassword from './web/passkeyEnterPassword';
+import * as promoQrMobile from './web/promoQrMobile';
+import * as accountBanner from './web/accountBanner';
+import * as deleteAccount from './web/deleteAccount';
+import * as thirdPartyAuth from './web/thirdPartyAuth';
+import * as postVerifySetPassword from './web/postVerifySetPassword';
+import * as forcePasswordChange from './web/forcePasswordChange';
+import * as dtmDesktop from './web/dtmDesktop';
+import * as dtmMobile from './web/dtmMobile';
+import * as pairing from './web/pairing';
+import * as recoveryKey from './web/recoveryKey';
+import * as cadFirefox from './web/cadFirefox';
+import * as cadMobilePairUseApp from './web/cadMobilePairUseApp';
+import * as cadRedirectDesktop from './web/cadRedirectDesktop';
+import * as cadRedirectMobile from './web/cadRedirectMobile';
+import { userIdSha256, userId } from './web/account';
+import { oauthClientId, service } from './web/relyingParty';
 import {
   deviceType,
   entrypoint,
   flowId,
-} from 'fxa-shared/metrics/glean/web/session';
-import * as utm from 'fxa-shared/metrics/glean/web/utm';
-import * as entrypointQuery from 'fxa-shared/metrics/glean/web/entrypoint';
+  pairingChannelHash,
+} from './web/session';
+import * as utm from './web/utm';
+import * as entrypointQuery from './web/entrypoint';
+import { eventsMap } from './web/index';
 import { Config } from '../config';
 import { WebIntegration, useAccount, WebIntegrationData } from '../../models';
 import { MetricsFlow } from '../metrics-flow';
 import { currentAccount } from '../cache';
+import {
+  capturePairingChannelParams,
+  resetPairingChannelParamsForTest,
+} from '../pairing-channel-params';
 
 jest.mock('../../lib/cache', () => ({
   currentAccount: jest.fn(),
+}));
+
+let mockLazyEventsGate: Promise<void> = Promise.resolve();
+jest.mock('./load-lazy-events', () => ({
+  loadLazyEvents: async () => {
+    await mockLazyEventsGate;
+    return jest.requireActual('./load-lazy-events').loadLazyEvents();
+  },
 }));
 
 const sandbox = sinon.createSandbox();
@@ -69,8 +88,7 @@ const mockMetricsContext: GleanMetricsContext = {
 };
 
 describe('lib/glean', () => {
-  let submitPingStub: SinonStub,
-    setDeviceTypeStub: SinonStub,
+  let setDeviceTypeStub: SinonStub,
     setEntrypointStub: SinonStub,
     setEventNameStub: SinonStub,
     setEventReasonStub: SinonStub,
@@ -86,6 +104,7 @@ describe('lib/glean', () => {
     setUtmTermStub: SinonStub,
     setEntrypointExperimentStub: SinonStub,
     setEntrypointVariationStub: SinonStub,
+    setPairingChannelHashStub: SinonStub,
     pageLoadStub: SinonStub,
     handleClickEvent: SinonStub;
 
@@ -109,12 +128,10 @@ describe('lib/glean', () => {
       entrypointVariation: 'earth',
     } as WebIntegrationData;
 
-    mockIntegration.getCmsInfo = jest.fn().mockResolvedValue({});
-
     setDeviceTypeStub = sandbox.stub(deviceType, 'set');
     setEntrypointStub = sandbox.stub(entrypoint, 'set');
-    setEventNameStub = sandbox.stub(event.name, 'set');
-    setEventReasonStub = sandbox.stub(event.reason, 'set');
+    setEventNameStub = sandbox.stub();
+    setEventReasonStub = sandbox.stub();
     setFlowIdStub = sandbox.stub(flowId, 'set');
     setOauthClientIdStub = sandbox.stub(oauthClientId, 'set');
     setServiceStub = sandbox.stub(service, 'set');
@@ -130,7 +147,25 @@ describe('lib/glean', () => {
       'set'
     );
     setEntrypointVariationStub = sandbox.stub(entrypointQuery.variation, 'set');
-    submitPingStub = sandbox.stub(pings.accountsEvents, 'submit');
+    setPairingChannelHashStub = sandbox.stub(pairingChannelHash, 'set');
+    // Every event metric delegates to the internal metric's `record`. The name
+    // stub receives `<category>_<name>` of that metric, which is the event
+    // name; the reason stub receives the `reason` extra when one is recorded.
+    // Glean's own `glean.*` events (e.g. `glean.restarted`) are skipped.
+    sandbox
+      .stub(InternalEventMetricType.prototype, 'record')
+      .callsFake(function (
+        this: InternalEventMetricType,
+        extra?: Record<string, unknown>
+      ) {
+        if (this.category === 'glean') {
+          return;
+        }
+        setEventNameStub(`${this.category}_${this.name}`);
+        if (extra?.reason !== undefined) {
+          setEventReasonStub(extra.reason);
+        }
+      });
     pageLoadStub = sandbox.stub(GleanMetricsAPI.default, 'pageLoad');
     handleClickEvent = sandbox.stub(
       GleanMetricsAPI.default,
@@ -159,7 +194,7 @@ describe('lib/glean', () => {
     it('does not submit a ping on an event', async () => {
       GleanMetrics.registration.view();
       await GleanMetrics.isDone();
-      sinon.assert.notCalled(submitPingStub);
+      sinon.assert.notCalled(setEventNameStub);
     });
 
     it('does not set the metrics values', async () => {
@@ -234,7 +269,63 @@ describe('lib/glean', () => {
     it('submits a ping on an event', async () => {
       GleanMetrics.registration.view();
       await GleanMetrics.isDone();
-      sinon.assert.calledOnce(submitPingStub);
+      sinon.assert.calledOnce(setEventNameStub);
+    });
+
+    it.each(
+      (
+        [
+          'cad',
+          'cadMobilePair',
+          'cadMobilePairUseApp',
+          'cadApproveDevice',
+          'cadRedirectDesktop',
+          'cadRedirectMobile',
+          'cadFireFox',
+          'accountPref',
+          'accountBanner',
+          'firefoxPromo',
+          'deleteAccount',
+          'deleteSyncData',
+          'dtmDesktop',
+          'dtmMobile',
+          'recoveryKey',
+        ] as const
+      ).flatMap((namespace) =>
+        Object.entries(eventsMap[namespace]).map(([key, name]) => ({
+          namespace,
+          key,
+          name,
+        }))
+      )
+    )('records the $name event once', async ({ namespace, key, name }) => {
+      const events: Record<string, () => void> = GleanMetrics[namespace];
+      events[key]();
+      await GleanMetrics.isDone();
+      sinon.assert.calledOnceWithExactly(setEventNameStub, name);
+    });
+
+    it('records a lazily loaded event and a later eager event in call order', async () => {
+      // Stands in for the chunk fetch, which outlasts the next event's setup.
+      mockLazyEventsGate = new Promise((resolve) => setTimeout(resolve, 20));
+      GleanMetrics.accountPref.view();
+      GleanMetrics.login.view();
+      await GleanMetrics.isDone();
+      mockLazyEventsGate = Promise.resolve();
+      expect(setEventNameStub.args).toEqual([
+        ['account_pref_view'],
+        ['login_view'],
+      ]);
+    });
+
+    // Callers navigate only once isDone() resolves, so a single failed ping
+    // must not leave the queue locked.
+    it('keeps submitting after a ping throws', async () => {
+      setOauthClientIdStub.onFirstCall().throws(new Error('boom'));
+      GleanMetrics.registration.view();
+      GleanMetrics.registration.view();
+      await GleanMetrics.isDone();
+      sinon.assert.calledOnce(setEventNameStub);
     });
 
     it('sets empty strings as defaults', async () => {
@@ -263,6 +354,7 @@ describe('lib/glean', () => {
       sinon.assert.calledWith(setUtmTermStub, '');
       sinon.assert.calledWith(setEntrypointExperimentStub, '');
       sinon.assert.calledWith(setEntrypointVariationStub, '');
+      sinon.assert.calledWith(setPairingChannelHashStub, '');
     });
 
     it('sets the metrics values', async () => {
@@ -606,6 +698,57 @@ describe('lib/glean', () => {
         sinon.assert.calledWith(setEventReasonStub, 'quux');
       });
 
+      it('submits a ping with the login_signin_bounced_view event name', async () => {
+        GleanMetrics.login.signinBouncedView();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'login_signin_bounced_view');
+      });
+
+      it('submits a ping with the login_signin_bounced_back_click event name', async () => {
+        GleanMetrics.login.signinBouncedBackClick();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'login_signin_bounced_back_click'
+        );
+      });
+
+      it('submits a ping with the login_signin_bounced_create_account_click event name', async () => {
+        GleanMetrics.login.signinBouncedCreateAccountClick();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'login_signin_bounced_create_account_click'
+        );
+      });
+
+      it('submits a ping with the login_signin_bounced_support_click event name', async () => {
+        GleanMetrics.login.signinBouncedSupportClick();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'login_signin_bounced_support_click'
+        );
+      });
+
+      it('submits a ping with the login_report_signin_view event name', async () => {
+        GleanMetrics.login.reportSigninView();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'login_report_signin_view');
+      });
+
+      it('submits a ping with the login_signin_reported_view event name', async () => {
+        GleanMetrics.login.signinReportedView();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'login_signin_reported_view');
+      });
+
       it('submits a ping with the login_recovery_phone_success_view event name', async () => {
         GleanMetrics.login.recoveryPhoneSuccessView();
         await GleanMetrics.isDone();
@@ -756,6 +899,42 @@ describe('lib/glean', () => {
       });
     });
 
+    describe('alertBar', () => {
+      it('submits a ping with the alert_bar_view event name and a reason', async () => {
+        GleanMetrics.alertBar.view({
+          event: { reason: 'account_pref_passkey_unsupported' },
+        });
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'alert_bar_view');
+        sinon.assert.calledWith(
+          setEventReasonStub,
+          'account_pref_passkey_unsupported'
+        );
+      });
+    });
+
+    describe('banner', () => {
+      it('submits a ping with the banner_view event name and a reason', async () => {
+        GleanMetrics.banner.view({
+          event: { reason: 'passkey_signin_trouble' },
+        });
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'banner_view');
+        sinon.assert.calledWith(setEventReasonStub, 'passkey_signin_trouble');
+      });
+    });
+
+    describe('oauthPermissions', () => {
+      it('submits a ping with the oauth_permissions_view event name', async () => {
+        GleanMetrics.oauthPermissions.view();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'oauth_permissions_view');
+      });
+    });
+
     describe('passkeyEnterPassword', () => {
       it('submits a ping with the passkey_enter_password_view event name and a reason', async () => {
         GleanMetrics.passkeyEnterPassword.view({
@@ -818,6 +997,23 @@ describe('lib/glean', () => {
           setEventNameStub,
           'passkey_enter_password_success'
         );
+      });
+
+      it('records passkey_enter_password_wrap_unusable_banner_view with the reason', async () => {
+        const spy = sandbox.spy(
+          passkeyEnterPassword.wrapUnusableBannerView,
+          'record'
+        );
+        GleanMetrics.passkeyEnterPassword.wrapUnusableBannerView({
+          event: { reason: 'unwrap_failed' },
+        });
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'passkey_enter_password_wrap_unusable_banner_view'
+        );
+        sinon.assert.calledOnceWithExactly(spy, { reason: 'unwrap_failed' });
       });
     });
 
@@ -911,6 +1107,76 @@ describe('lib/glean', () => {
       });
     });
 
+    describe('pairing view browser_family', () => {
+      it.each([
+        [
+          'cad_firefox_download_firefox_view',
+          GleanMetrics.cadFireFox.downloadFirefoxView,
+          cadFirefox.downloadFirefoxView,
+        ],
+        [
+          'cad_mobile_pair_use_app_view',
+          GleanMetrics.cadMobilePairUseApp.view,
+          cadMobilePairUseApp.view,
+        ],
+        [
+          'cad_redirect_desktop_view',
+          GleanMetrics.cadRedirectDesktop.view,
+          cadRedirectDesktop.view,
+        ],
+        [
+          'cad_redirect_desktop_default_view',
+          GleanMetrics.cadRedirectDesktop.defaultView,
+          cadRedirectDesktop.defaultView,
+        ],
+        [
+          'cad_redirect_mobile_view',
+          GleanMetrics.cadRedirectMobile.view,
+          cadRedirectMobile.view,
+        ],
+      ])('submits %s with browser_family', async (eventName, fn, metric) => {
+        const spy = sandbox.spy(metric, 'record');
+        fn({ event: { browser_family: 'safari' } });
+        await GleanMetrics.isDone();
+        sinon.assert.calledWith(setEventNameStub, eventName);
+        sinon.assert.calledOnceWithExactly(spy, { browser_family: 'safari' });
+      });
+    });
+
+    describe('pairing redirects', () => {
+      it('submits cad_firefox_download_firefox_redirect with the reason and version', async () => {
+        const spy = sandbox.spy(cadFirefox.downloadFirefoxRedirect, 'record');
+        GleanMetrics.cadFireFox.downloadFirefoxRedirect({
+          event: {
+            reason: 'firefox_version_too_low',
+            firefox_version: 'unknown',
+          },
+        });
+        await GleanMetrics.isDone();
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'cad_firefox_download_firefox_redirect'
+        );
+        sinon.assert.calledOnceWithExactly(spy, {
+          reason: 'firefox_version_too_low',
+          firefox_version: 'unknown',
+        });
+      });
+
+      it('submits cad_firefox_scan_qr_redirect with the pair reason', async () => {
+        const spy = sandbox.spy(cadFirefox.scanQrRedirect, 'record');
+        GleanMetrics.cadFireFox.scanQrRedirect({
+          event: { reason: 'otp_login' },
+        });
+        await GleanMetrics.isDone();
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'cad_firefox_scan_qr_redirect'
+        );
+        sinon.assert.calledOnceWithExactly(spy, { reason: 'otp_login' });
+      });
+    });
+
     describe('dtmDesktop', () => {
       it('submits a ping with the dtm_desktop_qr_skip name', async () => {
         const spy = sandbox.spy(dtmDesktop.qrSkip, 'record');
@@ -918,6 +1184,20 @@ describe('lib/glean', () => {
         await GleanMetrics.isDone();
         sinon.assert.calledOnce(setEventNameStub);
         sinon.assert.calledWith(setEventNameStub, 'dtm_desktop_qr_skip');
+        sinon.assert.calledOnce(spy);
+      });
+    });
+
+    describe('pairing', () => {
+      it('submits a ping with the pairing_password_lock_failure name', async () => {
+        const spy = sandbox.spy(pairing.passwordLockFailure, 'record');
+        GleanMetrics.pairing.passwordLockFailure();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'pairing_password_lock_failure'
+        );
         sinon.assert.calledOnce(spy);
       });
     });
@@ -1054,6 +1334,8 @@ describe('lib/glean', () => {
 
       for (const { method, eventName } of cases) {
         for (const reason of ['otp', 'third_party_auth', 'passkey'] as const) {
+          // The stubs are read at test time, after beforeEach sets them.
+          // eslint-disable-next-line no-loop-func
           it(`submits ${eventName} with reason='${reason}'`, async () => {
             const spy = sandbox.spy(postVerifySetPassword[method], 'record');
             GleanMetrics.postVerifySetPassword[method]({
@@ -1068,6 +1350,19 @@ describe('lib/glean', () => {
           });
         }
       }
+    });
+
+    describe('forcePasswordChange', () => {
+      it.each([
+        { method: 'view', eventName: 'force_password_change_view' },
+        { method: 'submit', eventName: 'force_password_change_submit' },
+      ] as const)('submits $eventName', async ({ method, eventName }) => {
+        const spy = sandbox.spy(forcePasswordChange[method], 'record');
+        GleanMetrics.forcePasswordChange[method]();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnceWithExactly(setEventNameStub, eventName);
+        sinon.assert.calledOnce(spy);
+      });
     });
 
     describe('accountPref', () => {
@@ -1112,6 +1407,75 @@ describe('lib/glean', () => {
         sinon.assert.calledWith(
           setEventNameStub,
           'account_pref_secondary_email_submit'
+        );
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the account_pref_secondary_email_add_view event name', async () => {
+        const spy = sandbox.spy(accountPref.secondaryEmailAddView, 'record');
+        GleanMetrics.accountPref.secondaryEmailAddView();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'account_pref_secondary_email_add_view'
+        );
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the account_pref_secondary_email_add_submit event name', async () => {
+        const spy = sandbox.spy(accountPref.secondaryEmailAddSubmit, 'record');
+        GleanMetrics.accountPref.secondaryEmailAddSubmit();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'account_pref_secondary_email_add_submit'
+        );
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the account_pref_secondary_email_verify_submit event name', async () => {
+        const spy = sandbox.spy(
+          accountPref.secondaryEmailVerifySubmit,
+          'record'
+        );
+        GleanMetrics.accountPref.secondaryEmailVerifySubmit();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'account_pref_secondary_email_verify_submit'
+        );
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the account_pref_secondary_email_added_success event name', async () => {
+        const spy = sandbox.spy(
+          accountPref.secondaryEmailAddedSuccess,
+          'record'
+        );
+        GleanMetrics.accountPref.secondaryEmailAddedSuccess();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'account_pref_secondary_email_added_success'
+        );
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the account_pref_secondary_email_verify_error event name', async () => {
+        const spy = sandbox.spy(
+          accountPref.secondaryEmailVerifyError,
+          'record'
+        );
+        GleanMetrics.accountPref.secondaryEmailVerifyError();
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'account_pref_secondary_email_verify_error'
         );
         sinon.assert.calledOnce(spy);
       });
@@ -1202,6 +1566,32 @@ describe('lib/glean', () => {
         sinon.assert.calledWith(spy, { reason: 'create' });
       });
 
+      it.each([
+        ['changePasswordView', 'account_pref_change_password_view'],
+        ['changePasswordSuccess', 'account_pref_change_password_success'],
+        ['changePasswordEngage', 'account_pref_change_password_engage'],
+        [
+          'changePasswordFormSubmit',
+          'account_pref_change_password_form_submit',
+        ],
+        ['changePasswordError', 'account_pref_change_password_error'],
+        ['createPasswordView', 'account_pref_create_password_view'],
+        ['createPasswordEngage', 'account_pref_create_password_engage'],
+        ['createPasswordSubmit', 'account_pref_create_password_submit'],
+        ['createPasswordSuccess', 'account_pref_create_password_success'],
+        ['createPasswordError', 'account_pref_create_password_error'],
+      ] as const)(
+        'submits a ping with the %s event name',
+        async (method, eventName) => {
+          const spy = sandbox.spy(accountPref[method], 'record');
+          GleanMetrics.accountPref[method]();
+          await GleanMetrics.isDone();
+          sinon.assert.calledOnce(setEventNameStub);
+          sinon.assert.calledWith(setEventNameStub, eventName);
+          sinon.assert.calledOnce(spy);
+        }
+      );
+
       it('submits a ping with the account_pref_device_signout event name', async () => {
         GleanMetrics.accountPref.deviceSignout({
           event: { reason: 'something' },
@@ -1216,6 +1606,39 @@ describe('lib/glean', () => {
         sinon.assert.called(spy);
         sinon.assert.calledOnce(setEventReasonStub);
         sinon.assert.calledWith(setEventReasonStub, 'something');
+      });
+
+      it('submits a ping with the account_pref_avatar_view event name', async () => {
+        GleanMetrics.accountPref.avatarView();
+        const spy = sandbox.spy(accountPref.avatarView, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'account_pref_avatar_view');
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the account_pref_avatar_upload_success event name', async () => {
+        GleanMetrics.accountPref.avatarUploadSuccess();
+        const spy = sandbox.spy(accountPref.avatarUploadSuccess, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'account_pref_avatar_upload_success'
+        );
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the account_pref_signout_success event name', async () => {
+        GleanMetrics.accountPref.signoutSuccess();
+        const spy = sandbox.spy(accountPref.signoutSuccess, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'account_pref_signout_success'
+        );
+        sinon.assert.calledOnce(spy);
       });
 
       it('submits a ping with the account_pref_google_play_submit event name', async () => {
@@ -1345,6 +1768,22 @@ describe('lib/glean', () => {
         sinon.assert.calledOnce(setEventNameStub);
         sinon.assert.calledWith(setEventNameStub, 'account_pref_bento_vpn');
         sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the account_pref_two_step_auth_qr_view event name', async () => {
+        GleanMetrics.accountPref.twoStepAuthQrView({
+          event: { reason: 'quux' },
+        });
+        const spy = sandbox.spy(accountPref.twoStepAuthQrView, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'account_pref_two_step_auth_qr_view'
+        );
+        sinon.assert.calledOnce(spy);
+        sinon.assert.calledOnce(setEventReasonStub);
+        sinon.assert.calledWith(setEventReasonStub, 'quux');
       });
 
       it('submits a ping with the account_pref_two_step_auth_manual_code_view event name', async () => {
@@ -1638,6 +2077,17 @@ describe('lib/glean', () => {
       });
     });
 
+    describe('deleteSyncData', () => {
+      it('submits the error reason', async () => {
+        GleanMetrics.deleteSyncData.error({
+          event: { reason: 'sign_out_failed' },
+        });
+        await GleanMetrics.isDone();
+        sinon.assert.calledWith(setEventNameStub, 'delete_sync_data_error');
+        sinon.assert.calledWith(setEventReasonStub, 'sign_out_failed');
+      });
+    });
+
     describe('deleteAccount', () => {
       it('submits a ping with the delete_account_settings_submit event name', async () => {
         GleanMetrics.deleteAccount.settingsSubmit();
@@ -1698,6 +2148,167 @@ describe('lib/glean', () => {
         sinon.assert.calledWith(
           setEventNameStub,
           'delete_account_password_submit'
+        );
+        sinon.assert.calledOnce(spy);
+      });
+    });
+
+    describe('recoveryKey', () => {
+      it('records the error event with its flow and reason', async () => {
+        const spy = sandbox.spy(recoveryKey.error, 'record');
+        GleanMetrics.recoveryKey.error({
+          event: { flow: 'settings', reason: 'incorrect_password' },
+        });
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnceWithExactly(spy, {
+          flow: 'settings',
+          reason: 'incorrect_password',
+        });
+      });
+    });
+
+    // The join key across the two devices. The digest is pinned to a literal
+    // rather than a shape, because the whole point is that both devices derive
+    // the same value from the same channel id.
+    describe('pairing channel hash', () => {
+      afterEach(() => {
+        resetPairingChannelParamsForTest();
+        window.history.replaceState(null, '', '/');
+      });
+
+      it('sets a hash when a channel id is present', async () => {
+        window.history.replaceState(null, '', '/pair?channel_id=chan-abc');
+        capturePairingChannelParams();
+
+        GleanMetrics.initialize(
+          { ...mockConfig, enabled: true },
+          mockMetricsContext
+        );
+        GleanMetrics.registration.view();
+        await GleanMetrics.isDone();
+
+        sinon.assert.calledWith(
+          setPairingChannelHashStub,
+          'f5448b29ac04cb6cdd6f41ebd66bbbea79a6fd1150eb13e7c28d7f25eff8bb01'
+        );
+      });
+
+      it('sets an empty string outside a pairing flow', async () => {
+        capturePairingChannelParams();
+
+        GleanMetrics.initialize(
+          { ...mockConfig, enabled: true },
+          mockMetricsContext
+        );
+        GleanMetrics.registration.view();
+        await GleanMetrics.isDone();
+
+        sinon.assert.calledWith(setPairingChannelHashStub, '');
+      });
+    });
+
+    // Both pairing interrupted screens share a route with their other state, so
+    // `reason` is the only thing distinguishing them. The dispatcher arm is what
+    // decides whether it reaches Glean, which is why it is pinned per reason.
+    describe('pair2', () => {
+      it('submits a ping with the dtm_desktop_timeout_view event name and a timeout reason', async () => {
+        GleanMetrics.dtmDesktop.timeoutView({ event: { reason: 'timeout' } });
+        const spy = sandbox.spy(dtmDesktop.timeoutView, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'dtm_desktop_timeout_view');
+        sinon.assert.calledWith(setEventReasonStub, 'timeout');
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the dtm_desktop_timeout_view event name and a canceled reason', async () => {
+        GleanMetrics.dtmDesktop.timeoutView({ event: { reason: 'canceled' } });
+        await GleanMetrics.isDone();
+        sinon.assert.calledWith(setEventNameStub, 'dtm_desktop_timeout_view');
+        sinon.assert.calledWith(setEventReasonStub, 'canceled');
+      });
+
+      it('submits a ping with the dtm_mobile_timeout_view event name and a timeout reason', async () => {
+        GleanMetrics.dtmMobile.timeoutView({ event: { reason: 'timeout' } });
+        const spy = sandbox.spy(dtmMobile.timeoutView, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(setEventNameStub, 'dtm_mobile_timeout_view');
+        sinon.assert.calledWith(setEventReasonStub, 'timeout');
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the dtm_mobile_timeout_view event name and a canceled reason', async () => {
+        GleanMetrics.dtmMobile.timeoutView({ event: { reason: 'canceled' } });
+        await GleanMetrics.isDone();
+        sinon.assert.calledWith(setEventNameStub, 'dtm_mobile_timeout_view');
+        sinon.assert.calledWith(setEventReasonStub, 'canceled');
+      });
+
+      it('submits dtm_mobile_connect_hint_view with the reason and version', async () => {
+        const spy = sandbox.spy(dtmMobile.connectHintView, 'record');
+        GleanMetrics.dtmMobile.connectHintView({
+          event: { reason: 'firefox_version_too_low', firefox_version: '147' },
+        });
+        await GleanMetrics.isDone();
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'dtm_mobile_connect_hint_view'
+        );
+        sinon.assert.calledOnceWithExactly(spy, {
+          reason: 'firefox_version_too_low',
+          firefox_version: '147',
+        });
+      });
+
+      it('submits a ping with the dtm_mobile_deeplink_attempt event name and a platform reason', async () => {
+        GleanMetrics.dtmMobile.deeplinkAttempt({ event: { reason: 'ios' } });
+        const spy = sandbox.spy(dtmMobile.deeplinkAttempt, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'dtm_mobile_deeplink_attempt'
+        );
+        sinon.assert.calledWith(setEventReasonStub, 'ios');
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the dtm_mobile_deeplink_store_redirect event name and a reason', async () => {
+        GleanMetrics.dtmMobile.deeplinkStoreRedirect({
+          event: { reason: 'focus_grace' },
+        });
+        const spy = sandbox.spy(dtmMobile.deeplinkStoreRedirect, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'dtm_mobile_deeplink_store_redirect'
+        );
+        sinon.assert.calledWith(setEventReasonStub, 'focus_grace');
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the dtm_mobile_deeplink_firefox_detected event name', async () => {
+        GleanMetrics.dtmMobile.deeplinkFirefoxDetected();
+        const spy = sandbox.spy(dtmMobile.deeplinkFirefoxDetected, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'dtm_mobile_deeplink_firefox_detected'
+        );
+        sinon.assert.calledOnce(spy);
+      });
+
+      it('submits a ping with the dtm_mobile_deeplink_webview_fallback event name', async () => {
+        GleanMetrics.dtmMobile.deeplinkWebviewFallback();
+        const spy = sandbox.spy(dtmMobile.deeplinkWebviewFallback, 'record');
+        await GleanMetrics.isDone();
+        sinon.assert.calledOnce(setEventNameStub);
+        sinon.assert.calledWith(
+          setEventNameStub,
+          'dtm_mobile_deeplink_webview_fallback'
         );
         sinon.assert.calledOnce(spy);
       });

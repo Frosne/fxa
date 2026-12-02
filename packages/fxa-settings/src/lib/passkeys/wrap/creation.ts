@@ -7,6 +7,7 @@ import { ERRNO } from '@fxa/accounts/errors';
 import type AuthClient from 'fxa-auth-client/browser';
 import type { PasskeyWrapEnvelope } from 'fxa-auth-client/browser';
 import { getCredential } from '../webauthn';
+import { stripPrfResults } from '../prf-fallback';
 import {
   categorizeWebAuthnError,
   WebAuthnErrorCategory,
@@ -18,6 +19,7 @@ import {
 } from '../../auth-errors/auth-errors';
 import { uidFromMfaToken } from '../../mfa-guard-utils';
 import { createWrapEnvelope, openWrapEnvelope } from '../../passkey-crypto';
+import { isZeroed } from '../../passkey-crypto/assert';
 import { PRF_OUT_BYTES } from '../../passkey-crypto/constants';
 
 export type PasskeyWrapClientFailure =
@@ -214,20 +216,19 @@ async function store(
   return { ok: true, created };
 }
 
-/** Mints an `mfa:passkey` token pinned to the passkey the wrap is for. */
+/** Mints an `mfa:passkey:wraps` token pinned to the passkey the wrap is for. */
 async function stepUp(
   authClient: WrapAuthClient,
   sessionToken: hexstring,
   credentialId: string
 ): Promise<string> {
   const options = await authClient.beginPasskeyVerification(sessionToken, {
-    scope: 'passkey',
     credentialId,
   });
   const response = await getCredential(options);
   const { mfaToken } = await authClient.completePasskeyVerification(
     sessionToken,
-    response,
+    stripPrfResults(response),
     options.challenge
   );
   return mfaToken;
@@ -236,10 +237,6 @@ async function stepUp(
 /** A network TypeError or other non-auth throw has no errno to word. */
 function toAuthUiError(err: unknown): AuthUiError {
   return isAuthUiError(err) ? err : AuthUiErrors.UNEXPECTED_ERROR;
-}
-
-function isZeroed(bytes: Uint8Array): boolean {
-  return bytes.every((byte) => byte === 0);
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {

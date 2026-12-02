@@ -7,14 +7,19 @@ import { Model } from 'objection';
 import yargs from 'yargs';
 
 import Config from '../config';
-import { Account, Email, EmailBounce } from 'fxa-shared/db/models/auth';
+import { connectionOptions } from '@fxa/shared/db/mysql/legacy';
+import {
+  Account,
+  Email,
+  EmailBounce,
+} from '@fxa/shared/db/mysql/legacy/models/auth';
 import {
   AccountIsh,
   BounceIsh,
   randomAccount,
   randomEmail,
   randomEmailBounce,
-} from 'fxa-shared/test/db/models/auth/helpers';
+} from '@fxa/shared/db/mysql/legacy/testing/models/auth/helpers';
 
 const config = Config.getProperties();
 
@@ -27,7 +32,10 @@ const argv = yargs
   .parseSync();
 
 async function addBounceToDB() {
-  const instance = knex({ client: 'mysql', connection: config.database.fxa });
+  const instance = knex({
+    client: 'mysql2',
+    connection: connectionOptions(config.database.fxa),
+  });
   Model.knex(instance);
   const count = argv.count;
 

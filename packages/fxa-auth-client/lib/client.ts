@@ -12,6 +12,7 @@ import * as Sentry from '@sentry/browser';
 import { MetricsContext } from '@fxa/shared/metrics/glean';
 
 enum ERRORS {
+  INCORRECT_PASSWORD = 103,
   THROTTLED = 114,
   INCORRECT_EMAIL_CASE = 120,
   REQUEST_BLOCKED = 125,
@@ -59,6 +60,7 @@ export interface SecurityEvent {
 export interface AttachedClient {
   clientId: string;
   isCurrentSession: boolean;
+  isSyncCapable: boolean;
   userAgent: string;
   deviceType: string | null;
   deviceId: string | null;
@@ -74,7 +76,7 @@ export interface AttachedClient {
     stateCode?: string | null;
   };
   os: string | null;
-  sessionTokenId: string | null;
+  sessionTokenHandle: string | null;
   refreshTokenId: string | null;
   scope: string[] | null;
 }
@@ -87,7 +89,6 @@ export type SignUpOptions = {
   keys?: boolean;
   service?: string;
   redirectTo?: string;
-  preVerified?: BoolString;
   resume?: string;
   lang?: string;
   style?: string;
@@ -276,11 +277,8 @@ export type PasskeyAuthenticationResult = {
   sessionToken: hexstring;
   verified: boolean;
   hasPassword: boolean;
-  /**
-   * Scoped MFA token, present only when `beginPasskeyAuthentication` asked for
-   * a scope.
-   */
-  mfaToken?: string;
+  /** `mfa:passkey:wraps` token bound to this session and the credential that signed. */
+  mfaToken: string;
 };
 
 /**
@@ -381,6 +379,17 @@ function cleanStringify(value: any) {
   return JSON.stringify(value, (_, v) => (v == null ? undefined : v));
 }
 
+const WAF_BLOCKED_ERROR = 'WAF blocked';
+
+/**
+ * True when the error came from a Fastly WAF block rather than the auth server.
+ * WAF blocks reuse errnos 125/114, but the auth server's unblock flow can't
+ * clear them.
+ */
+export function isWafBlockedError(error: unknown): boolean {
+  return (error as AuthServerError | undefined)?.error === WAF_BLOCKED_ERROR;
+}
+
 export class AuthClientError extends Error {
   code: number;
   errno: number;
@@ -471,7 +480,8 @@ export default class AuthClient {
     method: string,
     path: string,
     payload: object | null,
-    extraHeaders: Headers | undefined
+    extraHeaders: Headers | undefined,
+    timeout = this.timeout
   ) {
     if (extraHeaders === undefined) {
       if (this.requireHeaders) {
@@ -505,6 +515,9 @@ export default class AuthClient {
       '/account/passwordless/send_code',
       '/account/passwordless/confirm_code',
       '/account/passwordless/resend_code',
+      '/account/credentials/status',
+      '/passkey/authentication/start',
+      '/passkey/authentication/finish',
     ].includes(pathname);
 
     if (includeCredentials && new URL(this.uri).protocol === 'https:') {
@@ -526,7 +539,7 @@ export default class AuthClient {
       const response = await fetchOrTimeout(
         this.url(path),
         requestOptions,
-        this.timeout
+        timeout
       );
       const responseText = await response.text();
       let result: any;
@@ -558,7 +571,7 @@ export default class AuthClient {
           },
         });
         throw new AuthClientError(
-          'WAF blocked',
+          WAF_BLOCKED_ERROR,
           'Request blocked by WAF',
           errno,
           response.status
@@ -673,7 +686,8 @@ export default class AuthClient {
     path: string,
     jwt: string,
     payload: any,
-    headers?: Headers
+    headers?: Headers,
+    timeout?: number
   ) {
     const authorization = 'Bearer ' + jwt;
     if (!headers) {
@@ -681,7 +695,7 @@ export default class AuthClient {
     } else {
       headers.set('authorization', authorization);
     }
-    return this.request('POST', path, payload, headers);
+    return this.request('POST', path, payload, headers, timeout);
   }
 
   private async jwtDelete(
@@ -969,6 +983,15 @@ export default class AuthClient {
 
       return accountData;
     } catch (error: any) {
+      // A v2 authPW is salted with clientSalt, not the email, so a retry with the
+      // signup email would send the same authPW: 120 here is a wrong password.
+      if (credentials.v2 && error?.errno === ERRORS.INCORRECT_EMAIL_CASE) {
+        throw {
+          ...error,
+          errno: ERRORS.INCORRECT_PASSWORD,
+          message: 'Incorrect password',
+        };
+      }
       if (
         error &&
         error.email &&
@@ -1279,6 +1302,7 @@ export default class AuthClient {
       // This option won't work in gql
       keys?: boolean;
       sessionToken?: boolean;
+      includeRecoveryKeyPrompt?: boolean;
     } = {},
     headers?: Headers
   ) {
@@ -1293,65 +1317,6 @@ export default class AuthClient {
       pathWithKeys('/account/reset', options.keys),
       accountResetToken,
       tokenType.accountResetToken,
-      payload,
-      headers
-    );
-  }
-
-  async finishSetup(
-    token: string,
-    emailInput: EmailInput,
-    newPassword: string,
-    headers?: Headers
-  ): Promise<{
-    uid: hexstring;
-    sessionToken: hexstring;
-    verified: boolean;
-  }> {
-    const email = normalizeEmails(emailInput);
-    const credentials = await this.getCredentialSet(
-      {
-        email,
-        password: newPassword,
-      },
-      headers
-    );
-    const v2Payload = await this.getPayloadV2(credentials);
-    return this.finishSetupWithAuthPW(
-      token,
-      credentials.v1.authPW,
-      v2Payload,
-      headers
-    );
-  }
-
-  /**
-   * This function is intended for a service that will proxy the finish setup
-   * (setting a password of a stub account) request.  When setting a password
-   * from a client with access to the plaintext password, use `finishSetup`
-   * above.
-   */
-  async finishSetupWithAuthPW(
-    token: string,
-    authPW: string,
-    v2Payload:
-      | {
-          wrapKb: string;
-          authPWVersion2: string;
-          wrapKbVersion2: string;
-          clientSalt: string;
-        }
-      | {},
-    headers?: Headers
-  ) {
-    const payload = {
-      token,
-      authPW,
-      ...v2Payload,
-    };
-    return await this.request(
-      'POST',
-      '/account/finish_setup',
       payload,
       headers
     );
@@ -1485,6 +1450,8 @@ export default class AuthClient {
     const payload = {
       email: email.primary,
       authPW: credentials.authPW,
+      // Marks the signup-salt attempt so a wrong password returns 103, not 120.
+      ...(options.skipCaseError && { originalLoginEmail: email.primary }),
     };
     try {
       return await this.sessionPost(
@@ -1648,7 +1615,7 @@ export default class AuthClient {
   async sessionDestroy(
     sessionToken: hexstring,
     options: {
-      customSessionToken?: string;
+      customSessionTokenHandle?: string;
     } = {},
     headers?: Headers
   ) {
@@ -2100,11 +2067,15 @@ export default class AuthClient {
           oldPassword
         );
 
+        // With originalLoginEmail set, the server answers a wrong password on the
+        // signup-salt attempt with INCORRECT_PASSWORD, not INCORRECT_EMAIL_CASE.
         const reauth = await this.sessionReauthWithAuthPW(
           sessionToken,
           email,
           oldCredentials.authPW,
-          { keys: true },
+          i > 0
+            ? { keys: true, originalLoginEmail: email.primary }
+            : { keys: true },
           headers
         );
 
@@ -2324,31 +2295,8 @@ export default class AuthClient {
     );
   }
 
-  async mfaTestGet(
-    jwt: string,
-    headers?: Headers
-  ): Promise<{ status: string }> {
-    return this.jwtGet('/mfa/test', jwt, headers);
-  }
-
-  async mfaTestPost(
-    jwt: string,
-    payload: { message: string },
-    headers?: Headers
-  ) {
-    return this.jwtPost('/mfa/test', jwt, payload, headers);
-  }
-
-  async mfaTestPost2(jwt: string, headers?: Headers) {
-    return this.jwtPost('/mfa/test2', jwt, {}, headers);
-  }
-
   async deviceList(sessionToken: hexstring, headers?: Headers) {
     return this.sessionGet('/account/devices', sessionToken, headers);
-  }
-
-  async sessions(sessionToken: hexstring, headers?: Headers) {
-    return this.sessionGet('/account/sessions', sessionToken, headers);
   }
 
   async securityEvents(
@@ -2385,7 +2333,7 @@ export default class AuthClient {
         clientId: clientInfo.clientId,
         deviceId: clientInfo.deviceId,
         refreshTokenId: clientInfo.refreshTokenId,
-        sessionTokenId: clientInfo.sessionTokenId,
+        sessionTokenHandle: clientInfo.sessionTokenHandle,
       },
       headers
     );
@@ -2572,37 +2520,6 @@ export default class AuthClient {
   }
 
   /**
-   * @deprecated Use createTotpTokenWithJwt instead
-   *
-   * Create a TOTP secret for the account (session-token variant).
-   *
-   * Requires a verified session token. Returns the QR code URL and shared
-   * secret used to enroll an authenticator app, and optionally a set of
-   * recovery codes.
-   *
-   * Note: Maintained for legacy/inline setup flows. For new integrations,
-   * prefer the MFA JWT variant.
-   *
-   * @param sessionToken - Verified session token for the signed-in user
-   * @param options - Optional request options
-   * @param options.metricsContext - Optional metrics context for telemetry
-   * @param headers - Optional additional request headers
-   * @returns Promise resolving to `{ qrCodeUrl, secret }`
-   */
-  async createTotpToken(
-    sessionToken: hexstring,
-    options: {
-      metricsContext?: MetricsContext;
-    },
-    headers?: Headers
-  ): Promise<{
-    qrCodeUrl: string;
-    secret: string;
-  }> {
-    return this.sessionPost('/totp/create', sessionToken, options, headers);
-  }
-
-  /**
    * Create a new TOTP secret (JWT variant).
    *
    * Requires an MFA JWT with scope `mfa:2fa`. Returns the QR code URL,
@@ -2628,38 +2545,6 @@ export default class AuthClient {
   }
 
   /**
-   * @deprecated Use verifyTotpSetupCodeWithJwt instead
-   * Verify the authenticator code for the in-progress TOTP setup.
-   *
-   * Validates a 6-digit code generated by the app using the secret returned by
-   * `createTotpToken`. This does not finalize setup; call `completeTotpSetup`
-   * to activate TOTP.
-   *
-   * Note: Maintained for legacy/inline setup flows. For new integrations,
-   * prefer the MFA JWT variant.
-   *
-   * @param sessionToken - Verified session token for the signed-in user
-   * @param code - 6-digit code from the authenticator app
-   * @param options - Optional request options
-   * @param options.metricsContext - Optional metrics context for telemetry
-   * @param headers - Optional additional request headers
-   * @returns Promise resolving to `{ success: boolean }`
-   */
-  async verifyTotpSetupCode(
-    sessionToken: hexstring,
-    code: string,
-    options: { metricsContext?: MetricsContext } = {},
-    headers?: Headers
-  ): Promise<{ success: boolean }> {
-    return this.sessionPost(
-      '/totp/setup/verify',
-      sessionToken,
-      { code, ...options },
-      headers
-    );
-  }
-
-  /**
    * Verify a TOTP setup code against the in-progress secret (JWT variant).
    *
    * Requires an MFA JWT with scope `mfa:2fa`. On success, marks the setup
@@ -2682,35 +2567,6 @@ export default class AuthClient {
       '/mfa/totp/setup/verify',
       jwt,
       { code, ...options },
-      headers
-    );
-  }
-
-  /**
-   * @deprecated Use completeTotpSetupWithJwt instead
-   * Finalize TOTP setup for the account.
-   *
-   * Marks the verified in-progress secret as the active second factor.
-   *
-   * Note: Maintained for legacy/inline setup flows. For new integrations,
-   * prefer the MFA JWT variant.
-   *
-   * @param sessionToken - Verified session token for the signed-in user
-   * @param options - Optional request options
-   * @param options.service - Optional service name
-   * @param options.metricsContext - Optional metrics context for telemetry
-   * @param headers - Optional additional request headers
-   * @returns Promise resolving to `{ success: boolean }`
-   */
-  async completeTotpSetup(
-    sessionToken: hexstring,
-    options: { service?: string; metricsContext?: MetricsContext } = {},
-    headers?: Headers
-  ): Promise<{ success: boolean }> {
-    return this.sessionPost(
-      '/totp/setup/complete',
-      sessionToken,
-      { ...options },
       headers
     );
   }
@@ -3766,7 +3622,7 @@ export default class AuthClient {
    * Stores the wrap envelope that lets one passkey unlock `kB`. An identical
    * repeat reports `created: false` rather than failing.
    *
-   * @param jwt MFA JWT with scope `mfa:passkey`, minted for this credential
+   * @param jwt MFA JWT with scope `mfa:passkey:wraps`, minted for this credential
    * @param credentialId The base64url-encoded credential ID to store against
    * @param envelope The envelope bytes from `passkey-crypto`
    * @param headers Optional additional headers
@@ -3786,13 +3642,30 @@ export default class AuthClient {
   }
 
   /**
+   * Deletes all of the account's Sync data. `deleted` is false when there was
+   * nothing to delete.
+   *
+   * @param jwt - `mfa:sync_data` token for this session. The session must also
+   *   have re-entered its password via `sessionReauth`, or the server answers
+   *   with errno 237 (password reauth required).
+   */
+  async destroySyncData(
+    jwt: string,
+    headers?: Headers
+  ): Promise<{ deleted: boolean }> {
+    // Outlives the server's 62s wait on the Sync storage service, so its
+    // answer arrives instead of a client-side abort.
+    return this.jwtPost('/account/sync_data/destroy', jwt, {}, headers, 64000);
+  }
+
+  /**
    * Fetches the wrap envelope for one passkey, so the client can unseal `kB`
    * without a password.
    *
    * 404 covers three conditions, so callers branch on errno: 224 no such
    * passkey, 234 no wrap stored, 236 the wrap predates the current `kB`.
    *
-   * @param jwt MFA JWT with scope `mfa:passkey`
+   * @param jwt MFA JWT with scope `mfa:passkey:wraps`
    * @param credentialId The base64url-encoded credential ID to fetch
    * @param headers Optional additional headers
    */
@@ -3816,7 +3689,7 @@ export default class AuthClient {
    * Idempotent: a passkey with no wrap reports `deleted: false` rather than
    * failing. Throws errno 224 when the account has no such passkey.
    *
-   * @param jwt MFA JWT with scope `mfa:passkey`; no credential binding needed
+   * @param jwt MFA JWT with scope `mfa:passkey:wraps`; no credential binding needed
    * @param credentialId The base64url-encoded credential ID to clear
    * @param headers Optional additional headers
    */
@@ -3842,19 +3715,16 @@ export default class AuthClient {
    *
    * @param options.keysRequired Hints that this is a keys-required (Sync)
    *   sign-in, so the server may request PRF under the keys-required scope.
-   * @param options.scope Bare action name (e.g. `passkey`) this sign-in should
-   *   also authorize; makes `/finish` return an `mfaToken`.
    * @param headers Optional additional headers
    */
   async beginPasskeyAuthentication(
-    options: { keysRequired?: boolean; scope?: string } = {},
+    options: { keysRequired?: boolean } = {},
     headers?: Headers
   ): Promise<PublicKeyCredentialRequestOptionsJSON> {
     const payload = {
       ...(options.keysRequired === undefined
         ? {}
         : { keysRequired: options.keysRequired }),
-      ...(options.scope === undefined ? {} : { scope: options.scope }),
     };
     return this.request(
       'POST',
@@ -3924,30 +3794,25 @@ export default class AuthClient {
   /**
    * Starts a passkey MFA step-up for a session that is already signed in.
    *
-   * Use this to obtain a fresh scoped token without a new sign-in — for
-   * example when the token minted at sign-in has expired.
+   * Use this to obtain a fresh `mfa:passkey:wraps` token without a new
+   * sign-in — for example when the token minted at sign-in has expired.
    *
    * @param sessionToken A verified session token
-   * @param options.scope Bare action name (e.g. `passkey`) the token minted at
-   *   `/finish` will authorize
    * @param options.credentialId Pins the ceremony to one of the account's
    *   passkeys. Omit to let any of them answer.
    * @param headers Optional additional headers
    */
   async beginPasskeyVerification(
     sessionToken: hexstring,
-    options: { scope: string; credentialId?: string },
+    options: { credentialId?: string } = {},
     headers?: Headers
   ): Promise<PublicKeyCredentialRequestOptionsJSON> {
     return this.sessionPost(
       '/passkey/verification/start',
       sessionToken,
-      {
-        scope: options.scope,
-        ...(options.credentialId === undefined
-          ? {}
-          : { credentialId: options.credentialId }),
-      },
+      options.credentialId === undefined
+        ? {}
+        : { credentialId: options.credentialId },
       headers
     );
   }

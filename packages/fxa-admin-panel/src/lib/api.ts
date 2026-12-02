@@ -13,6 +13,7 @@ import type {
   RotateSecretDto,
   AccountDeleteResponse,
   AccountDeleteTaskStatus,
+  AccountDisableResponse,
   AccountResetResponse,
   EmailBlocklistEntry,
   WafBypassTokenDto,
@@ -59,10 +60,7 @@ function buildQs(params: Record<string, string | undefined>): string {
 export const adminApi = {
   // ---- Account ----
 
-  getAccountByEmail(
-    email: string,
-    autoCompleted = false
-  ): Promise<Account | null> {
+  getAccountByEmail(email: string, autoCompleted = false): Promise<Account[]> {
     return apiFetch(
       `/api/account/by-email?email=${encodeURIComponent(email)}&autoCompleted=${autoCompleted}`
     );
@@ -201,6 +199,13 @@ export const adminApi = {
     });
   },
 
+  disableAccounts(locators: string[]): Promise<AccountDisableResponse[]> {
+    return apiFetch('/api/account/bulk-disable', {
+      method: 'POST',
+      body: JSON.stringify({ locators }),
+    });
+  },
+
   // ---- Email bounce ----
 
   clearEmailBounce(email: string): Promise<boolean> {
@@ -291,6 +296,15 @@ export const adminApi = {
     });
   },
 
+  disableEmailBlocklistMatches(
+    regexes: string[]
+  ): Promise<{ disabled: number }> {
+    return apiFetch('/api/email-blocklist/disable-matching', {
+      method: 'POST',
+      body: JSON.stringify({ regexes }),
+    });
+  },
+
   removeEmailBlocklistEntry(regex: string): Promise<{ removed: boolean }> {
     return apiFetch('/api/email-blocklist', {
       method: 'DELETE',
@@ -335,6 +349,15 @@ export const adminApi = {
 
   addDomainBlocklistEntries(domains: string[]): Promise<{ ok: boolean }> {
     return apiFetch('/api/domain-blocklist/add', {
+      method: 'POST',
+      body: JSON.stringify({ domains }),
+    });
+  },
+
+  disableDomainBlocklistMatches(
+    domains: string[]
+  ): Promise<{ disabled: number }> {
+    return apiFetch('/api/domain-blocklist/disable-matching', {
       method: 'POST',
       body: JSON.stringify({ domains }),
     });

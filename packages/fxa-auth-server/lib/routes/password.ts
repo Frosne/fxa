@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import { emailsMatch } from 'fxa-shared/email/helpers';
+import { emailsMatch } from '@fxa/shared/email';
 import { StatsD } from 'hot-shots';
 import { Redis } from 'ioredis';
 import * as isA from 'joi';
@@ -1175,8 +1175,14 @@ module.exports = function (
               .regex(HEX_STRING)
               .required()
               .description(DESCRIPTION.codeRecovery),
-            accountResetWithRecoveryKey: isA.boolean().optional(),
-            includeRecoveryKeyPrompt: isA.boolean().optional(),
+            accountResetWithRecoveryKey: isA
+              .boolean()
+              .optional()
+              .description(DESCRIPTION.ignoredResetEmailFlag),
+            includeRecoveryKeyPrompt: isA
+              .boolean()
+              .optional()
+              .description(DESCRIPTION.ignoredResetEmailFlag),
           }),
         },
         response: {
@@ -1188,15 +1194,7 @@ module.exports = function (
       handler: async function (request: AuthRequest) {
         log.begin('Password.forgotVerify', request);
         const passwordForgotToken = request.auth.credentials as any;
-        const { code, accountResetWithRecoveryKey, includeRecoveryKeyPrompt } =
-          request.payload as {
-            code: string;
-            accountResetWithRecoveryKey?: boolean;
-            includeRecoveryKeyPrompt?: boolean;
-          };
-
-        const { deviceId, flowId, flowBeginTime } =
-          await request.app.metricsContext;
+        const { code } = request.payload as { code: string };
 
         await Promise.all([
           request.emitMetricsEvent('password.forgot.verify_code.start'),
@@ -1222,58 +1220,10 @@ module.exports = function (
           });
         }
 
-        const [, emails, account] = await Promise.all([
-          request.propagateMetricsContext(
-            passwordForgotToken,
-            accountResetToken
-          ),
-          db.accountEmails(passwordForgotToken.uid),
-          db.account(passwordForgotToken.uid),
-        ]);
-
-        const {
-          browser: uaBrowser,
-          browserVersion: uaBrowserVersion,
-          os: uaOS,
-          osVersion: uaOSVersion,
-          deviceType: uaDeviceType,
-        } = request.app.ua;
-
-        const emailOptions = {
-          code,
-          acceptLanguage: request.app.acceptLanguage,
-          deviceId,
-          flowId,
-          flowBeginTime,
-          uaBrowser,
-          uaBrowserVersion,
-          uaOS,
-          uaOSVersion,
-          uaDeviceType,
-          uid: passwordForgotToken.uid,
-        };
-
-        // To prevent multiple password change emails being sent to a user,
-        // we check for a flag to see if this is a reset using an account recovery key.
-        // If it is, then the notification email will be sent in `/account/reset`
-        if (!accountResetWithRecoveryKey) {
-          if (includeRecoveryKeyPrompt) {
-            await mailer.sendPasswordResetWithRecoveryKeyPromptEmail(
-              emails,
-              passwordForgotToken,
-              emailOptions
-            );
-          } else {
-            await fxaMailer.sendPasswordResetEmail({
-              ...FxaMailerFormat.account(account),
-              ...(await FxaMailerFormat.metricsContext(request)),
-              ...FxaMailerFormat.localTime(request),
-              ...FxaMailerFormat.location(request),
-              ...FxaMailerFormat.device(request),
-              ...FxaMailerFormat.sync(false),
-            });
-          }
-        }
+        await request.propagateMetricsContext(
+          passwordForgotToken,
+          accountResetToken
+        );
 
         await request.emitMetricsEvent('password.forgot.verify_code.completed');
 

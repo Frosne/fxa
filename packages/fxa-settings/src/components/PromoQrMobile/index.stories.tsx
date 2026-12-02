@@ -7,7 +7,7 @@ import { MemoryRouter } from 'react-router';
 import { withLocalization } from 'fxa-react/lib/storybooks';
 import { IntegrationType } from '../../models/integrations';
 import { PromoQrMobile } from '.';
-import AppLayout from '../AppLayout';
+import AppLayout from '../AppLayout/storybook';
 import { NimbusContext } from '../../models/contexts/NimbusContext';
 
 export default {
@@ -39,6 +39,13 @@ const withBranch = (branch: string, children: React.ReactNode) => (
 const story = (branch: string) => () => (
   <MemoryRouter initialEntries={['/']}>
     {withBranch(branch, <PromoQrMobile integration={webIntegration} />)}
+  </MemoryRouter>
+);
+
+// Outside the experiment, or when Nimbus fails to load.
+export const NoExperiment = () => (
+  <MemoryRouter initialEntries={['/']}>
+    <PromoQrMobile integration={webIntegration} />
   </MemoryRouter>
 );
 

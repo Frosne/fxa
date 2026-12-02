@@ -119,6 +119,7 @@ export function createMockSigninWebIntegration({
     isFirefoxMobileClient: () => false,
     isFirefoxDesktopClient: () => false,
     getLegalTerms: () => undefined,
+    isUntrusted: () => false,
   };
 }
 
@@ -159,6 +160,7 @@ export function createMockSigninOAuthNativeSyncIntegration({
     isFirefoxMobileClient: () => isMobile,
     isFirefoxDesktopClient: () => isSync && !isMobile,
     getLegalTerms: () => undefined,
+    isUntrusted: () => false,
   };
 }
 
@@ -201,6 +203,7 @@ export function createMockSigninOAuthIntegration({
     isFirefoxMobileClient: () => false,
     isFirefoxDesktopClient: () => false,
     getLegalTerms: () => undefined,
+    isUntrusted: () => false,
   };
 }
 
@@ -251,6 +254,7 @@ export function createMockSigninOAuthNativeIntegration({
     isFirefoxMobileClient: () => isMobile,
     isFirefoxDesktopClient: () => !isMobile,
     getLegalTerms: () => undefined,
+    isUntrusted: () => false,
   };
 }
 
@@ -366,8 +370,12 @@ export const mockSendUnblockEmailHandler: SendUnblockEmailHandler = () =>
  */
 export type SubjectProps = Partial<SigninProps> & {
   sessionToken?: hexstring;
+  /** Router state the page is entered with, e.g. `origin` from set_password. */
+  locationState?: Record<string, unknown>;
   cachedSigninHandler?: CachedSigninHandler;
   supportsKeysOptionalLogin?: boolean;
+  /** Read by SigninDecider's mobile authorization gate, not by the views. */
+  isSignedIntoFirefox?: boolean;
   passwordlessSupported?: boolean;
   skipPasswordlessRedirect?: boolean;
   /**
@@ -395,8 +403,10 @@ export const Subject = ({
   sendUnblockEmailHandler = mockSendUnblockEmailHandler,
   finishOAuthFlowHandler = mockFinishOAuthFlowHandler,
   isSignedIntoFirefox = false,
+  hasBrowserAccount = false,
   supportsKeysOptionalLogin = false,
   passkeyEnabled = false,
+  locationState,
   ...props // overrides
 }: SubjectProps = {}) => {
   const useFxAStatusResult = mockUseFxAStatus({ supportsKeysOptionalLogin });
@@ -409,7 +419,9 @@ export const Subject = ({
     };
   }
   return (
-    <MemoryRouter>
+    <MemoryRouter
+      initialEntries={[{ pathname: '/signin', state: locationState ?? null }]}
+    >
       <AppContext.Provider value={contextValue}>
         <SigninDecider
           {...{
@@ -427,6 +439,7 @@ export const Subject = ({
             avatarLoading,
             useFxAStatusResult,
             isSignedIntoFirefox,
+            hasBrowserAccount,
             ...props,
           }}
         />

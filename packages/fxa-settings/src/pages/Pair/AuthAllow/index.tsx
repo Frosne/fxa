@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useLocation } from 'react-router';
+import { Link } from 'react-router';
 import { RemoteMetadata } from '../../../lib/types';
 import { usePageViewEvent } from '../../../lib/metrics';
 import AppLayout from '../../../components/AppLayout';
@@ -15,12 +15,18 @@ import GleanMetrics from '../../../lib/glean';
 import { useGleanView } from '../../../lib/glean/useGleanView';
 import Banner from '../../../components/Banner';
 import { PairingAuthorityIntegration } from '../../../models/integrations/pairing-authority-integration';
-import { Integration, useAuthClient } from '../../../models';
+import {
+  Integration,
+  useAuthClient,
+  useConfig,
+  useFtlMsgResolver,
+} from '../../../models';
 import { firefox } from '../../../lib/channels/firefox';
+import type { UseFxAStatusResult } from '../../../lib/hooks';
 import { useNavigateWithQuery } from '../../../lib/hooks';
-import { getBasicAccountData } from '../../../lib/account-storage';
 import { getPairingErrorMessage } from '../../../lib/utilities';
-import AuthenticationMethods from '../../../constants/authentication-methods';
+import { pairingRequiresTotp } from '../../../lib/pairing/totp-gate';
+import { getPairingAccount } from '../../../lib/pairing/pairing-account';
 
 // pair/auth/allow is the authority approval page.
 // When the user clicks "Yes, approve device", it sends the PAIR_AUTHORIZE
@@ -33,6 +39,7 @@ export type AuthAllowProps = {
   email?: string;
   integration?: Integration;
   error?: string;
+  fxaStatusResult?: UseFxAStatusResult;
 };
 
 export const viewName = 'pair.auth.allow';
@@ -46,12 +53,18 @@ const AuthAllow = ({
   email: emailProp,
   integration,
   error: errorProp,
+  fxaStatusResult,
 }: AuthAllowProps) => {
+  const ftlMsgResolver = useFtlMsgResolver();
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'pair-auth-allow-page-title',
+    'Approve Firefox sign-in'
+  );
   usePageViewEvent(viewName, REACT_ENTRYPOINT);
   useGleanView(() => GleanMetrics.cadApproveDevice.view());
   const navigateWithQuery = useNavigateWithQuery();
   const authClient = useAuthClient();
-  const location = useLocation();
+  const config = useConfig();
   const [error, setError] = useState<string | undefined>(errorProp);
   const [totpChecked, setTotpChecked] = useState(false);
   const [suppDeviceInfo, setSuppDeviceInfo] = useState<
@@ -64,37 +77,29 @@ const AuthAllow = ({
   const channelId = getUrlParam('channel_id');
 
   // Check if account has TOTP enabled; redirect to /pair/auth/totp if so.
-  // Skip the check if we're returning from a successful TOTP verification.
-  const totpComplete = (location.state as Record<string, unknown>)
-    ?.totpComplete;
+  const fxaStatusState = fxaStatusResult?.fxaStatusState;
+  const signedInUser = fxaStatusResult?.fxaStatus?.signedInUser;
   useEffect(() => {
-    if (totpComplete || isTotpCheckStarted.current) {
-      setTotpChecked(true);
+    // The gate checks the Sync account, which only fxa_status names. A re-run
+    // while the check is in flight waits for its result.
+    if (fxaStatusState === 'pending' || isTotpCheckStarted.current) {
       return;
     }
     isTotpCheckStarted.current = true;
 
-    const sessionToken = getBasicAccountData()?.sessionToken;
-    if (!sessionToken) {
-      setTotpChecked(true);
-      return;
-    }
-
+    const { sessionToken, totpVerifiedAt } = getPairingAccount(signedInUser);
     (async () => {
-      try {
-        // Mirror Backbone: 'otp' is in AMR only when TOTP is verified AND enabled.
-        const { authenticationMethods } =
-          await authClient.accountProfile(sessionToken);
-        if (authenticationMethods?.includes(AuthenticationMethods.OTP)) {
-          navigateWithQuery('/pair/auth/totp');
-          return;
-        }
-      } catch {
-        // Non-blocking: fall through and render the approval page on profile errors.
+      const required = await pairingRequiresTotp(authClient, sessionToken, {
+        verifiedAt: totpVerifiedAt,
+        maxAgeMs: config.pairing.totpMaxAgeMinutes * 60 * 1000,
+      });
+      if (required) {
+        navigateWithQuery('/pair/auth/totp');
+        return;
       }
       setTotpChecked(true);
     })();
-  }, [authClient, navigateWithQuery, totpComplete]);
+  }, [authClient, config, navigateWithQuery, fxaStatusState, signedInUser]);
 
   // Validate client_id against pairing allowlist (matching Backbone behavior)
   useEffect(() => {
@@ -153,7 +158,7 @@ const AuthAllow = ({
   }
 
   return (
-    <AppLayout>
+    <AppLayout title={localizedPageTitle}>
       {/* Does not use CardHeader due to complication of passing vars */}
       <FtlMsg id="pair-auth-allow-heading-text">
         <h1 className="card-header">Did you just sign in to Firefox?</h1>

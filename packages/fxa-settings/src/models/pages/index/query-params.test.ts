@@ -20,6 +20,15 @@ describe('SigninQueryParams checks', function () {
     expect(validate('email=test+test@gmail.com').isValid).toBeFalsy();
     expect(validate('email=test%2Btest%40gmail.com').isValid).toBeTruthy(); // supports uri encoding
     expect(validate('email=test%2Btest-gmail.com').isValid).toBeFalsy(); // missing @
+    expect(validate('email=').isValid).toBeTruthy();
+  });
+
+  it('accepts an email with a dot before the @', () => {
+    expect(validate('email=first.last.%40gmail.com').isValid).toBe(true);
+  });
+
+  it('accepts a loginHint with a dot before the @', () => {
+    expect(validate('login_hint=first.last.%40gmail.com').isValid).toBe(true);
   });
 
   it('checks loginHint', () => {

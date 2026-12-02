@@ -26,13 +26,13 @@
     "convict": "^6.2.5",
     "convict-format-with-validator": "^6.2.0",
     "cookie-session": "^2.1.0",
-    "express": "^4.21.2",
+    "express": "^5.2.1",
     "ioredis": "^5.0.6",
     "morgan": "^1.11.0"
   },
   "devDependencies": {
     "@types/cookie-session": "^2",
-    "eslint": "^7.32.0",
+    "eslint": "^8.57.1",
     "pm2": "^7.0.0",
     "prettier": "^3.5.3"
   },

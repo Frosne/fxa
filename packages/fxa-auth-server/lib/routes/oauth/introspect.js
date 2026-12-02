@@ -7,6 +7,7 @@ const Joi = require('joi');
 const validators = require('../../oauth/validators');
 const { OauthError } = require('@fxa/accounts/errors');
 const { getTokenId } = require('../../oauth/token');
+const generateSub = require('../../oauth/jwt_sub');
 const OAUTH_SERVER_DOCS =
   require('../../../docs/swagger/oauth-server-api').default;
 const DESCRIPTION =
@@ -33,7 +34,8 @@ module.exports = ({ oauthDB, customs }) => ({
       schema: Joi.object().keys({
         // https://tools.ietf.org/html/rfc7662#section-2.2
         active: Joi.boolean().required().description(DESCRIPTION.active),
-        scope: validators.scope.optional().description(DESCRIPTION.scope),
+        // Response only: the 256-char request cap does not apply to stored scopes.
+        scope: Joi.string().allow('').optional().description(DESCRIPTION.scope),
         client_id: validators.clientId
           .optional()
           .description(DESCRIPTION.clientId),
@@ -57,7 +59,10 @@ module.exports = ({ oauthDB, customs }) => ({
         // RPs that already parse iat/exp as milliseconds.
         acr: Joi.string().optional().description(DESCRIPTION.acr),
         auth_time: Joi.number().optional().description(DESCRIPTION.authTime),
-        amr: Joi.array().items(Joi.string()).optional().description(DESCRIPTION.amr),
+        amr: Joi.array()
+          .items(Joi.string())
+          .optional()
+          .description(DESCRIPTION.amr),
       }),
     },
     handler: async function introspectEndpoint(req) {
@@ -103,13 +108,16 @@ module.exports = ({ oauthDB, customs }) => ({
         if (token.expiresAt) {
           response.active = +token.expiresAt > Date.now();
         }
+        if (!response.active) {
+          return { active: false };
+        }
 
         Object.assign(response, {
           scope: token.scope.toString(),
           client_id: token.clientId.toString('hex'),
           token_type: tokenType,
           iat: token.createdAt.getTime(),
-          sub: token.userId.toString('hex'),
+          sub: await generateSub(token.userId, token.clientId),
           jti: tokenId.toString('hex'),
         });
 

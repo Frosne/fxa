@@ -5,8 +5,8 @@
 import * as isA from 'joi';
 import { Container } from 'typedi';
 import { StatsD } from 'hot-shots';
-import { SecurityEvent } from 'fxa-shared/db/models/auth/security-event';
-import { Account, Email } from 'fxa-shared/db/models/auth';
+import { SecurityEvent } from '@fxa/shared/db/mysql/legacy/models/auth/security-event';
+import { Account, Email } from '@fxa/shared/db/mysql/legacy/models/auth';
 import { AuthRequest, SessionTokenAuthCredential } from '../types';
 import { recordSecurityEvent } from './utils/security-event';
 import { signMfaToken } from './utils/mfa-token';
@@ -302,62 +302,6 @@ export const mfaRoutes = (
       handler: function (request: AuthRequest) {
         log.begin('mfa.otp.verify', request);
         return otpHandler.verifyOtpCode(request);
-      },
-    },
-    {
-      method: 'GET',
-      path: '/mfa/test',
-      options: {
-        auth: {
-          strategy: 'mfa',
-          scope: ['mfa:test'],
-          payload: false,
-        },
-      },
-      handler: function (request: AuthRequest) {
-        log.begin('mfa.test', request);
-        return { status: 'success' };
-      },
-    },
-    {
-      method: 'POST',
-      path: '/mfa/test',
-      options: {
-        auth: {
-          strategy: 'mfa',
-          scope: ['mfa:test'],
-          payload: false,
-        },
-        validate: {
-          payload: isA.object({
-            message: isA.string(),
-          }),
-        },
-      },
-      handler: function (request: AuthRequest) {
-        log.begin('mfa.test', request);
-        const { message } = request.payload as unknown as { message: string };
-        const { uid } = request.auth.credentials;
-        return {
-          status: 'success',
-          uid,
-          echo: message,
-        };
-      },
-    },
-    {
-      method: 'POST',
-      path: '/mfa/test2',
-      options: {
-        auth: {
-          strategy: 'mfa',
-          scope: ['mfa:test2'],
-          payload: false,
-        },
-      },
-      handler: function (request: AuthRequest) {
-        log.begin('mfa.test2', request);
-        return { status: 'success' };
       },
     },
   ];

@@ -15,7 +15,7 @@
     }
 
     &-status {
-      @apply relative align-middle text-xs uppercase pointer-events-none;
+      @apply relative align-middle text-xs uppercase pointer-events-none nova:font-semibold;
       bottom: 1px; /* TODO: can't seem to add to Tailwind? */
     }
   }
@@ -24,15 +24,15 @@
     @apply text-start border-transparent;
 
     .slider {
-      @apply bg-blue-500;
+      @apply bg-blue-500 nova:bg-accent-primary;
 
       &:not(:disabled):hover {
-        @apply bg-blue-600;
+        @apply bg-blue-600 nova:bg-accent-primary-hover;
       }
 
       &:active,
       &:focus {
-        @apply bg-blue-700;
+        @apply bg-blue-700 nova:bg-accent-primary-active;
       }
 
       &::before {
@@ -50,7 +50,7 @@
 
       &-status {
         /* pr matches pseudo width + .5 rem to account for long l10n */
-        @apply text-grey-50 pr-6 pl-3;
+        @apply text-grey-50 nova:text-nav-selected pr-6 pl-3;
 
         [dir='rtl'] & {
           /* pl matches pseudo width + .5 rem to account for long l10n */
@@ -61,7 +61,7 @@
   }
 
   &[aria-checked='false'] {
-    @apply text-end border-grey-200 dark:border-grey-500;
+    @apply text-end border-grey-200 dark:border-grey-500 nova:border-interactive;
 
     .slider {
       @apply bg-grey-50 dark:bg-grey-600;
@@ -85,7 +85,7 @@
 
       &-status {
         /* pl matches pseudo width + .5 rem to account for long l10n */
-        @apply text-grey-500 pl-7 pr-2;
+        @apply text-grey-500 nova:text-deemphasized pl-7 pr-2;
 
         [dir='rtl'] & {
           /* pr matches pseudo width + .5 rem to account for long l10n */
@@ -107,8 +107,10 @@
   }
 }
 
+/* Nova keeps the 64x26 switch at every width, per Figma. :where() adds no
+ * specificity, so flag-off ordering is unchanged. */
 @screen tablet {
-  .switch {
+  .switch:where(:root:not([data-theme='nova']) *) {
     @apply min-w-12;
     height: calc(1rem + 2px); /* 2px increase accounts for the border */
 

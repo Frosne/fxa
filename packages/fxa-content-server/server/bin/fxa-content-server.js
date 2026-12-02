@@ -20,12 +20,9 @@ logger.info(`version set to: ${version.version}`);
 logger.info(`commit hash set to: ${version.commit}`);
 logger.info(`fxa-content-server-l10n commit hash set to: ${version.l10n}`);
 const config = require('../lib/configuration');
-const {
-  addAllReactRoutesConditionally,
-} = require('../lib/routes/react-app/add-routes');
+const { addReactRoutes } = require('../lib/routes/react-app');
 
 const bodyParser = require('body-parser');
-const consolidate = require('consolidate');
 const cookieParser = require('cookie-parser');
 const express = require('express');
 const fs = require('fs');
@@ -35,13 +32,14 @@ const path = require('path');
 const serveStatic = require('serve-static');
 
 const statsd = require('../lib/statsd');
-const { cors, routing } = require('fxa-shared/express').express();
+const { cors, routing } = require('@fxa/shared/express').express();
 const {
   createSettingsProxy,
   modifySettingsStatic,
-} = require('../lib/beta-settings');
+  serveSettingsPage,
+} = require('../lib/settings');
 
-const userAgent = require('fxa-shared/lib/user-agent').default;
+const userAgent = require('@fxa/shared/user-agent').userAgent;
 if (!userAgent.isToVersionStringSupported()) {
   // npm@3 installs the incorrect version of node-uap, one without `toVersionString`.
   // To ensure the correct version is installed, check toVersionString is available.
@@ -57,19 +55,17 @@ if (isMain) {
   process.chdir(path.dirname(__dirname));
 }
 
-const i18n = require('../lib/i18n')(config.get('i18n'));
-
 // Side effect - Adds default_fxa and dev_fxa to express.logger formats
 const routeLogging = require('../lib/logging/route_logging');
 
 const noindex = require('../lib/noindex');
 const fourOhFour = require('../lib/404');
 const serverErrorHandler = require('../lib/500');
-const localizedRender = require('../lib/localized-render');
 const csp = require('../lib/csp');
 const cspRulesBlocking = require('../lib/csp/blocking')(config);
 const cspRulesReportOnly = require('../lib/csp/report-only')(config);
 const coop = require('../lib/coop');
+const waict = require('../lib/waict');
 const glean = require('../lib/glean')(config.getProperties());
 
 const STATIC_DIRECTORY = path.join(
@@ -79,41 +75,9 @@ const STATIC_DIRECTORY = path.join(
   config.get('static_directory')
 );
 
-const PAGE_TEMPLATE_DIRECTORY = path.join(
-  config.get('page_template_root'),
-  config.get('page_template_subdirectory')
-);
-
-logger.info('page_template_directory: %s', PAGE_TEMPLATE_DIRECTORY);
-
 function makeApp() {
   const app = express();
   const settingsPath = '/settings';
-
-  if (config.get('env') === 'development') {
-    const webpack = require('webpack');
-    const webpackConfig = require('../../webpack.config.js');
-    const webpackMiddleware = require('webpack-dev-middleware');
-    const webpackCompiler = webpack(webpackConfig);
-
-    app.use(
-      webpackMiddleware(webpackCompiler, {
-        publicPath: '/bundle/',
-        writeToDisk: true,
-      })
-    );
-  }
-
-  app.engine('html', consolidate.handlebars);
-  app.set('view engine', 'html');
-  app.set('views', PAGE_TEMPLATE_DIRECTORY);
-
-  // i18n adds metadata to a request to help
-  // with translating templates on the server.
-  app.use(i18n);
-
-  // render the correct template for the locale.
-  app.use(localizedRender({ i18n: i18n }));
 
   app.use(
     helmet.frameguard({
@@ -148,6 +112,28 @@ function makeApp() {
   }
   app.use(coop());
 
+  if (config.get('waict.enabled')) {
+    // without a manifest every script will report 'invalid_manifest'
+    // I've disabled it for now, I don't see a good way to check that
+    // we don't disable WAICT by mistake. Maybe a test that a manifest
+    // is always generated?
+
+    // const manifestFile = path.join(STATIC_DIRECTORY, WAICT_MANIFEST_FILENAME);
+    // if (fs.existsSync(manifestFile)) {
+    app.use(
+      waict({
+        manifestPath: config.get('waict.manifestPath'),
+        mode: config.get('waict.mode'),
+        maxAge: config.get('waict.maxAge'),
+        blockedDestinations: config.get('waict.blockedDestinations'),
+        reportUri: config.get('waict.reportUri'),
+      })
+    );
+    // } else {
+    //   logger.error('waict.disabled.manifest.missing', { path: manifestFile });
+    // }
+  }
+
   app.disable('x-powered-by');
 
   app.use(routeLogging());
@@ -164,11 +150,17 @@ function makeApp() {
   // https://bugzilla.mozilla.org/show_bug.cgi?id=1192840
   app.use(
     bodyParser.json({
-      // the 3 entries:
+      // the entries:
       // json file types,
       // all json content-types
       // csp reports
-      type: ['json', '*/json', 'application/csp-report'],
+      // WAICT reports
+      type: [
+        'json',
+        '*/json',
+        'application/csp-report',
+        'application/reports+json',
+      ],
     })
   );
   app.use(
@@ -189,23 +181,13 @@ function makeApp() {
 
   app.use(noindex);
 
-  const routes = require('../lib/routes')(config, i18n, statsd, glean);
+  const routes = require('../lib/routes')(config, statsd, glean);
   const routeLogger = loggerFactory('server.routes');
   const routeHelpers = routing(app, routeLogger);
 
   function addNonSettingsRoutes(middleware) {
-    /* This creates `app.whatever('/path' ...` handlers for every content-server route and
-     * excludes routes in `react-app.js` if corresponding feature flags are on. We manually add
-     * these excluded routes for content-server to serve in checks above if the feature flag is
-     * set to false or if the request does not contain `showReactApp=true`. Adding these routes
-     * must come after React-related route modifications so that `next('route')` skips to these
-     * route implementations. */
     routes.forEach(routeHelpers.addRoute);
-
-    // Adding React routes should come _after_ adding Backbone routes above because the Index
-    // page ('/'), which will get added to Backbone routing too in this function if conditions
-    // are not met for React, must come _after_ at least some of the frontend Backbone routing.
-    addAllReactRoutesConditionally(app, routeHelpers, middleware, i18n, config);
+    addReactRoutes(app, middleware, config);
 
     // must come after route handling but before wildcard routes
     app.use(
@@ -217,11 +199,11 @@ function makeApp() {
 
   if (config.get('proxy_settings')) {
     app.use(settingsPath, createSettingsProxy);
-    addNonSettingsRoutes(createSettingsProxy);
+    addNonSettingsRoutes(serveSettingsPage);
   } else {
     app.get(settingsPath, modifySettingsStatic);
-    addNonSettingsRoutes(modifySettingsStatic);
-    app.get(settingsPath + '/*', modifySettingsStatic);
+    addNonSettingsRoutes(serveSettingsPage);
+    app.get(settingsPath + '/*splat', modifySettingsStatic);
   }
 
   // it's a four-oh-four not found.
@@ -313,8 +295,8 @@ function makeHttpRedirectApp() {
   const redirectPort = port === 443 ? '' : ':' + port;
 
   const httpApp = express();
-  httpApp.get('*', function (req, res) {
-    const redirectTo = redirectProtocol + req.host + redirectPort + req.url;
+  httpApp.get('/{*splat}', function (req, res) {
+    const redirectTo = redirectProtocol + req.hostname + redirectPort + req.url;
 
     res.redirect(301, redirectTo);
   });

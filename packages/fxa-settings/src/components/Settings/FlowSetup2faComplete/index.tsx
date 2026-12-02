@@ -41,13 +41,13 @@ const BackupCodesDetails = ({
   numCodesRemaining: number;
 }) => {
   return (
-    <div className="bg-grey-10 rounded-lg flex mt-3 p-6 gap-5 items-center">
+    <div className="bg-grey-10 nova:bg-canvas rounded-lg flex mt-3 p-6 gap-5 items-center">
       <BackupCodesIcon className="flex-none" />
       <div>
         <FtlMsg id="flow-setup-2fa-inline-complete-backup-code">
           <p className="font-semibold text-md">Backup authentication codes</p>
         </FtlMsg>
-        <div className="flex">
+        <div className="flex nova:items-center nova:gap-2">
           <CheckmarkGreenIcon mode="enabled" className="flex-none" />
           <FtlMsg
             id="flow-setup-2fa-inline-complete-backup-code-info"
@@ -67,13 +67,13 @@ const RecoveryPhoneDetails = ({
   lastFourPhoneDigits: string;
 }) => {
   return (
-    <div className="bg-grey-10 rounded-lg flex mt-3 p-6 gap-5 items-center">
+    <div className="bg-grey-10 nova:bg-canvas rounded-lg flex mt-3 p-6 gap-5 items-center">
       <BackupRecoverySmsIcon className="flex-none" />
       <div>
         <FtlMsg id="flow-setup-2fa-inline-complete-backup-phone">
           <p className="font-semibold text-md">Recovery phone</p>
         </FtlMsg>
-        <div className="flex">
+        <div className="flex nova:items-center nova:gap-2">
           <CheckmarkGreenIcon mode="enabled" className="flex-none" />
           {/* Phone numbers should always be displayed left-to-right,
            *including* in rtl languages */}

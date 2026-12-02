@@ -26,7 +26,6 @@ import {
 } from './utils';
 import * as ReactUtils from 'fxa-react/lib/utils';
 import firefox from '../../lib/channels/firefox';
-import config from '../../lib/config';
 import { OAuthNativeServices } from '@fxa/accounts/oauth';
 import { OAUTH_ERRORS, OAuthError } from '../../lib/oauth';
 import { AuthUiErrors } from '../../lib/auth-errors/auth-errors';
@@ -44,18 +43,6 @@ jest.mock('../../lib/channels/firefox', () => ({
     fxaCanLinkAccount: jest.fn(),
   },
 }));
-
-jest.mock('../../lib/config', () => {
-  const actual = jest.requireActual('../../lib/config');
-  return {
-    ...actual,
-    __esModule: true,
-    default: {
-      ...actual.default,
-      showReactApp: { ...actual.default.showReactApp, pairRoutes: true },
-    },
-  };
-});
 
 const mockNavigate = jest.fn();
 const hardNavigateSpy = jest.spyOn(ReactUtils, 'hardNavigate');
@@ -75,6 +62,7 @@ describe('Signin utils', () => {
         credentialId: 'cred',
         mfaToken: 'mfa-token',
         prfOut: new Uint8Array(32).fill(3),
+        surface: 'signin' as const,
       };
       sensitiveDataClient.PasskeyWrapData = held;
       return { sensitiveDataClient, held };
@@ -249,6 +237,25 @@ describe('Signin utils', () => {
       );
     });
 
+    it('navigates in-app to force password change with the query params', async () => {
+      const navigationOptions = createBaseNavigationOptions({
+        integration: createMockSigninWebIntegration(),
+        signinData: {
+          ...createBaseNavigationOptions().signinData,
+          verificationReason: VerificationReasons.CHANGE_PASSWORD,
+        },
+        queryParams: '?client_id=abc',
+      });
+
+      const result = await handleNavigation(navigationOptions);
+
+      expect(result.error).toBeUndefined();
+      expect(mockNavigate).toHaveBeenCalledWith(
+        '/post_verify/password/force_password_change?client_id=abc'
+      );
+      expect(hardNavigateSpy).not.toHaveBeenCalled();
+    });
+
     describe('unverified session navigation', () => {
       it('returns early for SIGN_UP verification reason', async () => {
         const navigationOptions = createBaseNavigationOptions({
@@ -420,6 +427,31 @@ describe('Signin utils', () => {
           expect.any(Object)
         );
       });
+    });
+
+    it('forwards kB to finishOAuthFlowHandler for a passwordless Sync sign-in', async () => {
+      const finishOAuthFlowHandler = jest
+        .fn()
+        .mockResolvedValue(MOCK_OAUTH_FLOW_HANDLER_RESPONSE);
+      const navigationOptions = createBaseNavigationOptions({
+        integration: createMockSigninOAuthNativeSyncIntegration(),
+        signinData: {
+          ...createBaseNavigationOptions().signinData,
+          keyFetchToken: undefined,
+        },
+        finishOAuthFlowHandler,
+        kB: 'ab'.repeat(32),
+      });
+
+      await handleNavigation(navigationOptions);
+
+      expect(finishOAuthFlowHandler).toHaveBeenCalledWith(
+        MOCK_UID,
+        MOCK_SESSION_TOKEN,
+        undefined,
+        undefined,
+        'ab'.repeat(32)
+      );
     });
 
     describe('email OTP resend before verification pages', () => {
@@ -609,6 +641,7 @@ describe('Signin utils', () => {
           redirect: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.redirect,
           state: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.state,
           scope: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.scope,
+          services: { relay: {} },
         });
         expect(mockNavigate).toHaveBeenCalledWith('/settings', {
           replace: true,
@@ -905,6 +938,50 @@ describe('Signin utils', () => {
           );
           expect(mockNavigate).not.toHaveBeenCalled();
           expect(hardNavigateSpy).not.toHaveBeenCalled();
+        });
+
+        it('fails the request instead of showing the consent screen', async () => {
+          const integration = createMockSigninOAuthIntegration();
+          integration.isUntrusted = jest.fn().mockReturnValue(true);
+          Object.assign(integration.data, { scope: 'profile:email' });
+          const finishOAuthFlowHandler = jest.fn();
+          const navigationOptions = createBaseNavigationOptions({
+            integration,
+            queryParams: '?client_id=abc',
+            canRelayPromptNoneError: true,
+            finishOAuthFlowHandler,
+          });
+
+          const result = await handleNavigation(navigationOptions);
+
+          expect(result.error).toBeInstanceOf(OAuthError);
+          expect(result.error).toEqual(
+            expect.objectContaining({
+              errno: OAUTH_ERRORS.PROMPT_NONE_CONSENT_REQUIRED.errno,
+              response_error_code: 'consent_required',
+            })
+          );
+          expect(finishOAuthFlowHandler).not.toHaveBeenCalled();
+          expect(mockNavigate).not.toHaveBeenCalled();
+        });
+
+        it('leaves the consent screen to the finish handler when the RP takes no error redirect', async () => {
+          const integration = createMockSigninOAuthIntegration();
+          integration.isUntrusted = jest.fn().mockReturnValue(true);
+          Object.assign(integration.data, { scope: 'profile:email' });
+          const finishOAuthFlowHandler = jest
+            .fn()
+            .mockResolvedValue({ redirect: '/signin_permissions' });
+          const navigationOptions = createBaseNavigationOptions({
+            integration,
+            canRelayPromptNoneError: false,
+            finishOAuthFlowHandler,
+          });
+
+          const result = await handleNavigation(navigationOptions);
+
+          expect(result.error).toBeUndefined();
+          expect(finishOAuthFlowHandler).toHaveBeenCalled();
         });
 
         it('does not reclassify an unverified session as an unmet level', async () => {
@@ -1237,6 +1314,56 @@ describe('Signin utils', () => {
         expect(held.prfOut).toEqual(new Uint8Array(32).fill(3));
       });
 
+      it('shows the opt-in page instead of the recovery key promo when both apply', async () => {
+        const integration = createMockSigninOAuthNativeSyncIntegration();
+        const { sensitiveDataClient } = stashPendingWrap();
+        const navigationOptions = createSendTabNavigationOptions({
+          integration,
+          queryParams: '?service=sync',
+          showInlineRecoveryKeySetup: true,
+          sensitiveDataClient,
+        });
+
+        await handleNavigation(navigationOptions);
+
+        expect(mockNavigate).toHaveBeenCalledTimes(1);
+        const [navigatedUrl] = mockNavigate.mock.calls[0];
+        expect(navigatedUrl).toBe(
+          '/inline_passwordless_sync_setup?service=sync'
+        );
+      });
+
+      it('sends the Sync login to Firefox before showing the opt-in page', async () => {
+        const fxaOAuthLoginSpy = jest.spyOn(firefox, 'fxaOAuthLogin');
+        const integration = createMockSigninOAuthNativeSyncIntegration();
+        const { sensitiveDataClient } = stashPendingWrap();
+        const navigationOptions = createSendTabNavigationOptions({
+          integration,
+          queryParams: '?service=sync',
+          handleFxaOAuthLogin: true,
+          sensitiveDataClient,
+        });
+
+        await handleNavigation(navigationOptions);
+
+        // Leaving the opt-in page, including by reload, continues without
+        // the password only because Firefox already has the login.
+        expect(fxaOAuthLoginSpy).toHaveBeenCalledWith({
+          action: 'signin',
+          code: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.code,
+          redirect: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.redirect,
+          state: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.state,
+          scope: MOCK_OAUTH_FLOW_HANDLER_RESPONSE.scope,
+          services: { sync: {} },
+        });
+        expect(fxaOAuthLoginSpy.mock.invocationCallOrder[0]).toBeLessThan(
+          mockNavigate.mock.invocationCallOrder[0]
+        );
+        expect(mockNavigate.mock.calls[0][0]).toBe(
+          '/inline_passwordless_sync_setup?service=sync'
+        );
+      });
+
       it('clears showSignupConfirmedSync for send-tab post-verify and soft-navs with origin=post-verify-set-password', async () => {
         const integration = createMockSigninOAuthNativeSyncIntegration();
         integration.data.entrypoint = 'send-tab-app-menu';
@@ -1342,63 +1469,7 @@ describe('Signin utils', () => {
       expect(result.to).toContain('/signup_confirmed_sync?');
     });
 
-    describe('/pair redirect (Backbone path, pairRoutes=false)', () => {
-      beforeEach(() => {
-        config.showReactApp.pairRoutes = false;
-      });
-      afterEach(() => {
-        config.showReactApp.pairRoutes = true;
-      });
-
-      it('returns /pair with showSuccessMessage by default', () => {
-        const result = getSyncNavigate('?service=sync');
-        expect(result.to).toContain('/pair?');
-        expect(result.to).toContain('showSuccessMessage=true');
-        expect(result.shouldHardNavigate).toBe(true);
-        expect(result.locationState).toBeUndefined();
-      });
-
-      it('includes signupSuccess param when signupSuccess is true', () => {
-        const result = getSyncNavigate('?service=sync', {
-          signupSuccess: true,
-        });
-        expect(result.to).toContain('/pair?');
-        expect(result.to).toContain('signupSuccess=true');
-        expect(result.to).toContain('showSuccessMessage=true');
-      });
-
-      it('includes passwordCreated param when origin is post-verify-set-password', () => {
-        const result = getSyncNavigate('?service=sync', {
-          origin: 'post-verify-set-password',
-        });
-        expect(result.to).toContain('/pair?');
-        expect(result.to).toContain('passwordCreated=true');
-        expect(result.to).toContain('showSuccessMessage=true');
-      });
-
-      it('does not include passwordCreated for other origins', () => {
-        const result = getSyncNavigate('?service=sync', {
-          origin: 'signup',
-        });
-        expect(result.to).not.toContain('passwordCreated');
-      });
-
-      it('includes pairReason=password_login by default', () => {
-        const result = getSyncNavigate('?service=sync');
-        expect(result.to).toContain('pairReason=password_login');
-      });
-
-      it('includes pairReason=passkey_login for a passkey session', () => {
-        const result = getSyncNavigate('?service=sync', {
-          isPasskeySession: true,
-        });
-        expect(result.to).toContain('pairReason=passkey_login');
-      });
-    });
-
-    describe('/pair redirect (React path, pairRoutes=true)', () => {
-      // pairRoutes=true is the test-file default; no toggling needed.
-
+    describe('/pair redirect', () => {
       it('soft-navs to /pair with origin=signin by default', () => {
         const result = getSyncNavigate('?service=sync');
         expect(result.to).toContain('/pair?');
@@ -1503,7 +1574,7 @@ describe('Signin utils', () => {
         });
       });
 
-      // Interstitials reach /pair via hardNavigate('/pair', {}, true), which
+      // Interstitials reach /pair via navigateWithQuery('/pair'), which
       // forwards the current query string — so the reason has to be on their
       // URL or it is lost for every flow that stops at one (FXA-14133).
       describe('interstitial hand-off', () => {

@@ -1,4 +1,5 @@
 <!-- blender:start — auto-generated, do not hand-edit -->
+
 # BLEnder — mozilla/fxa notes
 
 This file supplements the existing `CLAUDE.md` at the repo root. It only
@@ -7,8 +8,8 @@ Nx targets, DB migrations, and L10N are documented there — don't duplicate).
 
 ## Toolchain versions
 
-- **Node:** `24.15.0` (pinned in `.nvmrc`; `engines.node` is `^24.15.0`). CI
-  runs on `cimg/node:24.15.0`.
+- **Node:** `26.13.1` (pinned in `.nvmrc`; `engines.node` is `^26.13.1`). CI
+  runs on `cimg/node:26.13.1`.
 - **Package manager:** Yarn `4.9.2` (Berry), pinned via `packageManager` in
   `package.json`. Do **not** use npm. Yarn workspaces live under `packages/*`;
   `libs/*` and `apps/*` are Nx projects.
@@ -55,7 +56,7 @@ To reproduce a single project's checks locally: `nx lint <pkg>`,
 `.husky/pre-commit` runs `npx lint-staged`. The `lint-staged` config in
 `package.json` **rewrites staged files** on commit:
 
-- `packages/!(fxa-shared)/**/*.{ts,tsx}` and `libs/**/*.{ts,tsx}`:
+- `packages/**/*.{ts,tsx}` and `libs/**/*.{ts,tsx}`:
   `prettier --config _dev/.prettierrc --write` then `eslint`
 - `*.css` / `*.md`: `prettier --config _dev/.prettierrc --write`
 - `*.scss`: `stylelint --config _dev/.stylelintrc`
@@ -88,5 +89,5 @@ files, **re-run the generator** rather than hand-editing the output:
   `packages/db-migrations/databases/fxa/patches/`; add a new forward migration
   (`nx run db-migrations:migrate`).
 - Respect the do-not-touch paths in root `CLAUDE.md` (secrets, generated
-  artifacts, `node_modules`, `.yarn`, etc.).
+artifacts, `node_modules`, `.yarn`, etc.).
 <!-- blender:end -->

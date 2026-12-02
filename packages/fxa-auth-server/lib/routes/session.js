@@ -13,8 +13,10 @@ const SESSION_DOCS = require('../../docs/swagger/session-api').default;
 const DESCRIPTION = require('../../docs/swagger/shared/descriptions').default;
 const HEX_STRING = validators.HEX_STRING;
 const { recordSecurityEvent } = require('./utils/security-event');
-const { platformFromOS } = require('fxa-shared/lib/user-agent');
+const { platformFromOS } = require('@fxa/shared/user-agent');
 const { getOptionalCmsEmailConfig } = require('./utils/account');
+const { computeSessionTokenHandle } = require('./utils/session-token-handle');
+const { markNewDeviceEmailSent } = require('./utils/new-device-email-sent');
 const { Container } = require('typedi');
 const { RelyingPartyConfigurationManager } = require('@fxa/shared/cms');
 const authMethods = require('../authMethods');
@@ -22,6 +24,9 @@ const { FxaMailer } = require('../senders/fxa-mailer');
 const { FxaMailerFormat } = require('../senders/fxa-mailer-format');
 const { OAuthClientInfoServiceName } = require('../senders/oauth_client_info');
 const { getClientServiceTags } = require('../metrics/client-tags');
+const {
+  makePostLookupGuard,
+} = require('./auth-schemes/verified-session-token');
 
 module.exports = function (
   log,
@@ -34,9 +39,12 @@ module.exports = function (
   push,
   customs,
   glean,
-  statsd
+  statsd,
+  authServerCacheRedis
 ) {
   const otpUtils = require('./utils/otp').default(db, statsd);
+  const sessionTokenHandleKey = config.sessionTokenHandle.key;
+  const postLookupGuard = makePostLookupGuard(db, config, statsd);
 
   const OAUTH_DISABLE_NEW_CONNECTIONS_FOR_CLIENTS = new Set(
     config.oauth.disableNewConnectionsForClients || []
@@ -65,13 +73,13 @@ module.exports = function (
         validate: {
           payload: isA
             .object({
-              customSessionToken: isA
+              customSessionTokenHandle: isA
                 .string()
                 .min(64)
                 .max(64)
                 .regex(HEX_STRING)
                 .optional()
-                .description(DESCRIPTION.customSessionToken),
+                .description(DESCRIPTION.customSessionTokenHandle),
             })
             .allow(null),
         },
@@ -82,19 +90,34 @@ module.exports = function (
         let sessionToken = request.auth.credentials;
         const { uid } = sessionToken;
 
-        if (request.payload && request.payload.customSessionToken) {
-          const customSessionToken = request.payload.customSessionToken;
+        if (request.payload && request.payload.customSessionTokenHandle) {
+          const handle = request.payload.customSessionTokenHandle;
 
-          const tokenData = await db.sessionToken(customSessionToken);
-          // NOTE: validate that the token belongs to the same user
-          if (tokenData && uid === tokenData.uid) {
-            sessionToken = {
-              id: customSessionToken,
-              uid,
-            };
-          } else {
+          // Resolve the opaque handle back to the caller's real sessionTokenId
+          // by scanning their own sessions (counts per user are small). A raw
+          // sessionTokenId is a bearer credential and is never accepted from a
+          // client; matching against the user's own sessions also guarantees
+          // the target belongs to them.
+          const sessions = await db.sessions(uid);
+          const match = sessions.find(
+            (session) =>
+              computeSessionTokenHandle(
+                sessionTokenHandleKey,
+                uid,
+                session.id
+              ) === handle
+          );
+          if (!match) {
             throw error.invalidToken('Invalid session token');
           }
+          // Destroying another session needs the same bar as attached_client/destroy.
+          if (match.id !== sessionToken.id) {
+            await postLookupGuard(request, sessionToken);
+          }
+          sessionToken = {
+            id: match.id,
+            uid,
+          };
         }
 
         await db.deleteSessionToken(sessionToken);
@@ -126,6 +149,7 @@ module.exports = function (
           error.invalidUnblockCode,
           error.cannotLoginWithEmail,
           error.accountDisabled,
+          error.insufficientAal,
         ],
       },
       options: {
@@ -217,6 +241,9 @@ module.exports = function (
             'session_reauth.all_not_met',
             getClientServiceTags(request)
           );
+          // A session verified before the account enabled 2FA stays AAL1, and
+          // the keyFetchToken minted below would inherit its verified state.
+          throw error.insufficientAal();
         }
         // End temporary metrics section
 
@@ -237,7 +264,16 @@ module.exports = function (
           request
         );
         if (!match) {
-          throw error.incorrectPassword(accountRecord.email, email);
+          // originalLoginEmail marks the retry with the signup email salt: return 103, not 120.
+          if (originalLoginEmail) {
+            statsd.increment('account.password.signupSaltRetry.failed', {
+              route: 'reauth',
+            });
+          }
+          throw error.incorrectPassword(
+            accountRecord.email,
+            originalLoginEmail ? accountRecord.email : email
+          );
         }
 
         // Check to see if the user has a TOTP token and it is verified and
@@ -497,17 +533,21 @@ module.exports = function (
 
         request.emitMetricsEvent('session.verify_code');
 
-        // Check to see if the otp code passed matches the expected value from
-        // using the account's' `emailCode` as the secret in the otp code generation.
         const account = await db.account(uid);
-        const secret = account.primaryEmail.emailCode;
-
-        const { valid: isValidCode } = otpUtils.verifyOtpCode(
-          code,
-          secret,
-          otpOptions,
-          'session.verify_code'
+        const secret = otpUtils.getEmailOtpSecret(
+          account.primaryEmail,
+          sessionToken
         );
+
+        // A verified session has no tokenVerificationId, so no code can match.
+        const isValidCode =
+          !!secret &&
+          otpUtils.verifyOtpCode(
+            code,
+            secret,
+            otpOptions,
+            'session.verify_code'
+          ).valid;
 
         if (!isValidCode) {
           if (customs.v2Enabled()) {
@@ -566,6 +606,11 @@ module.exports = function (
               clientName: clientInfo.name,
               showBannerWarning: false,
             });
+            await markNewDeviceEmailSent(
+              authServerCacheRedis,
+              log,
+              sessionToken.id
+            );
           } catch (err) {
             log.trace('Session.verify_code.sendNewDeviceLoginEmail.error', {
               error: err,
@@ -606,10 +651,15 @@ module.exports = function (
           }
         }
 
-        // Generate the current otp code for the account based on the account's
-        // `emailCode` as the secret.
         const account = await db.account(sessionToken.uid);
-        const secret = account.primaryEmail.emailCode;
+        const secret = otpUtils.getEmailOtpSecret(
+          account.primaryEmail,
+          sessionToken
+        );
+        // The session is already verified, so there is nothing to confirm.
+        if (!secret) {
+          return {};
+        }
 
         await customs.checkAuthenticated(
           request,

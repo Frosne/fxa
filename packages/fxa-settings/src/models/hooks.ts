@@ -15,6 +15,7 @@ import {
   DefaultIntegrationFlags,
   IntegrationFactory,
 } from '../lib/integrations';
+import { getOAuthSuccessClientId } from '../lib/oauth/success-route';
 import { ReachRouterWindow } from '../lib/window';
 import { StorageData, UrlHashData, UrlQueryData } from '../lib/model-data';
 import {
@@ -32,6 +33,7 @@ import * as Sentry from '@sentry/browser';
 import { useDynamicLocalization } from '../contexts/DynamicLocalizationContext';
 import { sessionToken } from '../lib/cache';
 import { useLocalStorageSync } from '../lib/hooks/useLocalStorageSync';
+import { stripCmsColors } from '../lib/nova';
 import {
   getFullAccountData,
   isSignedIn as checkIsSignedIn,
@@ -280,8 +282,11 @@ export function useClientInfoState() {
   }>({ loading: true });
 
   const urlQueryData = new UrlQueryData(new ReachRouterWindow());
+  // A hard load of `/oauth/success/:clientId` carries no query params.
   const clientId =
-    urlQueryData.get('client_id') || urlQueryData.get('service') || '';
+    urlQueryData.get('client_id') ||
+    urlQueryData.get('service') ||
+    getOAuthSuccessClientId(urlQueryData.pathName);
 
   const isValidClientId = isHexadecimal(clientId) && length(clientId, 16);
 
@@ -567,7 +572,7 @@ export function useCmsInfoState() {
           setState({
             loading: false,
             error: undefined,
-            data: { cmsInfo: config },
+            data: { cmsInfo: stripCmsColors(config) },
           });
         }
       } catch (error) {
@@ -875,7 +880,10 @@ export function useAlertBar() {
 export function useFtlMsgResolver() {
   const config = useConfig();
   const { l10n } = useLocalization();
-  return new FtlMsgResolver(l10n, config.l10n.strict);
+  return useMemo(
+    () => new FtlMsgResolver(l10n, config.l10n.strict),
+    [l10n, config.l10n.strict]
+  );
 }
 
 export function useNotifier() {

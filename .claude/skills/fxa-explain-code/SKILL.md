@@ -13,7 +13,7 @@ If `$ARGUMENTS` is provided, read that file or directory.
 
 Otherwise, run:
 ```
-git diff main...HEAD
+git diff origin/main...HEAD
 ```
 and read the full diff. Follow imports or read related files as needed to give accurate explanations — do not explain in isolation if context from a related file matters.
 
@@ -31,9 +31,9 @@ Where this fits in the broader system. Include an ASCII diagram if it clarifies 
 
 Example style (adapt as needed):
 ```
-Client → [fxa-settings] → GraphQL BFF → [fxa-graphql-api] → Auth Server
-                                              ↓
-                                           MySQL / Redis
+Client → [fxa-settings] → fxa-auth-client (REST) → [fxa-auth-server]
+                                                          ↓
+                                                     MySQL / Redis
 ```
 
 ### 3. Annotated Walkthrough

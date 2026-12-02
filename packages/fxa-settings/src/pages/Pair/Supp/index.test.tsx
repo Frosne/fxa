@@ -11,6 +11,21 @@ import { usePageViewEvent } from '../../../lib/metrics';
 import { REACT_ENTRYPOINT } from '../../../constants';
 import { Integration } from '../../../models/integrations/integration';
 import { mockUseFxAStatus } from '../../../lib/hooks/useFxAStatus/mocks';
+import {
+  capturePairingChannelParams,
+  resetPairingChannelParamsForTest,
+} from '../../../lib/pairing-channel-params';
+
+/**
+ * Startup lifts the pairing fragment out of the URL so its channel key cannot
+ * reach telemetry, and the page reads that capture rather than the live hash.
+ * Tests therefore set the hash and then run the same capture production runs.
+ */
+function setPairingHash(hash: string) {
+  window.location.hash = hash;
+  resetPairingChannelParamsForTest();
+  capturePairingChannelParams();
+}
 
 jest.mock('../../../lib/metrics', () => ({
   usePageViewEvent: jest.fn(),
@@ -33,15 +48,6 @@ jest.mock('../../../models/integrations/pairing-supplicant-integration', () => {
         );
       } catch {
         return false;
-      }
-    },
-    clearChannelComplete: (channelId: string) => {
-      try {
-        globalThis.sessionStorage.removeItem(
-          PAIR_COMPLETE_STORAGE_PREFIX + channelId
-        );
-      } catch {
-        // ignore
       }
     },
     PairingSupplicantIntegration: class {
@@ -124,11 +130,11 @@ describe('Pair/Supp page', () => {
       mockNavigateWithQuery.mockClear();
       sessionStorage.clear();
       mockConfig.pairing.version = 1;
-      window.location.hash = '#channel_id=test-chan&channel_key=dGVzdA';
+      setPairingHash('#channel_id=test-chan&channel_key=dGVzdA');
     });
 
     afterEach(() => {
-      window.location.hash = '';
+      setPairingHash('');
       sessionStorage.clear();
     });
 
@@ -152,7 +158,7 @@ describe('Pair/Supp page', () => {
     };
 
     it('shows error when hash params are missing', () => {
-      window.location.hash = '';
+      setPairingHash('');
       renderSupp();
       expect(
         screen.getByText('Invalid pairing configuration')
@@ -189,7 +195,7 @@ describe('Pair/Supp page', () => {
       expect(mockNavigateWithQuery).toHaveBeenCalledWith(
         '/oauth/success/test-client'
       );
-      expect(sessionStorage.getItem('fxa.pair.complete.test-chan')).toBeNull();
+      expect(sessionStorage.getItem('fxa.pair.complete.test-chan')).toBe('1');
     });
 
     it('ignores completion marker for a different channel', () => {
@@ -212,7 +218,7 @@ describe('Pair/Supp page', () => {
       const v2Browser = mockUseFxAStatus({ pairingVersion: 2 });
 
       beforeEach(() => {
-        window.location.hash = '#channel_id=test-chan&channel_key=dGVzdA&v=2';
+        setPairingHash('#channel_id=test-chan&channel_key=dGVzdA&v=2');
         mockConfig.pairing.version = 2;
       });
 
@@ -236,17 +242,20 @@ describe('Pair/Supp page', () => {
         expect(mockIntegration.openChannel).not.toHaveBeenCalled();
       });
 
-      it('redirects to the v2 success screen when the channel is complete', () => {
+      // Firefox for Android reloads this URL after the OAuth login, sometimes
+      // more than once, so the marker has to outlive the first redirect.
+      it('redirects to the v2 success screen on every load of a complete channel', () => {
         sessionStorage.setItem('fxa.pair.complete.test-chan', '1');
+        const { unmount } = renderSupp(v2Browser);
+        unmount();
         renderSupp(v2Browser);
-        expect(mockNavigateWithQuery).toHaveBeenCalledWith(
+        expect(mockNavigateWithQuery).toHaveBeenCalledTimes(2);
+        expect(mockNavigateWithQuery).toHaveBeenLastCalledWith(
           '/pair/supplicant/sync_success',
-          {},
+          { replace: true },
           false
         );
-        expect(
-          sessionStorage.getItem('fxa.pair.complete.test-chan')
-        ).toBeNull();
+        expect(mockIntegration.openChannel).not.toHaveBeenCalled();
       });
 
       it('runs the v1 flow when the browser does not report v2 pairing', () => {

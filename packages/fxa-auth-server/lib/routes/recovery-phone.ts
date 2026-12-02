@@ -37,7 +37,7 @@ import RECOVERY_PHONE_DOCS from '../../docs/swagger/recovery-phone-api';
 
 import { Container } from 'typedi';
 import { ConfigType } from '../../config';
-import { PasswordForgotToken } from 'fxa-shared/db/models/auth';
+import { PasswordForgotToken } from '@fxa/shared/db/mysql/legacy/models/auth';
 import { OtpUtils } from './utils/otp';
 import { FxaMailer } from '../senders/fxa-mailer';
 import { FxaMailerFormat } from '../senders/fxa-mailer-format';
@@ -55,6 +55,13 @@ export type Customs = {
     uid: string,
     email: string,
     action: string
+  ) => Promise<void>;
+  checkPhone: (
+    req: AuthRequest,
+    uid: string,
+    email: string,
+    action: string,
+    phoneNumber: string
   ) => Promise<void>;
 };
 
@@ -130,6 +137,30 @@ class RecoveryPhoneHandler {
     return localizedStrings[l10n.id];
   };
 
+  private async checkConfirmedPhone(
+    request: AuthRequest,
+    uid: string,
+    email: string,
+    action: string,
+    operation: string
+  ) {
+    let phoneNumber: string | undefined;
+    try {
+      ({ phoneNumber } = await this.recoveryPhoneService.hasConfirmed(uid));
+    } catch (error) {
+      throw AppError.backendServiceFailure(
+        'RecoveryPhoneService',
+        operation,
+        { uid },
+        error
+      );
+    }
+    if (!phoneNumber) {
+      throw AppError.recoveryPhoneNumberDoesNotExist();
+    }
+    await this.customs.checkPhone(request, uid, email, action, phoneNumber);
+  }
+
   async sendSigninCode(request: AuthRequest) {
     const { uid, email } = request.auth
       .credentials as SessionTokenAuthCredential;
@@ -138,11 +169,12 @@ class RecoveryPhoneHandler {
       throw AppError.invalidToken();
     }
 
-    await this.customs.checkAuthenticated(
+    await this.checkConfirmedPhone(
       request,
       uid,
       email,
-      'recoveryPhoneSendSigninCode'
+      'recoveryPhoneSendSigninCode',
+      'sendSigninCode'
     );
 
     const getFormattedMessage = async (code: string) => {
@@ -216,11 +248,12 @@ class RecoveryPhoneHandler {
       throw AppError.invalidToken();
     }
 
-    await this.customs.checkAuthenticated(
+    await this.checkConfirmedPhone(
       request,
       uid,
       email,
-      'recoveryPhoneSendResetPasswordCode'
+      'recoveryPhoneSendResetPasswordCode',
+      'sendResetPasswordCode'
     );
 
     const getFormattedMessage = async (code: string) => {
@@ -301,11 +334,12 @@ class RecoveryPhoneHandler {
       throw AppError.invalidToken();
     }
 
-    await this.customs.checkAuthenticated(
+    await this.customs.checkPhone(
       request,
       uid,
       email,
-      'recoveryPhoneSendSetupCode'
+      'recoveryPhoneSendSetupCode',
+      phoneNumber
     );
 
     const getFormattedMessages = async (code: string) => {

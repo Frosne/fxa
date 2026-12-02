@@ -6,12 +6,14 @@ import React from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import { userEvent, UserEvent } from '@testing-library/user-event';
 import PageDomainBlocklist from './index';
+import { PAGE_SIZE } from '../BlocklistTable';
 import { adminApi } from '../../lib/api';
 
 jest.mock('../../lib/api', () => ({
   adminApi: {
     getDomainBlocklist: jest.fn(),
     addDomainBlocklistEntries: jest.fn(),
+    disableDomainBlocklistMatches: jest.fn(),
     removeDomainBlocklistEntry: jest.fn(),
     deleteAllDomainBlocklistEntries: jest.fn(),
     syncDomainBlocklist: jest.fn(),
@@ -60,8 +62,8 @@ describe('PageDomainBlocklist', () => {
     expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
   });
 
-  it('renders at most 1,000 rows and names the total', async () => {
-    const many = Array.from({ length: 1005 }, (_, i) => ({
+  it('reaches entries past the first page by page and by filter', async () => {
+    const many = Array.from({ length: PAGE_SIZE + 3 }, (_, i) => ({
       domain: `spam${i}.example`,
       createdAt: 1000,
     }));
@@ -70,10 +72,23 @@ describe('PageDomainBlocklist', () => {
     render(<PageDomainBlocklist />);
 
     expect(
-      await screen.findByTestId('domain-blocklist-truncated')
-    ).toHaveTextContent('Showing the first 1,000 of 1,005 entries.');
-    // 1000 entry rows plus the header row.
-    expect(screen.getAllByRole('row')).toHaveLength(1001);
+      await screen.findByText(
+        `Showing 1 to ${PAGE_SIZE} of ${PAGE_SIZE + 3} entries.`
+      )
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Next →' }));
+    expect(
+      screen.getByText(`spam${PAGE_SIZE + 2}.example`)
+    ).toBeInTheDocument();
+
+    // paste fires one input event; type re-renders the 500-row table per key.
+    await user.click(screen.getByLabelText('Filter by domain'));
+    await user.paste(`SPAM${PAGE_SIZE + 1}`);
+    expect(
+      screen.getByText(`spam${PAGE_SIZE + 1}.example`)
+    ).toBeInTheDocument();
+    // One entry row plus the header row.
+    expect(screen.getAllByRole('row')).toHaveLength(2);
   });
 
   it('shows error state when load fails', async () => {
@@ -242,5 +257,94 @@ describe('PageDomainBlocklist', () => {
 
     expect(adminApi.deleteAllDomainBlocklistEntries).not.toHaveBeenCalled();
     expect(screen.getByText('evil.com')).toBeInTheDocument();
+  });
+
+  it('adds the entries, then disables matching accounts when the checkbox is set', async () => {
+    (adminApi.addDomainBlocklistEntries as jest.Mock).mockResolvedValue({
+      ok: true,
+    });
+    (adminApi.disableDomainBlocklistMatches as jest.Mock).mockResolvedValue({
+      disabled: 3,
+    });
+
+    render(<PageDomainBlocklist />);
+    await screen.findByText('No entries yet.');
+
+    await user.type(
+      screen.getByTestId('domain-blocklist-input'),
+      'newevilsite.com'
+    );
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Disable matching accounts' })
+    );
+    await user.click(screen.getByTestId('domain-blocklist-add-btn'));
+
+    expect(
+      await screen.findByTestId('disable-matching-result')
+    ).toHaveTextContent('Disabled 3 matching accounts.');
+    expect(adminApi.addDomainBlocklistEntries).toHaveBeenCalledWith([
+      'newevilsite.com',
+    ]);
+    expect(adminApi.disableDomainBlocklistMatches).toHaveBeenCalledWith([
+      'newevilsite.com',
+    ]);
+  });
+
+  it('does not disable accounts when the checkbox is clear', async () => {
+    (adminApi.addDomainBlocklistEntries as jest.Mock).mockResolvedValue({
+      ok: true,
+    });
+
+    render(<PageDomainBlocklist />);
+    await screen.findByText('No entries yet.');
+
+    await user.type(
+      screen.getByTestId('domain-blocklist-input'),
+      'newevilsite.com'
+    );
+    await user.click(screen.getByTestId('domain-blocklist-add-btn'));
+
+    await waitFor(() =>
+      expect(adminApi.addDomainBlocklistEntries).toHaveBeenCalled()
+    );
+    expect(adminApi.disableDomainBlocklistMatches).not.toHaveBeenCalled();
+  });
+
+  it('disables the accounts that match a row and shows the count', async () => {
+    (adminApi.getDomainBlocklist as jest.Mock).mockResolvedValue(mockEntries);
+    (adminApi.disableDomainBlocklistMatches as jest.Mock).mockResolvedValue({
+      disabled: 1,
+    });
+
+    render(<PageDomainBlocklist />);
+    await user.click(
+      await screen.findByTestId(`disable-matching-${mockEntries[0].domain}`)
+    );
+
+    expect(
+      await screen.findByTestId('disable-matching-result')
+    ).toHaveTextContent('Disabled 1 matching account.');
+    expect(adminApi.disableDomainBlocklistMatches).toHaveBeenCalledWith([
+      mockEntries[0].domain,
+    ]);
+  });
+
+  it('shows the error when disabling matching accounts fails', async () => {
+    (adminApi.getDomainBlocklist as jest.Mock).mockResolvedValue(mockEntries);
+    (adminApi.disableDomainBlocklistMatches as jest.Mock).mockRejectedValue(
+      new Error('API error 500')
+    );
+
+    render(<PageDomainBlocklist />);
+    await user.click(
+      await screen.findByTestId(`disable-matching-${mockEntries[0].domain}`)
+    );
+
+    expect(
+      await screen.findByTestId('disable-matching-result')
+    ).toHaveTextContent('Error: API error 500');
+    expect(
+      screen.getByTestId(`disable-matching-${mockEntries[0].domain}`)
+    ).toBeEnabled();
   });
 });

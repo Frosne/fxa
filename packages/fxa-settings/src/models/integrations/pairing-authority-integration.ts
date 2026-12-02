@@ -20,6 +20,8 @@ import { toGenericOSName } from '../../lib/utilities';
 import config from '../../lib/config';
 import {
   PairingChannelClient,
+  PairingFailureCause,
+  toFailureCause,
   toRemoteMetadata,
 } from '../../lib/channels/pairing-channel';
 import { OAuthError } from '../../lib/oauth';
@@ -29,6 +31,7 @@ import {
 } from './pairing-request-validation';
 import * as Sentry from '@sentry/browser';
 import { buildPairUrl } from '../../lib/pairing/pair-url';
+import { setPairingChannelId } from '../../lib/pairing-channel-params';
 
 const PAIR_HEARTBEAT_INTERVAL = 1000;
 
@@ -59,6 +62,13 @@ export enum AuthorityState {
 }
 
 /**
+ * Which pairing protocol an authority is running. Decided by the URL Firefox
+ * opened: version 2 lands on `/pair/authority/*`, version 1 on the legacy
+ * `/pair/auth/*` screens.
+ */
+export type PairingVersion = 1 | 2;
+
+/**
  * Authority integration for the device-pairing flow.
  *
  * The "authority" is the already-signed-in Firefox browser that is
@@ -76,7 +86,7 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
 
   private _channel: PairingChannelClient | null = null;
   private _createChannelPromise: Promise<void> | null = null;
-  private _version: number | null = null;
+  private _version: PairingVersion;
   public _iid: string | null = null;
   private _state: AuthorityState | null = null;
 
@@ -87,6 +97,8 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
   private _authAuthorized = false;
   private _cachedChannelId: string | null = null;
   private _supRequest: ValidatedSupplicantRequest | null = null;
+  private _canceledBySupplicant = false;
+  private _failureCause: PairingFailureCause | undefined;
 
   public onSuppAuthorized: (() => void) | null = null;
   public onHeartbeatError: ((err: unknown) => void) | null = null;
@@ -97,9 +109,11 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
     data: ModelDataStore,
     private readonly channelData: ModelDataStore,
     protected readonly storageData: ModelDataStore,
-    public readonly opts: OAuthIntegrationOptions
+    public readonly opts: OAuthIntegrationOptions,
+    pairingVersion: PairingVersion
   ) {
     super(data, storageData, opts, IntegrationType.PairingAuthority);
+    this._version = pairingVersion;
     this._iid = crypto.randomUUID();
     console.info('Created new PairingAuthorityIntegration', this._iid);
   }
@@ -115,8 +129,25 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
     return this._state;
   }
 
+  get pairingVersion(): PairingVersion {
+    return this._version;
+  }
+
   hasChannel() {
     return this._channel !== null;
+  }
+
+  /**
+   * True once the supplicant has said it cancelled. The channel closing is the
+   * same event either way, so this is the only thing that separates a cancel
+   * from a pairing that ran out of time.
+   */
+  get canceledBySupplicant(): boolean {
+    return this._canceledBySupplicant;
+  }
+
+  get failureCause(): PairingFailureCause | undefined {
+    return this._failureCause;
   }
 
   /**
@@ -127,13 +158,15 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
     if (!this._channel?.channelId || !this._channel?.channelKey) {
       throw new Error('Cannot build a pair URL before the channel is created.');
     }
-    // Shared with the supplicant's deep link back into Firefox, so the URL we
-    // encode and the URL we hand off can never disagree.
-    return buildPairUrl({
+    // Shared with the supplicant's deep link back into Firefox, so the channel
+    // we encode and the channel we hand off can never disagree.
+    const url = buildPairUrl({
       channelId: this._channel.channelId,
       channelKey: this._channel.channelKey,
       version: v,
     });
+    // Marketing attribution for v2 QR scans; the query goes before the fragment.
+    return v === '2' ? url.replace('#', '?utm_content=DTM_SYNC_PAIR_V2#') : url;
   }
 
   async createChannel(): Promise<void> {
@@ -151,6 +184,8 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
     const channel = new PairingChannelClient();
     this._channel = channel;
     this._version = 2; // Only pairing v2 creates the authority channel
+    this._canceledBySupplicant = false;
+    this._failureCause = undefined;
 
     channel.addEventListener('connected', this.handleConnected);
     channel.addEventListener('close', this.handleClose);
@@ -163,13 +198,19 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
       'remote:pair:supp:authorize',
       this.handleSuppAuthorize
     );
+    channel.addEventListener('remote:pair:supp:cancel', this.handleSuppCancel);
 
     this._createChannelPromise = channel
       .create(config.pairing.serverBaseUri)
+      .then(() => {
+        if (channel.channelId) {
+          setPairingChannelId(channel.channelId);
+        }
+      })
       .catch((err) => {
         // A create the browser cut short on the page's way out is no failure.
         if (!channel.isUnloading) {
-          this.fail(err);
+          this.fail(err, toFailureCause(channel.closeReason));
         }
         // Reset _channel so a subsequent createChannel() call can retry.
         this._channel = null;
@@ -189,14 +230,22 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
    * guard here.
    */
   private handleClose = () => {
-    this.fail({
-      errno: 1006,
-      message: 'Connection to remote device closed, please try again',
-    });
+    // Only the peer's TLS close_notify reaches here as a `close`; a socket
+    // that died arrives as an `error`.
+    this.fail(
+      {
+        errno: 1006,
+        message: 'Connection to remote device closed, please try again',
+      },
+      'peer_closed'
+    );
   };
 
   private handleChannelError = (event: Event) => {
-    this.fail((event as CustomEvent).detail);
+    this.fail(
+      (event as CustomEvent).detail,
+      toFailureCause(this._channel?.closeReason)
+    );
   };
 
   private setState(state: AuthorityState): void {
@@ -208,13 +257,24 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
     this.onStateChange?.(state);
   }
 
-  private fail(err: unknown): void {
+  private fail(err: unknown, cause: PairingFailureCause = 'error'): void {
     if (
       this._state &&
       PairingAuthorityIntegration.TERMINAL_STATES.has(this._state)
     ) {
       return;
     }
+    this._failureCause = cause;
+    // Captured for the breadcrumbs leading up to the failure, which telemetry
+    // does not carry.
+    Sentry.captureMessage('Pairing authority failed', {
+      level: 'warning',
+      tags: {
+        'pairing.failure_cause': cause,
+        'pairing.state': this._state,
+        'pairing.canceled_by_peer': this._canceledBySupplicant,
+      },
+    });
     this.setState(AuthorityState.Failed);
     this.onError?.(normalizeError(err));
   }
@@ -324,6 +384,19 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
         this.setState(AuthorityState.Complete);
       }
     }
+  };
+
+  /**
+   * The supplicant user cancelled. Failing here rather than waiting for the
+   * channel to close keeps the reason and the failure in the same turn, so the
+   * dead-end screen cannot be routed to before it is known.
+   */
+  private handleSuppCancel = () => {
+    this._canceledBySupplicant = true;
+    this.fail(
+      new Error('Pairing was canceled on the other device'),
+      'peer_closed'
+    );
   };
 
   /**
@@ -590,6 +663,10 @@ export class PairingAuthorityIntegration extends OAuthWebIntegration {
       this._channel.removeEventListener(
         'remote:pair:supp:authorize',
         this.handleSuppAuthorize
+      );
+      this._channel.removeEventListener(
+        'remote:pair:supp:cancel',
+        this.handleSuppCancel
       );
 
       try {

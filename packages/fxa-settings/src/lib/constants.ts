@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
-import popularDomains from 'fxa-shared/email/popularDomains.json';
+import { popularDomains } from '@fxa/shared/email';
 
 // TODO: Cull unused constants
 
@@ -68,6 +68,7 @@ export const Constants = {
     'profile:display_name',
     'profile:email',
     'profile:uid',
+    'profile:avatar',
   ],
   OAUTH_OLDSYNC_SCOPE: 'https://identity.mozilla.com/apps/oldsync',
   OAUTH_WEBCHANNEL_REDIRECT:
@@ -82,6 +83,7 @@ export const Constants = {
   RELIER_FF_CLIENT_RELAY_SERVICE_NAME: 'Firefox Relay',
   RELIER_FF_CLIENT_SMART_WINDOW_SERVICE_NAME: 'Firefox Smart Window',
   RELIER_FF_CLIENT_VPN_SERVICE_NAME: 'Mozilla VPN',
+  RELIER_FF_CLIENT_MONITOR_SERVICE_NAME: 'Mozilla Monitor',
 
   RELIER_KEYS_LENGTH: 32,
   RELIER_KEYS_CONTEXT_INFO_PREFIX: 'identity.mozilla.com/picl/v1/oauth/',
@@ -219,7 +221,7 @@ export const Constants = {
   FIREFOX_MOBILE_DOWNLOAD_URL:
     'https://www.mozilla.org/firefox/browsers/mobile/',
 
-  STORAGE_REACT_EXPERIMENT: 'experiment.generalizedReactApp',
-
-  SYNC_SUMO_URL: 'https://support.mozilla.org/kb/how-do-i-set-sync-my-computer'
+  PAIR_WITHOUT_QR_SUMO_URL:
+    'https://support.mozilla.org/kb/connect-firefox-another-device-without-qr-code',
+  SYNC_SUMO_URL: 'https://support.mozilla.org/kb/how-do-i-set-sync-my-computer',
 };

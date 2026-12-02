@@ -783,6 +783,141 @@ describe('sendSigninNotifications', () => {
     });
   });
 
+  // account.signed is desktop Sync; account.login is mobile Sync.
+  describe.each(['account.signed', 'account.login'])(
+    'password step of a Sync passkey sign-in with %s stashed',
+    (stashedSignal) => {
+      beforeEach(() => {
+        sessionToken.verificationMethodValue = 'passkey';
+        metricsContext.getStashed.mockResolvedValue({
+          flowCompleteSignal: stashedSignal,
+          flowType: 'login',
+          authMethod: 'passkey',
+        });
+      });
+
+      it('reads the stash for the session token', async () => {
+        await sendSigninNotifications(
+          request,
+          accountRecord,
+          sessionToken,
+          undefined
+        );
+
+        expect(metricsContext.getStashed).toHaveBeenCalledWith(sessionToken);
+      });
+
+      it(`does not replace the ${stashedSignal} flow signal`, async () => {
+        await sendSigninNotifications(
+          request,
+          accountRecord,
+          sessionToken,
+          undefined
+        );
+
+        expect(metricsContext.setFlowCompleteSignal).not.toHaveBeenCalled();
+      });
+
+      it('does not emit account.login or complete the flow', async () => {
+        await sendSigninNotifications(
+          request,
+          accountRecord,
+          sessionToken,
+          undefined
+        );
+
+        expect(log.activityEvent).not.toHaveBeenCalled();
+        expect(log.flowEvent).not.toHaveBeenCalled();
+      });
+
+      it('does not record a second account.login security event', async () => {
+        await sendSigninNotifications(
+          request,
+          accountRecord,
+          sessionToken,
+          undefined
+        );
+
+        expect(db.securityEvent).not.toHaveBeenCalled();
+      });
+
+      it('does not notify attached services of a second login', async () => {
+        await sendSigninNotifications(
+          request,
+          accountRecord,
+          sessionToken,
+          undefined
+        );
+
+        expect(log.notifyAttachedServices).not.toHaveBeenCalled();
+      });
+    }
+  );
+
+  describe('password step of a non-Sync passkey sign-in', () => {
+    beforeEach(() => {
+      sessionToken.verificationMethodValue = 'passkey';
+      metricsContext.getStashed.mockResolvedValue({
+        flowId: 'f'.repeat(64),
+        flowBeginTime: 1_700_000_000_000,
+      });
+    });
+
+    it('sets the account.login flow signal', async () => {
+      await sendSigninNotifications(
+        request,
+        accountRecord,
+        sessionToken,
+        undefined
+      );
+
+      expect(metricsContext.setFlowCompleteSignal).toHaveBeenCalledWith(
+        'account.login',
+        'login',
+        'passkey'
+      );
+    });
+
+    it('records the account.login security event with the passkey method', async () => {
+      await sendSigninNotifications(
+        request,
+        accountRecord,
+        sessionToken,
+        undefined
+      );
+
+      expect(db.securityEvent).toHaveBeenCalledTimes(1);
+      expect(db.securityEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'account.login',
+          additionalInfo: expect.objectContaining({ method: 'passkey' }),
+        })
+      );
+    });
+
+    it('does not notify attached services of a second login', async () => {
+      await sendSigninNotifications(
+        request,
+        accountRecord,
+        sessionToken,
+        undefined
+      );
+
+      expect(log.notifyAttachedServices).not.toHaveBeenCalled();
+    });
+  });
+
+  it('does not read the stash for a password session', async () => {
+    await sendSigninNotifications(
+      request,
+      accountRecord,
+      sessionToken,
+      undefined
+    );
+
+    expect(metricsContext.getStashed).not.toHaveBeenCalled();
+  });
+
   it('emits correct notifications when no verifications are required', () => {
     return sendSigninNotifications(
       request,
@@ -1029,6 +1164,29 @@ describe('sendSigninNotifications', () => {
     });
   });
 
+  describe('when signing in with an unverified account and email-otp', () => {
+    it('sends a code built from the account emailCode', async () => {
+      mocks.mockOAuthClientInfo();
+      accountRecord.primaryEmail.isVerified = false;
+      accountRecord.primaryEmail.emailCode = 'emailVerifyCode';
+      sessionToken.tokenVerified = false;
+      sessionToken.tokenVerificationId = 'tokenVerifyCode';
+
+      await sendSigninNotifications(
+        request,
+        accountRecord,
+        sessionToken,
+        'email-otp'
+      );
+
+      expect(fxaMailer.sendVerifyLoginCodeEmail).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: otpUtils.generateOtpCode('emailVerifyCode', otpOptions),
+        })
+      );
+    });
+  });
+
   describe('when signing in with a verified account, session already verified', () => {
     it('emits correct notifications, and sends no emails', () => {
       sessionToken.tokenVerified = true;
@@ -1188,7 +1346,7 @@ describe('sendSigninNotifications', () => {
         expect(fxaMailer.sendVerifyLoginCodeEmail).toHaveBeenCalledTimes(1);
 
         const expectedCode = otpUtils.generateOtpCode(
-          accountRecord.primaryEmail.emailCode,
+          sessionToken.tokenVerificationId,
           otpOptions
         );
         expect(fxaMailer.sendVerifyLoginCodeEmail).toHaveBeenCalledWith(
@@ -1275,6 +1433,7 @@ describe('sendSigninNotifications', () => {
     beforeEach(() => {
       mocks.mockOAuthClientInfo();
       sessionToken.tokenVerified = false;
+      sessionToken.tokenVerificationId = 'tokenVerifyCode';
     });
 
     it('passes service parameter correctly when request wantsKeys', () => {
@@ -1389,6 +1548,7 @@ describe('sendSigninNotifications', () => {
     beforeEach(() => {
       mocks.mockOAuthClientInfo();
       sessionToken.tokenVerified = false;
+      sessionToken.tokenVerificationId = 'tokenVerifyCode';
       request.payload.service = '32aaeb6f1c21316a';
     });
 
@@ -1538,7 +1698,7 @@ describe('sendSigninNotifications', () => {
           expect(fxaMailer.sendVerifyLoginCodeEmail).toHaveBeenCalledTimes(1);
 
           const expectedCode = otpUtils.generateOtpCode(
-            accountRecord.primaryEmail.emailCode,
+            sessionToken.tokenVerificationId,
             otpOptions
           );
           expect(fxaMailer.sendVerifyLoginCodeEmail).toHaveBeenCalledWith(

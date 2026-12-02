@@ -16,6 +16,10 @@ import AppLayout from '../../../components/AppLayout';
 import Banner from '../../../components/Banner';
 import GleanMetrics from '../../../lib/glean';
 import { useGleanView } from '../../../lib/glean/useGleanView';
+import { hasPairingChannelParams } from '../../../lib/pairing-channel-params';
+import { withPlayStoreReferrer } from '../../../lib/pairing/handoff';
+import { getBrowserFamily } from '../../../lib/utilities';
+import { useFtlMsgResolver } from '../../../models';
 
 type PairUnsupportedProps = { error?: string };
 export const viewName = 'pair-unsupported';
@@ -32,10 +36,10 @@ function useDeviceContext() {
     const isMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(ua);
     const isIos = /iPhone|iPad|iPod/i.test(ua);
 
-    // System camera URL: mobile with channel_id/channel_key in the URL hash.
-    const hash = window.location.hash;
-    const isSystemCameraUrl =
-      isMobile && hash.includes('channel_id') && hash.includes('channel_key');
+    // System camera URL: mobile, with a pairing channel in the URL. The
+    // fragment is lifted out of the URL at startup to keep the channel key out
+    // of telemetry, so this asks the capture rather than the live hash.
+    const isSystemCameraUrl = isMobile && hasPairingChannelParams();
 
     // Four mutually exclusive Backbone template branches:
     //   1. Desktop non-Firefox            → "Oops! not using Firefox" + Download CTA
@@ -51,7 +55,9 @@ function useDeviceContext() {
 
     const downloadLink = isIos
       ? 'https://apps.apple.com/app/firefox-private-safe-browser/id989804926'
-      : 'https://play.google.com/store/apps/details?id=org.mozilla.firefox';
+      : withPlayStoreReferrer(
+          'https://play.google.com/store/apps/details?id=org.mozilla.firefox'
+        );
 
     return {
       isDesktopNonFirefox,
@@ -74,22 +80,43 @@ const PairUnsupported = ({ error }: PairUnsupportedProps) => {
     isDesktopFirefoxFallback,
     downloadLink,
   } = useDeviceContext();
+  const ftlMsgResolver = useFtlMsgResolver();
+  const localizedPageTitle = isDesktopNonFirefox
+    ? ftlMsgResolver.getMsg(
+        'pair-unsupported-desktop-non-firefox-page-title',
+        'Firefox required'
+      )
+    : isMobileWithSystemCamera
+      ? ftlMsgResolver.getMsg(
+          'pair-unsupported-system-camera-page-title',
+          'Pair using an app'
+        )
+      : isMobileNoSystemCamera
+        ? ftlMsgResolver.getMsg(
+            'pair-unsupported-mobile-page-title',
+            'Connect your mobile device'
+          )
+        : ftlMsgResolver.getMsg(
+            'pair-unsupported-desktop-firefox-fallback-page-title',
+            'Something went wrong'
+          );
 
   // Emit Glean view events per device context (matches Backbone unsupported.js logView).
   useGleanView(() => {
+    const metrics = { event: { browser_family: getBrowserFamily() } };
     if (isDesktopNonFirefox) {
-      GleanMetrics.cadRedirectDesktop.view();
+      GleanMetrics.cadRedirectDesktop.view(metrics);
     } else if (isMobileWithSystemCamera) {
-      GleanMetrics.cadMobilePairUseApp.view();
+      GleanMetrics.cadMobilePairUseApp.view(metrics);
     } else if (isMobileNoSystemCamera) {
-      GleanMetrics.cadRedirectMobile.view();
+      GleanMetrics.cadRedirectMobile.view(metrics);
     } else {
-      GleanMetrics.cadRedirectDesktop.defaultView();
+      GleanMetrics.cadRedirectDesktop.defaultView(metrics);
     }
   });
 
   return (
-    <AppLayout>
+    <AppLayout title={localizedPageTitle}>
       {error && <Banner type="error" content={{ localizedHeading: error }} />}
 
       {isDesktopNonFirefox && (
@@ -103,7 +130,7 @@ const PairUnsupported = ({ error }: PairUnsupportedProps) => {
               Oops! It looks like you’re not using Firefox.
             </h2>
           </FtlMsg>
-          <div className="flex bg-orange-50 dark:bg-orange-900/30 px-4 py-3 mt-6 rounded-lg mb-4">
+          <div className="flex bg-orange-50 dark:bg-orange-900/30 nova:bg-warning px-4 py-3 mt-6 rounded-lg mb-4">
             <div
               className="bg-icon-warning bg-contain bg-center bg-no-repeat w-6"
               aria-label="Attention:"
@@ -155,7 +182,7 @@ const PairUnsupported = ({ error }: PairUnsupportedProps) => {
             // Inline orange "Oops! not using Firefox" banner for mobile
             // non-Firefox users. Firefox mobile users skip this and go
             // straight to the "Connecting your mobile device" instructions.
-            <div className="flex bg-orange-50 dark:bg-orange-900/30 px-4 py-3 rounded-lg mb-8">
+            <div className="flex bg-orange-50 dark:bg-orange-900/30 nova:bg-warning px-4 py-3 rounded-lg mb-8">
               <div
                 className="bg-icon-warning bg-contain bg-center bg-no-repeat w-10"
                 aria-label="Attention:"

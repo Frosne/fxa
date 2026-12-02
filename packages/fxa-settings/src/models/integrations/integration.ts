@@ -100,6 +100,10 @@ export class GenericIntegration<
     return false;
   }
 
+  isFirefoxClientServiceMonitor() {
+    return false;
+  }
+
   isFirefoxNonSync() {
     return false;
   }
@@ -252,6 +256,14 @@ export class GenericIntegration<
 
   isTrusted() {
     return true;
+  }
+
+  /**
+   * Only an OAuth client can be untrusted. Every other integration is a
+   * first-party Firefox surface.
+   */
+  isUntrusted() {
+    return false;
   }
 
   thirdPartyAuthParams() {

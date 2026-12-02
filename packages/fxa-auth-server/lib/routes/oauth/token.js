@@ -36,11 +36,12 @@ const Joi = require('joi');
 const {
   OAUTH_SCOPE_OLD_SYNC,
   OAUTH_SCOPE_SESSION_TOKEN,
-} = require('fxa-shared/oauth/constants');
+} = require('@fxa/accounts/oauth');
 const { config } = require('../../../config');
-const encrypt = require('fxa-shared/auth/encrypt');
+const encrypt = require('@fxa/shared/crypto');
 const util = require('../../oauth/util');
 const oauthRouteUtils = require('../utils/oauth');
+const { wasNewDeviceEmailSent } = require('../utils/new-device-email-sent');
 const token = require('../../oauth/token');
 const validators = require('../../oauth/validators');
 const { validateRequestedGrant, generateTokens } = require('../../oauth/grant');
@@ -50,7 +51,7 @@ const {
   authenticateClient,
   clientAuthValidators,
 } = require('../../oauth/client');
-const ScopeSet = require('fxa-shared').oauth.scopes;
+const ScopeSet = require('@fxa/accounts/oauth').scopeSetHelpers;
 const OAUTH_DOCS = require('../../../docs/swagger/oauth-api').default;
 const OAUTH_SERVER_DOCS =
   require('../../../docs/swagger/oauth-server-api').default;
@@ -103,6 +104,8 @@ const vpnInDesktopDauBandaid = require('../../oauth/vpn-in-desktop-dau-bandaid')
 const {
   excludeDauCacheKey,
 } = require('../../oauth/desktop-sync-dau-authorization-bandaid');
+const { pairingCodeCacheKey } = require('../../oauth/pairing-code');
+const { MOBILE_OAUTH_NATIVE_CLIENT_IDS } = require('@fxa/accounts/oauth');
 // The client and scope the bandaid targets are fixed product facts, not
 // operational knobs, so they're constants rather than config: Firefox Desktop
 // is the only client that mints a VPN token for every signed-in user, and the
@@ -391,6 +394,23 @@ module.exports = ({
         log.warn('oauth.excludeDau.readFailed', { err: err?.message });
       }
     }
+    // Pick up the pairing verdict left by /oauth/authorization. Only a mobile
+    // client's code can carry one, so everything else skips Redis. Absent key
+    // or a Redis failure means "not a pairing", which only under-counts.
+    if (
+      authServerCacheRedis &&
+      MOBILE_OAUTH_NATIVE_CLIENT_IDS.has(hex(codeObj.clientId))
+    ) {
+      try {
+        const cached = await authServerCacheRedis.get(
+          pairingCodeCacheKey(encrypt.hash(code).toString('hex'))
+        );
+        codeObj.pairing = cached === '1';
+      } catch (err) {
+        statsd?.increment('oauth.pairing.read_failed');
+        log.warn('oauth.pairing.read_failed', { err: err?.message });
+      }
+    }
     return codeObj;
   }
 
@@ -420,6 +440,8 @@ module.exports = ({
       // However, we do allow trusted clients to request additional scopes in the
       // clients allowedScopes property
       if (!tokObj.scope.contains(params.scope)) {
+        const added = params.scope.difference(tokObj.scope);
+        const addedScopes = added.getScopeValues();
         const allowedScopes = ScopeSet.fromArray(
           client.allowedScopes ? client.allowedScopes.split(' ') : []
         ).union(tokObj.scope);
@@ -428,9 +450,23 @@ module.exports = ({
             allowed: tokObj.scope,
             requested: params.scope,
           });
-          throw OauthError.invalidScopes(
-            params.scope.difference(tokObj.scope).getScopeValues()
-          );
+          throw OauthError.invalidScopes(addedScopes);
+        }
+        // Keyed scopes need a verified session, which this grant cannot check.
+        // Check implicants too, since a keyed parent grants its sub-scopes.
+        const keyedImplicants = [];
+        for (const scope of added.getImplicantValues()) {
+          if ((await oauthDB.getScope(scope))?.hasScopedKeys) {
+            keyedImplicants.push(scope);
+          }
+        }
+        const keyedScopes = added.filtered(keyedImplicants).getScopeValues();
+        if (keyedScopes.length) {
+          log.debug('refresh_token.keyedScopeExpansion', {
+            clientId: hex(client.id),
+            scopes: keyedScopes,
+          });
+          throw OauthError.invalidScopes(keyedScopes);
         }
       }
       tokObj.scope = params.scope;
@@ -736,6 +772,11 @@ module.exports = ({
       });
     }
 
+    // The phone redeeming its code is the last step of a device pairing.
+    if (grant.pairing) {
+      statsd.increment('oauth.pairing.completed', { clientId: oauthClientId });
+    }
+
     // Per-(userId, clientId, scope) liveness signal. Sample-gated by
     // FXA_ACCOUNT_ACTIVITY_SAMPLE_RATE (default 0) so the writer can be
     // ramped per environment. One accountActivity row is written per resolved
@@ -759,6 +800,9 @@ module.exports = ({
     // These are internal properties that get stripped before returning to the client.
     tokens._clientId = oauthClientId;
     tokens._uid = uid;
+    if (grant.sessionTokenId) {
+      tokens._sessionTokenId = hex(grant.sessionTokenId);
+    }
     if (grant.existingDeviceId) {
       tokens._existingDeviceId = grant.existingDeviceId;
     }
@@ -812,6 +856,7 @@ module.exports = ({
           delete result._clientId;
           delete result._existingDeviceId;
           delete result._uid;
+          delete result._sessionTokenId;
           return result;
         },
       },
@@ -968,10 +1013,6 @@ module.exports = ({
         },
       },
       handler: async function (req) {
-        // TEMP (FXA-AUTH-2ST diag): if a ValidationError still fires after this,
-        // it's RESPONSE-schema validation (handler ran); if this was never set, it
-        // was REQUEST-payload validation (failAction threw before the handler ran).
-        req.app.oauthTokenHandlerReached = true;
         const sessionToken = req.auth.credentials;
         delete req.headers.authorization;
         let grant;
@@ -1079,6 +1120,15 @@ module.exports = ({
         //   request.auth.credentials.deviceId. skipEmail is a fallback for
         //   sessions without an associated device.
         if (grant.refresh_token) {
+          // A sign-in flow that already emailed about this session leaves a
+          // marker; honour it so the Sync connect doesn't email twice.
+          const alreadyEmailed =
+            scopeSet.contains(OAUTH_SCOPE_OLD_SYNC) &&
+            (await wasNewDeviceEmailSent(
+              authServerCacheRedis,
+              log,
+              grant._sessionTokenId
+            ));
           await oauthRouteUtils.newTokenNotification(
             db,
             mailer,
@@ -1086,7 +1136,7 @@ module.exports = ({
             req,
             grant,
             {
-              skipEmail: isSilentUpgrade,
+              skipEmail: isSilentUpgrade || alreadyEmailed,
               existingDeviceId: grant._existingDeviceId,
               clientId: grant._clientId,
               uid: grantUid,
@@ -1103,6 +1153,7 @@ module.exports = ({
         delete grant._clientId;
         delete grant._existingDeviceId;
         delete grant._uid;
+        delete grant._sessionTokenId;
         delete grant.session_token_id;
 
         // attempt to record metrics, but swallow the error if one is thrown.

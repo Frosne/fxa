@@ -59,9 +59,9 @@ orbs:
 executors:
   # Default node executor with low resources. Useful for running quick / small tasks
   tiny-executor:
-    resource_class: small
+    resource_class: small.gen2
     docker:
-      - image: cimg/node:24.15.0
+      - image: cimg/node:26.13.1
     environment:
       HUSKY_SKIP_INSTALL: 1
 
@@ -70,10 +70,10 @@ executors:
     parameters:
       resource_class:
         type: string
-        default: medium+
+        default: large.gen2
       image:
         type: string
-        default: cimg/node:24.15.0
+        default: cimg/node:26.13.1
     resource_class: << parameters.resource_class >>
     docker:
       - image: << parameters.image >>
@@ -91,11 +91,10 @@ executors:
   # step, and the saving the initial a workspace state.
   build-executor:
     docker:
-      - image: mozilla/fxa-circleci:ci-builder-v10
+      - image: mozilla/fxa-circleci:ci-builder-v13
     environment:
       NODE_ENV: development
       FIRESTORE_EMULATOR_HOST: localhost:9090
-      CUSTOMS_SERVER_URL: none
       HUSKY_SKIP_INSTALL: 1
 
   # Contains minimal image for running common jobs like linting or unit tests.
@@ -104,14 +103,13 @@ executors:
     parameters:
       resource_class:
         type: string
-        default: medium
+        default: medium.gen2
     resource_class: << parameters.resource_class >>
     docker:
-      - image: mozilla/fxa-circleci:ci-test-runner-v10
+      - image: mozilla/fxa-circleci:ci-test-runner-v13
     environment:
       NODE_ENV: development
       FIRESTORE_EMULATOR_HOST: localhost:9090
-      CUSTOMS_SERVER_URL: none
       HUSKY_SKIP_INSTALL: 1
 
   # A minimal image for anything job needs infrastructure. Perfect for integration tests.
@@ -120,10 +118,10 @@ executors:
     parameters:
       resource_class:
         type: string
-        default: large
+        default: large.gen2
     resource_class: << parameters.resource_class >>
     docker:
-      - image: mozilla/fxa-circleci:ci-test-runner-v10
+      - image: mozilla/fxa-circleci:ci-test-runner-v13
       - image: cimg/mysql:8.0
         command: --default-authentication-plugin=mysql_native_password
       - image: jdlk7/firestore-emulator
@@ -133,7 +131,6 @@ executors:
     environment:
       NODE_ENV: development
       FIRESTORE_EMULATOR_HOST: localhost:9090
-      CUSTOMS_SERVER_URL: none
       HUSKY_SKIP_INSTALL: 1
       AUTH_CLOUDTASKS_USE_LOCAL_EMULATOR: true
 
@@ -143,10 +140,10 @@ executors:
     parameters:
       resource_class:
         type: string
-        default: xlarge
+        default: xlarge.gen2
       image:
         type: string
-        default: mozilla/fxa-circleci:ci-functional-test-runner-v10
+        default: mozilla/fxa-circleci:ci-functional-test-runner-v13
     resource_class: << parameters.resource_class >>
     docker:
       - image: << parameters.image >>
@@ -163,6 +160,7 @@ executors:
       FXA_EMAIL_LOG_LEVEL: debug
       RUST_BACKTRACE: 1
       AUTH_FIRESTORE_EMULATOR_HOST: localhost:9090
+      FIRESTORE_EMULATOR_HOST: localhost:9090
       # Needed for sub plat playwright tests
       SUBSCRIPTIONS_PAYPAL_ENABLED: true
       PAYPAL_SANDBOX: true
@@ -189,7 +187,6 @@ executors:
       RECOVERY_PHONE__MAX_UID_PER_NUMBER: 50
       # use test mode except for smoke tests
       RECOVERY_PHONE__TWILIO__CREDENTIAL_MODE: 'test'
-      CUSTOMS_SERVER_URL: none
       HUSKY_SKIP_INSTALL: 1
       AUTH_CLOUDTASKS_USE_LOCAL_EMULATOR: true
       # passwordless otp feature
@@ -205,13 +202,12 @@ executors:
     parameters:
       resource_class:
         type: string
-        default: xlarge
+        default: xlarge.gen2
     resource_class: << parameters.resource_class >>
     docker:
-      - image: mozilla/fxa-circleci:ci-functional-test-runner-v10
+      - image: mozilla/fxa-circleci:ci-functional-test-runner-v13
     environment:
       NODE_ENV: development
-      CUSTOMS_SERVER_URL: none
       HUSKY_SKIP_INSTALL: 1
       # use apiKeys mode and real numbers for smoke tests
       RECOVERY_PHONE__TWILIO__CREDENTIAL_MODE: 'apiKeys'
@@ -321,12 +317,6 @@ commands:
       - run:
           name: Wait for firestore
           command: ./_scripts/check-url.sh localhost:9090;
-
-  wait-for-customs:
-    steps:
-      - run:
-          name: Wait for Customs
-          command: yarn workspace fxa-customs-server start
 
   lint:
     parameters:
@@ -564,7 +554,7 @@ commands:
             docker build . \
                 -f ./project/_dev/docker/ci/Dockerfile \
                 --target << parameters.target >> \
-                -t mozilla/fxa-circleci:ci-<< parameters.target >>-v10
+                -t mozilla/fxa-circleci:ci-<< parameters.target >>-v13
 
   create-fxa-ci-images:
     # Build CI images. Images are built on top of each other. Each is optimized for a specific task.
@@ -593,10 +583,10 @@ commands:
           name: Push CI Images and Extract Yarn Cache
           command: |
             docker login -u $DOCKER_USER_fxa_circleci -p $DOCKER_PASS_fxa_circleci
-            .circleci/docker-copy-cache.sh mozilla/fxa-circleci:ci-builder-v10
-            docker push mozilla/fxa-circleci:ci-test-runner-v10
-            docker push mozilla/fxa-circleci:ci-functional-test-runner-v10
-            docker push mozilla/fxa-circleci:ci-builder-v10
+            .circleci/docker-copy-cache.sh mozilla/fxa-circleci:ci-builder-v13
+            docker push mozilla/fxa-circleci:ci-test-runner-v13
+            docker push mozilla/fxa-circleci:ci-functional-test-runner-v13
+            docker push mozilla/fxa-circleci:ci-builder-v13
             wait
 
   upload_to_gcs:
@@ -631,9 +621,10 @@ commands:
               exit 0
             fi
             FILES=$(find "<< parameters.source >>" -type f -name "*.<< parameters.extension >>")
+            # Fully cached test runs execute nothing and leave no result files; that is not a failure.
             if [ -z "$FILES" ]; then
-              echo "No << parameters.extension >> files found in << parameters.source >>/"
-              exit 1
+              echo "No << parameters.extension >> files found in << parameters.source >>/, nothing to upload."
+              exit 0
             fi
             # In order to be consumed by the ETE Test Metric Pipeline, files need to follow a strict naming convention:
             # {job_number}__{utc_epoch_datetime}__{repository}__{workflow}__{test_suite}__results{-index}.xml
@@ -696,7 +687,7 @@ jobs:
   # use.
   init:
     executor: build-executor
-    resource_class: large
+    resource_class: medium.gen2
     steps:
       - git-checkout
       - provision
@@ -708,7 +699,7 @@ jobs:
         type: string
         default: run-many
     executor: default-executor
-    resource_class: xlarge
+    resource_class: large.gen2
     steps:
       - git-checkout
       - restore-workspace
@@ -722,7 +713,7 @@ jobs:
         type: string
         default: run-many
     executor: default-executor
-    resource_class: small
+    resource_class: medium.gen2
     steps:
       - git-checkout
       - restore-workspace
@@ -737,7 +728,7 @@ jobs:
         default: run-many
       resource_class:
         type: string
-        default: large
+        default: large.gen2
       # Git ref the affected-spec narrowing diffs against (see fxa-auth-server's
       # test-ci.sh, which feeds the changed files to Jest's --findRelatedTests).
       # Set on PR workflows only so honoring suites run just the related specs;
@@ -788,10 +779,7 @@ jobs:
         default: run-many
       resource_class:
         type: string
-        default: large
-      start_customs:
-        type: boolean
-        default: false
+        default: large.gen2
       # Run the (slow, rate-limited) Stripe test-customer sweep. Housekeeping that
       # only needs to happen periodically, so it's enabled on nightly only; PR and
       # tag workflows leave it false so they don't pay the cost on every run.
@@ -812,12 +800,6 @@ jobs:
           # https://github.com/CircleCI-Public/gcp-cli-orb/issues/100
           version: 502.0.0
       - wait-for-infrastructure
-      - run:
-          name: Start customs
-          command: |
-            if [[ "<< parameters.start_customs >>" == "true" ]]; then
-              NODE_ENV=dev yarn workspace fxa-customs-server start
-            fi;
       - run:
           name: Gen keys
           command: |
@@ -942,18 +924,10 @@ jobs:
   stack:
     executor:
       name: functional-test-executor
-      image: mozilla/fxa-circleci:ci-builder-v10
+      image: mozilla/fxa-circleci:ci-builder-v13
     steps:
       - git-checkout
       - provision
-      - run:
-          # The migration patcher imports fxa-shared's build output. Other
-          # callers of wait-for-infrastructure get it from the Build workspace;
-          # this job has none, so build it first. start-services.sh reuses it.
-          name: Build fxa-shared for the migration patcher
-          command: NODE_OPTIONS="--max-old-space-size=7168" npx nx build fxa-shared
-          environment:
-            NODE_ENV: test
       - run:
           name: Add localhost
           command: |
@@ -1073,7 +1047,7 @@ jobs:
 
   update-yarn-cache:
     executor: default-executor
-    resource_class: medium+
+    resource_class: large.gen2
     steps:
       - git-checkout
       - run:
@@ -1120,7 +1094,7 @@ workflows:
             - fail-fast
       - unit-test:
           name: Unit Test (PR)
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           nx_run: affected --base=main --head=$CIRCLE_SHA1
           jest_affected_base: main
           workflow: test_pull_request
@@ -1130,7 +1104,7 @@ workflows:
             - fail-fast
       - integration-test:
           name: Integration Test - Frontends (PR)
-          resource_class: xlarge
+          resource_class: large.gen2
           nx_run: affected --base=main --head=$CIRCLE_SHA1
           projects: --exclude '*,!tag:scope:frontend'
           test_suite: frontends-integration
@@ -1149,8 +1123,7 @@ workflows:
           name: Integration Test - Servers - Auth (PR)
           nx_run: affected --base=main --head=$CIRCLE_SHA1
           projects: --exclude '*,!tag:scope:server:auth'
-          start_customs: true
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           target: -t test-integration
           test_suite: servers-auth-integration
           workflow: test_pull_request
@@ -1160,7 +1133,7 @@ workflows:
           name: Integration Test - Servers - Auth Scripts (PR)
           nx_run: affected --base=main --head=$CIRCLE_SHA1
           projects: --exclude '*,!tag:scope:server:auth'
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           target: -t test-scripts
           test_suite: servers-auth-scripts
           workflow: test_pull_request
@@ -1174,47 +1147,11 @@ workflows:
           workflow: test_pull_request
           requires:
             - Build (PR)
-      # Approval step is to reduce how often we run the functional tests
-      # but still allow them to be run on demand.
-      # No `requires` on this job so it can be approved as soon as a PR
-      # is opened.
-      # Skipped on filtered branches; those auto-run the functional tests.
-      # This allows auto-merge for bot dependency PRs,
-      # and allows devs to auto-run when branches definitely need func tests.
-      - approve-functional-tests:
-          name: Approve Functional Tests (PR)
-          type: approval
-          filters:
-            branches:
-              ignore:
-                - /^dependabot\/.*/
-                - /^func\/.*/
-                - /^blender\/security-bump-.*/
       - playwright-functional-tests:
           name: Firefox Functional Tests - Playwright (PR)
           workflow: test_pull_request
           requires:
             - Build (PR)
-            - Approve Functional Tests (PR)
-          filters:
-            branches:
-              ignore:
-                - /^dependabot\/.*/
-                - /^func\/.*/
-                - /^blender\/security-bump-.*/
-      # Auto-run functional tests (no manual approval) on filtered branches,
-      # so the check reaches a real conclusion instead of hanging pending.
-      - playwright-functional-tests:
-          name: Firefox Functional Tests - Playwright (auto)
-          workflow: test_pull_request
-          requires:
-            - Build (PR)
-          filters:
-            branches:
-              only:
-                - /^dependabot\/.*/
-                - /^func\/.*/
-                - /^blender\/security-bump-.*/
       - on-complete:
           name: Tests Complete (PR)
           stage: Tests
@@ -1227,8 +1164,7 @@ workflows:
             - Integration Test - Servers - Auth (PR)
             - Integration Test - Servers - Auth Scripts (PR)
             - Integration Test - Libraries (PR)
-            # Surface auto-run functional-test failures on bot branches.
-            - Firefox Functional Tests - Playwright (auto)
+            - Firefox Functional Tests - Playwright (PR)
 
   # Triggered by `yarn pr-debug`; never runs on its own. See .circleci/README.md
   stack:
@@ -1324,7 +1260,7 @@ workflows:
           name: Deploy CI Images
           executor:
             name: docker-build-executor
-            image: cimg/node:24.15.0-browsers
+            image: cimg/node:26.13.1-browsers
           filters:
             branches:
               only:
@@ -1366,7 +1302,7 @@ workflows:
             - Init
       - unit-test:
           name: Unit Test
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           workflow: test_and_deploy_tag
           filters:
             branches:
@@ -1378,7 +1314,7 @@ workflows:
             - Build
       - integration-test:
           name: Integration Test - Frontends
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           projects: --exclude '*,!tag:scope:frontend'
           test_suite: frontends-integration
           workflow: test_and_deploy_tag
@@ -1406,8 +1342,7 @@ workflows:
       - integration-test:
           name: Integration Test - Servers - Auth
           projects: --exclude '*,!tag:scope:server:auth'
-          start_customs: true
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           target: -t test-integration
           test_suite: servers-auth-integration
           workflow: test_and_deploy_tag
@@ -1422,7 +1357,7 @@ workflows:
       - integration-test:
           name: Integration Test - Servers - Auth Scripts
           projects: --exclude '*,!tag:scope:server:auth'
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           target: -t test-scripts
           test_suite: servers-auth-scripts
           workflow: test_and_deploy_tag
@@ -1502,14 +1437,14 @@ workflows:
             - Init (nightly)
       - unit-test:
           name: Unit Test (nightly)
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           workflow: nightly
           nx_run: run-many --skipRemoteCache
           requires:
             - Build (nightly)
       - integration-test:
           name: Integration Test - Frontends (nightly)
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           projects: --exclude '*,!tag:scope:frontend'
           test_suite: frontends-integration
           workflow: nightly
@@ -1527,8 +1462,7 @@ workflows:
       - integration-test:
           name: Integration Test - Servers - Auth (nightly)
           projects: --exclude '*,!tag:scope:server:auth'
-          start_customs: true
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           target: -t test-integration
           test_suite: servers-auth-integration
           workflow: nightly
@@ -1539,7 +1473,7 @@ workflows:
       - integration-test:
           name: Integration Test - Servers - Auth Scripts (nightly)
           projects: --exclude '*,!tag:scope:server:auth'
-          resource_class: xlarge
+          resource_class: xlarge.gen2
           target: -t test-scripts
           test_suite: servers-auth-scripts
           workflow: nightly
@@ -1592,7 +1526,7 @@ workflows:
           name: Deploy CI Images (nightly)
           executor:
             name: docker-build-executor
-            image: cimg/node:24.15.0-browsers
+            image: cimg/node:26.13.1-browsers
           # Note, setting force-deploy as true will result in rebuilding the images regardless
           # of whether or not there are package modifications.
           force-deploy: true

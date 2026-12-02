@@ -11,11 +11,12 @@
  * Ported from: fxa-content-server/app/scripts/lib/pairing-channel-client.js
  */
 
-import sentryMetrics from 'fxa-shared/sentry/browser';
+import sentryMetrics from '@fxa/shared/sentry-browser';
 import { RemoteMetadata } from '../types';
 import UAParser from 'ua-parser-js';
 import { toGenericOSName } from '../utilities';
 import { base64urlToBytes, bytesToBase64url } from '../base64url';
+import { CloseReason, ResumableWebSocket } from './resumable-websocket';
 
 // Types
 
@@ -109,6 +110,30 @@ export const PairingChannelErrors = {
 
 export type PairingChannelErrorType = keyof typeof PairingChannelErrors;
 
+/**
+ * fxa-pairing-channel opens its socket with the global WebSocket inside
+ * create() and connect(), and takes no socket option, so swap it for that call.
+ */
+function withResumableWebSocket<T>(start: () => Promise<T>): {
+  result: Promise<T>;
+  socket?: ResumableWebSocket;
+} {
+  const NativeWebSocket = window.WebSocket;
+  let socket: ResumableWebSocket | undefined;
+  window.WebSocket = class extends ResumableWebSocket {
+    constructor(url: string) {
+      super(url, NativeWebSocket);
+      socket = this;
+    }
+  } as unknown as typeof WebSocket;
+  try {
+    const result = start();
+    return { result, socket };
+  } finally {
+    window.WebSocket = NativeWebSocket;
+  }
+}
+
 export class PairingChannelError extends Error {
   readonly errno: number;
   constructor(type: PairingChannelErrorType) {
@@ -128,6 +153,9 @@ export class PairingChannelError extends Error {
  * only signal to match on.
  */
 const CHANNEL_CLOSED_MESSAGE = 'WebSocket unexpectedly closed';
+
+// The TLS 1.3 PSK is one SHA-256 output.
+const PSK_LENGTH = 32;
 
 function isChannelClosedError(err: unknown): boolean {
   return err instanceof Error && err.message === CHANNEL_CLOSED_MESSAGE;
@@ -155,13 +183,42 @@ type PairingChannelSocket = {
    * fxa-pairing-channel's own handle on the socket. It is nulled out when the
    * socket goes away, and the package's `close()` dereferences it unguarded.
    */
-  _connection?: unknown;
+  _connection?: { connected?: Promise<unknown> } | null;
   /** True once fxa-pairing-channel has torn the WebSocket down. */
   readonly closed?: boolean;
 };
 
+/**
+ * Which side a failed pairing was lost on, for telemetry. `peer_closed`: the
+ * other device or the channel server ended the channel. `connection_lost`:
+ * this device's socket died and could not be resumed. `error`: anything else.
+ */
+export type PairingFailureCause = 'peer_closed' | 'connection_lost' | 'error';
+
+export function toFailureCause(closeReason?: CloseReason): PairingFailureCause {
+  switch (closeReason) {
+    // The channel server closed the socket with its own close code, which it
+    // sends when it ends a channel on purpose: the other device left, or the
+    // channel expired.
+    case 'server_closed':
+      return 'peer_closed';
+    // The socket dropped and could not be resumed: no reconnect got through
+    // before the resume window ran out (`resume_expired`), or the server had
+    // not yet issued a resume token to reconnect with (`no_token`).
+    case 'resume_expired':
+    case 'no_token':
+      return 'connection_lost';
+    // `self_closed` (this client hung up) or no close at all: the failure did
+    // not come from the socket.
+    default:
+      return 'error';
+  }
+}
+
 export class PairingChannelClient extends EventTarget {
   private channel: PairingChannelSocket | null = null;
+  private socket?: ResumableWebSocket;
+  private lastCloseReason?: CloseReason;
   private _opening = false;
   private unloading = false;
 
@@ -171,6 +228,11 @@ export class PairingChannelClient extends EventTarget {
    */
   get isUnloading(): boolean {
     return this.unloading;
+  }
+
+  /** How the socket under the channel ended, kept after the socket is gone. */
+  get closeReason(): CloseReason | undefined {
+    return this.socket?.closeReason ?? this.lastCloseReason;
   }
 
   get channelKey() {
@@ -209,7 +271,11 @@ export class PairingChannelClient extends EventTarget {
         /* webpackChunkName: "fxaPairingChannel" */
         'fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js'
       );
-      const channel = await PairingChannel.create(channelServerUri);
+      const { result, socket } = withResumableWebSocket(() =>
+        PairingChannel.create(channelServerUri)
+      );
+      this.attachSocket(socket);
+      const channel = await result;
       this.channel = channel;
 
       this.attachChannel(channel);
@@ -217,9 +283,11 @@ export class PairingChannelClient extends EventTarget {
       this.dispatchEvent(new CustomEvent('connected'));
     } catch (err) {
       if (!this.unloading) {
-        sentryMetrics.captureException(err);
+        this.captureWithCloseReason(err);
         this.dispatchEvent(new CustomEvent('error', { detail: err }));
       }
+      this.detachSocket();
+
       // Rethrow so the caller can tell a failed create from a successful one.
       // Without this the authority resolves as if it had a channel and encodes
       // `channel_id=null` into a QR code the supplicant cannot join.
@@ -252,6 +320,9 @@ export class PairingChannelClient extends EventTarget {
     this.watchPageLifecycle();
     try {
       const psk = base64urlToBytes(channelKey);
+      if (psk.length !== PSK_LENGTH) {
+        throw new PairingChannelError('INVALID_CONFIGURATION');
+      }
 
       // Dynamic import — fxa-pairing-channel UMD bundle exposes PairingChannel.connect()
       // eslint-disable-next-line @typescript-eslint/ban-ts-comment
@@ -261,11 +332,15 @@ export class PairingChannelClient extends EventTarget {
         'fxa-pairing-channel/dist/FxAccountsPairingChannel.babel.umd.js'
       );
 
-      const channel = await FxAccountsPairingChannel.PairingChannel.connect(
-        channelServerUri,
-        channelId,
-        psk
+      const { result, socket } = withResumableWebSocket(() =>
+        FxAccountsPairingChannel.PairingChannel.connect(
+          channelServerUri,
+          channelId,
+          psk
+        )
       );
+      this.attachSocket(socket);
+      const channel = await result;
 
       this.channel = channel;
 
@@ -283,7 +358,7 @@ export class PairingChannelClient extends EventTarget {
       } else if (closed) {
         console.warn('Pairing channel closed before it opened', channelId);
       } else {
-        sentryMetrics.captureException(err);
+        this.captureWithCloseReason(err);
       }
 
       // Report the closed socket under its own errno so a caller reading the
@@ -294,6 +369,8 @@ export class PairingChannelClient extends EventTarget {
       if (!this.unloading) {
         this.dispatchEvent(new CustomEvent('error', { detail }));
       }
+
+      this.detachSocket();
 
       // Rejecting is what lets the caller drop this instance; resolving leaves
       // a client that looks live and blocks every later reopen.
@@ -325,6 +402,7 @@ export class PairingChannelClient extends EventTarget {
 
   async close(): Promise<void> {
     this.unwatchPageLifecycle();
+    this.detachSocket();
     if (!this.channel) {
       return; // Already closed or never opened
     }
@@ -394,7 +472,7 @@ export class PairingChannelClient extends EventTarget {
     if (this.unloading) {
       return;
     }
-    sentryMetrics.captureException((event as CustomEvent).detail);
+    this.captureWithCloseReason((event as CustomEvent).detail);
     this.dispatchEvent(
       new CustomEvent('error', {
         detail: new PairingChannelError('UNEXPECTED_ERROR'),
@@ -408,6 +486,7 @@ export class PairingChannelClient extends EventTarget {
       this.channel = null;
       this.removeChannelListeners(ch);
     }
+    this.detachSocket();
     if (this.unloading) {
       return;
     }
@@ -415,6 +494,8 @@ export class PairingChannelClient extends EventTarget {
   };
 
   private attachChannel(channel: PairingChannelSocket): void {
+    // A failed handshake rejects this; the error event already reports it.
+    channel._connection?.connected?.catch(() => {});
     channel.addEventListener('message', this.handleMessage);
     channel.addEventListener('error', this.handleError);
     channel.addEventListener('close', this.handleClose);
@@ -424,6 +505,36 @@ export class PairingChannelClient extends EventTarget {
     ch.removeEventListener('message', this.handleMessage);
     ch.removeEventListener('error', this.handleError);
     ch.removeEventListener('close', this.handleClose);
+  }
+
+  private captureWithCloseReason(err: Error): void {
+    const reason = this.socket?.closeReason;
+    if (reason) {
+      sentryMetrics.captureException(err, { 'pairing.close_reason': reason });
+    } else {
+      sentryMetrics.captureException(err);
+    }
+  }
+
+  private handleResumed = (event: Event) => {
+    if (this.unloading) {
+      return;
+    }
+    sentryMetrics.captureMessage('Pairing socket resumed', 'info', {
+      'pairing.resume_attempts': (event as CustomEvent<{ attempts: number }>)
+        .detail.attempts,
+    });
+  };
+
+  private attachSocket(socket?: ResumableWebSocket): void {
+    this.socket = socket;
+    socket?.addEventListener('resumed', this.handleResumed);
+  }
+
+  private detachSocket(): void {
+    this.lastCloseReason = this.closeReason;
+    this.socket?.removeEventListener('resumed', this.handleResumed);
+    this.socket = undefined;
   }
 
   private handleUnload = () => {

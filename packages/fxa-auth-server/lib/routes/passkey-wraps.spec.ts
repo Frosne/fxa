@@ -5,13 +5,15 @@
 import type { Schema } from 'joi';
 import { Container } from 'typedi';
 import { createMock, DeepMocked } from '@golevelup/ts-jest';
+import type { PartialFuncReturn } from '@golevelup/ts-jest';
 import { PasskeyService, V1_WIDTHS } from '@fxa/accounts/passkey';
 import type { Customs, DB } from './passkeys';
-import { AuthLogger } from '../types';
+import { AuthLogger, AuthRequest } from '../types';
 import { AppError, ERRNO } from '@fxa/accounts/errors';
 import { recordSecurityEvent } from './utils/security-event';
 import { passkeyWrapsRoutes } from './passkey-wraps';
 import { ConfigType } from '../../config';
+import type { GleanMetricsType } from '../metrics/glean';
 
 jest.mock('./utils/security-event', () => ({
   recordSecurityEvent: jest.fn(),
@@ -47,6 +49,7 @@ const validPayload = (overrides: Record<string, unknown> = {}) => ({
  */
 const KEYS_CHANGED_AT = 1_700_000_000_000;
 const WRAP_CREATED_AT = KEYS_CHANGED_AT + 10_000;
+const SESSION_CREATED_AT = KEYS_CHANGED_AT + 5_000;
 
 /** The stored row, binary as the repository returns it. */
 const storedWrap = (overrides: Record<string, unknown> = {}) => ({
@@ -61,12 +64,27 @@ const storedWrap = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+type Route = ReturnType<typeof passkeyWrapsRoutes>[number];
+
+const asRequest = (r: PartialFuncReturn<AuthRequest>) =>
+  r as object as AuthRequest;
+
 const config = {
-  passkeys: { enabled: true, passwordlessSyncEnabled: true },
+  passkeys: {
+    enabled: true,
+    passwordlessSyncEnabled: true,
+    prfSalt: 'dGVzdC1wcmYtc2FsdA',
+    requestPrfAtAuthentication: 'all',
+  },
 } as unknown as ConfigType;
 
 const disabledConfig = {
-  passkeys: { enabled: true, passwordlessSyncEnabled: false },
+  passkeys: {
+    enabled: true,
+    passwordlessSyncEnabled: false,
+    prfSalt: 'dGVzdC1wcmYtc2FsdA',
+    requestPrfAtAuthentication: 'all',
+  },
 } as unknown as ConfigType;
 
 describe('passkey wraps routes', () => {
@@ -74,28 +92,41 @@ describe('passkey wraps routes', () => {
   let db: DeepMocked<DB>;
   let customs: DeepMocked<Customs>;
   let service: DeepMocked<PasskeyService>;
+  let glean: DeepMocked<GleanMetricsType>;
 
   const buildRoute = (cfg: ConfigType = config) =>
-    passkeyWrapsRoutes(customs, db, cfg, log).find(
+    passkeyWrapsRoutes(customs, db, cfg, log, glean).find(
       (r) => r.path === '/passkey/wraps' && r.method === 'POST'
-    ) as any;
+    ) as Route;
 
   async function run(
     payload: Record<string, unknown> = validPayload(),
     // An options object so a test can pass no binding at all; a positional
     // default would swallow `undefined` and assert nothing.
-    { cid }: { cid?: string } = { cid: CREDENTIAL_ID }
+    // `reauthed` drives `authAt` relative to `createdAt`; the predicate itself
+    // is unit-tested in session-reauth.spec.ts.
+    { cid, reauthed = true }: { cid?: string; reauthed?: boolean } = {
+      cid: CREDENTIAL_ID,
+    }
   ) {
     const route = buildRoute();
-    const request = {
+    const request = asRequest({
       headers: { 'user-agent': 'test-agent' },
-      auth: { credentials: { uid: UID, id: 'session-token-id', cid } },
+      auth: {
+        credentials: {
+          uid: UID,
+          id: 'session-token-id',
+          cid,
+          createdAt: SESSION_CREATED_AT,
+          authAt: reauthed ? SESSION_CREATED_AT + 1_000 : SESSION_CREATED_AT,
+        },
+      },
       payload,
       app: {
         clientAddress: '127.0.0.1',
         geo: { location: { country: 'United States', countryCode: 'US' } },
       },
-    };
+    });
     return route.handler(request);
   }
 
@@ -108,6 +139,13 @@ describe('passkey wraps routes', () => {
       keysChangedAt: KEYS_CHANGED_AT,
     } as Awaited<ReturnType<DB['account']>>);
     customs = createMock<Customs>();
+    glean = createMock<GleanMetricsType>({
+      passkey: {
+        wrapCreateSuccess: jest.fn(),
+        wrapRetrieveSuccess: jest.fn(),
+        wrapRetrieveError: jest.fn(),
+      },
+    });
     service = createMock<PasskeyService>();
     service.storePasskeyWrap.mockResolvedValue('created');
     service.getPasskeyWrap.mockResolvedValue(
@@ -153,6 +191,64 @@ describe('passkey wraps routes', () => {
       );
     });
 
+    it('emits wrap_create_success on a new wrap', async () => {
+      await run();
+
+      expect(glean.passkey.wrapCreateSuccess).toHaveBeenCalledTimes(1);
+    });
+
+    it('records only wrap_created on a plain insert', async () => {
+      await run();
+
+      expect(recordSecurityEvent).not.toHaveBeenCalledWith(
+        'account.passkey.wrap_invalidated',
+        expect.anything()
+      );
+    });
+
+    it('records wrap_invalidated then wrap_created when a stale wrap is replaced', async () => {
+      service.storePasskeyWrap.mockResolvedValue('replaced');
+
+      const result = await run();
+
+      expect(result).toEqual({ created: true });
+      expect(
+        jest.mocked(recordSecurityEvent).mock.calls.map(([name]) => name)
+      ).toEqual([
+        'account.passkey.wrap_invalidated',
+        'account.passkey.wrap_created',
+      ]);
+    });
+
+    it('still records wrap_created and reports created when the wrap_invalidated write fails', async () => {
+      service.storePasskeyWrap.mockResolvedValue('replaced');
+      jest
+        .mocked(recordSecurityEvent)
+        .mockRejectedValueOnce(new Error('db is down'));
+
+      const result = await run();
+
+      expect(result).toEqual({ created: true });
+      expect(
+        jest.mocked(recordSecurityEvent).mock.calls.map(([name]) => name)
+      ).toEqual([
+        'account.passkey.wrap_invalidated',
+        'account.passkey.wrap_created',
+      ]);
+    });
+
+    it('records only wrap_invalidated and reports not created when a concurrent request inserted the wrap', async () => {
+      service.storePasskeyWrap.mockResolvedValue('invalidated');
+
+      const result = await run();
+
+      expect(result).toEqual({ created: false });
+      expect(
+        jest.mocked(recordSecurityEvent).mock.calls.map(([name]) => name)
+      ).toEqual(['account.passkey.wrap_invalidated']);
+      expect(glean.passkey.wrapCreateSuccess).not.toHaveBeenCalled();
+    });
+
     // Returned bare rather than through the toolkit, so Hapi's default 200
     // applies; only the 201 needs an explicit code.
     it('reports an unchanged wrap without re-emitting the event', async () => {
@@ -161,16 +257,30 @@ describe('passkey wraps routes', () => {
       const result = await run();
 
       expect(result).toEqual({ created: false });
-      expect(recordSecurityEvent).not.toHaveBeenCalledWith(
-        'account.passkey.wrap_created',
-        expect.anything()
+      expect(recordSecurityEvent).not.toHaveBeenCalled();
+      expect(glean.passkey.wrapCreateSuccess).not.toHaveBeenCalled();
+    });
+
+    // A passkey sign-in, or a step-up on that session, mints a bound token
+    // without ever checking the password.
+    it('refuses a session with no password reauth since creation', async () => {
+      await expect(
+        run(validPayload(), { cid: CREDENTIAL_ID, reauthed: false })
+      ).rejects.toMatchObject({
+        output: { statusCode: 401 },
+        errno: ERRNO.PASSWORD_REAUTH_REQUIRED,
+      });
+      expect(service.storePasskeyWrap).not.toHaveBeenCalled();
+      expect(recordSecurityEvent).toHaveBeenCalledWith(
+        'account.passkey.wrap_creation_failure',
+        expect.objectContaining({ db, request: expect.any(Object) })
       );
     });
 
     it('refuses a token minted for a different credential', async () => {
       await expect(
         run(validPayload(), { cid: 'some-other-cred' })
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ errno: ERRNO.INVALID_MFA_TOKEN });
       expect(service.storePasskeyWrap).not.toHaveBeenCalled();
     });
 
@@ -274,20 +384,22 @@ describe('passkey wraps routes', () => {
 
   describe('GET /passkey/wraps/{credentialId}', () => {
     const buildGetRoute = (cfg: ConfigType = config) =>
-      passkeyWrapsRoutes(customs, db, cfg, log).find(
+      passkeyWrapsRoutes(customs, db, cfg, log, glean).find(
         (r) => r.path === '/passkey/wraps/{credentialId}' && r.method === 'GET'
-      ) as any;
+      ) as Route;
 
     const runGet = (
       params = { credentialId: CREDENTIAL_ID },
       { cid }: { cid?: string } = { cid: CREDENTIAL_ID }
     ) =>
-      buildGetRoute().handler({
-        headers: { 'user-agent': 'test-agent' },
-        auth: { credentials: { uid: UID, id: 'session-token-id', cid } },
-        params,
-        app: { clientAddress: '127.0.0.1' },
-      });
+      buildGetRoute().handler(
+        asRequest({
+          headers: { 'user-agent': 'test-agent' },
+          auth: { credentials: { uid: UID, id: 'session-token-id', cid } },
+          params,
+          app: { clientAddress: '127.0.0.1' },
+        })
+      );
 
     it('returns the envelope base64url-encoded, with its createdAt', async () => {
       await expect(runGet()).resolves.toEqual({
@@ -349,6 +461,35 @@ describe('passkey wraps routes', () => {
       );
     });
 
+    it('emits wrap_retrieve_success on a returned envelope', async () => {
+      await runGet();
+
+      expect(glean.passkey.wrapRetrieveSuccess).toHaveBeenCalledTimes(1);
+      expect(glean.passkey.wrapRetrieveError).not.toHaveBeenCalled();
+    });
+
+    it('does not emit wrap_retrieve_error when the passkey has no wrap', async () => {
+      service.getPasskeyWrap.mockRejectedValue(AppError.passkeyWrapNotFound());
+
+      await expect(runGet()).rejects.toMatchObject({
+        errno: ERRNO.PASSKEY_WRAP_NOT_FOUND,
+      });
+      expect(glean.passkey.wrapRetrieveError).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['an unknown passkey', AppError.passkeyNotFound()],
+      ['an unexpected error', new Error('db down')],
+    ])(
+      'emits wrap_retrieve_error when the fetch throws %s',
+      async (_case, err) => {
+        service.getPasskeyWrap.mockRejectedValue(err);
+
+        await expect(runGet()).rejects.toBe(err);
+        expect(glean.passkey.wrapRetrieveError).toHaveBeenCalledTimes(1);
+      }
+    );
+
     it('records a wrap_retrieval_failure event when the fetch throws', async () => {
       service.getPasskeyWrap.mockRejectedValue(AppError.passkeyWrapNotFound());
 
@@ -374,6 +515,8 @@ describe('passkey wraps routes', () => {
         'account.passkey.wrap_retrieval_failure',
         expect.objectContaining({ db, request: expect.any(Object) })
       );
+      expect(glean.passkey.wrapRetrieveError).toHaveBeenCalledTimes(1);
+      expect(glean.passkey.wrapRetrieveSuccess).not.toHaveBeenCalled();
     });
 
     it('records a wrap_retrieval_failure event for an unbound token', async () => {
@@ -385,6 +528,7 @@ describe('passkey wraps routes', () => {
         'account.passkey.wrap_retrieval_failure',
         expect.objectContaining({ db, request: expect.any(Object) })
       );
+      expect(glean.passkey.wrapRetrieveError).toHaveBeenCalledTimes(1);
     });
 
     it('surfaces the fetch error even when the audit write fails', async () => {
@@ -457,10 +601,10 @@ describe('passkey wraps routes', () => {
 
     // `payload: false` is load-bearing: the mfa scheme implements no payload
     // method, and Hapi refuses to register the route without the opt-out.
-    it('requires an mfa:passkey token', () => {
+    it('requires an mfa:passkey:wraps token', () => {
       expect(buildGetRoute().options.auth).toEqual({
         strategy: 'mfa',
-        scope: ['mfa:passkey'],
+        scope: ['mfa:passkey:wraps'],
         payload: false,
       });
     });
@@ -475,7 +619,7 @@ describe('passkey wraps routes', () => {
       let schema: Schema;
 
       beforeEach(() => {
-        schema = buildGetRoute().options.validate.params;
+        schema = buildGetRoute().options.validate.params as Schema;
       });
 
       it('accepts a base64url credential id', () => {
@@ -498,24 +642,26 @@ describe('passkey wraps routes', () => {
 
   describe('DELETE /passkey/wraps/{credentialId}', () => {
     const buildDeleteRoute = (cfg: ConfigType = config) =>
-      passkeyWrapsRoutes(customs, db, cfg, log).find(
+      passkeyWrapsRoutes(customs, db, cfg, log, glean).find(
         (r) =>
           r.path === '/passkey/wraps/{credentialId}' && r.method === 'DELETE'
-      ) as any;
+      ) as Route;
 
     const runDelete = (
       params = { credentialId: CREDENTIAL_ID },
       { cid }: { cid?: string } = { cid: CREDENTIAL_ID }
     ) =>
-      buildDeleteRoute().handler({
-        headers: { 'user-agent': 'test-agent' },
-        auth: { credentials: { uid: UID, id: 'session-token-id', cid } },
-        params,
-        app: {
-          clientAddress: '127.0.0.1',
-          geo: { location: { country: 'United States', countryCode: 'US' } },
-        },
-      });
+      buildDeleteRoute().handler(
+        asRequest({
+          headers: { 'user-agent': 'test-agent' },
+          auth: { credentials: { uid: UID, id: 'session-token-id', cid } },
+          params,
+          app: {
+            clientAddress: '127.0.0.1',
+            geo: { location: { country: 'United States', countryCode: 'US' } },
+          },
+        })
+      );
 
     it('removes the wrap and reports it as deleted', async () => {
       await expect(runDelete()).resolves.toEqual({ deleted: true });
@@ -626,10 +772,10 @@ describe('passkey wraps routes', () => {
       });
     });
 
-    it('requires an mfa:passkey token', () => {
+    it('requires an mfa:passkey:wraps token', () => {
       expect(buildDeleteRoute().options.auth).toEqual({
         strategy: 'mfa',
-        scope: ['mfa:passkey'],
+        scope: ['mfa:passkey:wraps'],
         payload: false,
       });
     });
@@ -642,10 +788,10 @@ describe('passkey wraps routes', () => {
   });
 
   describe('route configuration', () => {
-    it('requires an mfa:passkey token', () => {
+    it('requires an mfa:passkey:wraps token', () => {
       expect(buildRoute().options.auth).toEqual({
         strategy: 'mfa',
-        scope: ['mfa:passkey'],
+        scope: ['mfa:passkey:wraps'],
         payload: false,
       });
     });
@@ -657,13 +803,14 @@ describe('passkey wraps routes', () => {
     it('refuses to serve when the passwordless sync flag is off', () => {
       const routes = passkeyWrapsRoutes(
         customs,
-        db as any,
+        db,
         disabledConfig,
-        log
+        log,
+        glean
       );
       const route = routes.find(
         (r) => r.path === '/passkey/wraps' && r.method === 'POST'
-      ) as any;
+      ) as Route;
 
       expect(() => route.options.pre[0].method()).toThrow();
     });
@@ -673,7 +820,7 @@ describe('passkey wraps routes', () => {
     let schema: Schema;
 
     beforeEach(() => {
-      schema = buildRoute().options.validate.payload;
+      schema = buildRoute().options.validate.payload as Schema;
     });
 
     it('accepts a well-formed payload', () => {

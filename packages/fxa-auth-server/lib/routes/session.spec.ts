@@ -14,6 +14,7 @@ const crypto = require('crypto');
 const { getRoute } = require('../../test/routes_helpers');
 const knownIpLocation = require('../../test/known-ip-location');
 const mocks = require('../../test/mocks');
+const { computeSessionTokenHandle } = require('./utils/session-token-handle');
 const { AppError: error } = require('@fxa/accounts/errors');
 const otplib = require('otplib');
 const gleanMock = mocks.mockGlean();
@@ -32,6 +33,9 @@ function makeRoutes(options: any = {}) {
   const config = options.config || {};
   config.oauth = config.oauth || {};
   config.smtp = config.smtp || {};
+  config.sessionTokenHandle = config.sessionTokenHandle || {
+    key: 'test-session-token-handle-key',
+  };
   const db = options.db || mocks.mockDB();
   const log = options.log || createMock<AuthLogger>();
   const mailer = options.mailer || mocks.mockMailer();
@@ -91,7 +95,8 @@ function makeRoutes(options: any = {}) {
     push,
     customs,
     glean,
-    statsd
+    statsd,
+    options.authServerCacheRedis
   );
 }
 
@@ -421,6 +426,7 @@ describe('/session/reauth', () => {
     db: any,
     mailer: any,
     signinUtils: any,
+    statsd: any,
     routes: any,
     route: any,
     request: any,
@@ -428,6 +434,7 @@ describe('/session/reauth', () => {
 
   beforeEach(() => {
     log = createMock<AuthLogger>();
+    statsd = createMock<StatsD>();
     config = {};
     customs = {
       checkAuthenticated: () => {
@@ -443,7 +450,15 @@ describe('/session/reauth', () => {
     mocks.mockOAuthClientInfo();
     signinUtils = require('./utils/signin')(log, config, customs, db, mailer);
     SessionToken = require('../tokens/index')(log, config).SessionToken;
-    routes = makeRoutes({ log, config, customs, db, mailer, signinUtils });
+    routes = makeRoutes({
+      log,
+      config,
+      customs,
+      db,
+      mailer,
+      signinUtils,
+      statsd,
+    });
     route = getRoute(routes, '/session/reauth');
     request = mocks.mockRequest({
       log: log,
@@ -697,6 +712,31 @@ describe('/session/reauth', () => {
     );
   });
 
+  it('returns INCORRECT_EMAIL_CASE when the email differs and originalLoginEmail is unset', async () => {
+    signinUtils.checkPassword = jest.fn().mockResolvedValue(false);
+    signinUtils.checkEmailAddress = jest.fn().mockResolvedValue(true);
+    request.payload.email = 'primary@example.com';
+
+    await expect(runTest(route, request)).rejects.toMatchObject({
+      errno: error.ERRNO.INCORRECT_EMAIL_CASE,
+    });
+  });
+
+  it('returns INCORRECT_PASSWORD for a wrong password when originalLoginEmail is set', async () => {
+    signinUtils.checkPassword = jest.fn().mockResolvedValue(false);
+    signinUtils.checkEmailAddress = jest.fn().mockResolvedValue(true);
+    request.payload.email = 'primary@example.com';
+    request.payload.originalLoginEmail = 'primary@example.com';
+
+    await expect(runTest(route, request)).rejects.toMatchObject({
+      errno: error.ERRNO.INCORRECT_PASSWORD,
+    });
+    expect(statsd.increment).toHaveBeenCalledWith(
+      'account.password.signupSaltRetry.failed',
+      { route: 'reauth' }
+    );
+  });
+
   it('can refuse reauth for selected OAuth clients', async () => {
     const route = getRoute(
       makeRoutes({
@@ -721,6 +761,43 @@ describe('/session/reauth', () => {
       output: { statusCode: 503 },
       errno: error.ERRNO.DISABLED_CLIENT_ID,
     });
+  });
+
+  it('rejects a verified AAL1 session when the account requires TOTP', async () => {
+    db.totpToken = jest.fn().mockResolvedValue({
+      verified: true,
+      enabled: true,
+    });
+    signinUtils.checkPassword = jest.fn(() => Promise.resolve(true));
+    signinUtils.createKeyFetchToken = jest.fn(() => {
+      throw new Error('should not be called');
+    });
+
+    await expect(runTest(route, request)).rejects.toMatchObject({
+      errno: error.ERRNO.INSUFFICIENT_AAL,
+    });
+    expect(signinUtils.checkPassword).toHaveBeenCalledTimes(0);
+    expect(signinUtils.createKeyFetchToken).toHaveBeenCalledTimes(0);
+  });
+
+  it('rejects an unverified AAL1 session when the account requires TOTP', async () => {
+    db.totpToken = jest.fn().mockResolvedValue({
+      verified: true,
+      enabled: true,
+    });
+    signinUtils.checkPassword = jest.fn(() => Promise.resolve(true));
+    request.auth.credentials = await SessionToken.fromHex(hexString(16), {
+      email: TEST_EMAIL,
+      uid: TEST_UID,
+      createdAt: 12345678,
+      emailVerified: true,
+      tokenVerificationId: hexString(16),
+    });
+
+    await expect(runTest(route, request)).rejects.toMatchObject({
+      errno: error.ERRNO.INSUFFICIENT_AAL,
+    });
+    expect(signinUtils.checkPassword).toHaveBeenCalledTimes(0);
   });
 });
 
@@ -747,6 +824,7 @@ describe('/session/destroy', () => {
       credentials: {
         email: 'foo@example.org',
         uid: 'foo',
+        tokenVerified: false,
       },
       log: log,
     });
@@ -785,34 +863,96 @@ describe('/session/destroy', () => {
     });
   });
 
-  it('responds correctly when custom session is destroyed', () => {
-    db.sessionToken = jest.fn(() => {
-      return Promise.resolve({
+  describe('with a custom session token handle', () => {
+    const callerTokenId = 'c'.repeat(64);
+    const otherTokenId = 'a'.repeat(64);
+
+    function requestFor(targetTokenId: string, credentials: any) {
+      db = mocks.mockDB({ email: 'foo@example.org', emailVerified: true });
+      db.sessions = jest.fn(() =>
+        Promise.resolve([{ id: callerTokenId }, { id: otherTokenId }])
+      );
+      route = getRoute(
+        makeRoutes({
+          log,
+          db,
+          accountEventsManager: { recordSecurityEvent: securityEventStub },
+        }),
+        '/session/destroy'
+      );
+      const req = mocks.mockRequest({
+        credentials: {
+          email: 'foo@example.org',
+          uid: 'foo',
+          id: callerTokenId,
+          ...credentials,
+        },
+        log,
+        payload: {
+          customSessionTokenHandle: computeSessionTokenHandle(
+            'test-session-token-handle-key',
+            'foo',
+            targetTokenId
+          ),
+        },
+      });
+      req.route = { path: '/session/destroy' };
+      return req;
+    }
+
+    it('lets an unverified session destroy itself by its own handle', async () => {
+      request = requestFor(callerTokenId, { tokenVerified: false });
+
+      expect(await runTest(route, request)).toEqual({});
+      expect(db.deleteSessionToken).toHaveBeenCalledWith({
+        id: callerTokenId,
         uid: 'foo',
       });
     });
-    request = mocks.mockRequest({
-      credentials: {
-        email: 'foo@example.org',
+
+    it('lets a verified AAL2 session destroy another session', async () => {
+      request = requestFor(otherTokenId, {
+        tokenVerified: true,
+        authenticatorAssuranceLevel: 2,
+      });
+      db.totpToken = jest.fn(() =>
+        Promise.resolve({ verified: true, enabled: true })
+      );
+
+      expect(await runTest(route, request)).toEqual({});
+      expect(db.deleteSessionToken).toHaveBeenCalledWith({
+        id: otherTokenId,
         uid: 'foo',
-      },
-      log: log,
-      payload: {
-        customSessionToken: 'foo',
-      },
+      });
     });
 
-    return runTest(route, request).then((res: any) => {
-      expect(Object.keys(res).length).toBe(0);
+    it('rejects an unverified session that targets another session', async () => {
+      request = requestFor(otherTokenId, { tokenVerified: false });
+
+      await expect(runTest(route, request)).rejects.toMatchObject({
+        errno: error.ERRNO.SESSION_UNVERIFIED,
+      });
+      expect(db.deleteSessionToken).not.toHaveBeenCalled();
+    });
+
+    it('rejects an AAL1 session that targets another session when TOTP is on', async () => {
+      request = requestFor(otherTokenId, {
+        tokenVerified: true,
+        authenticatorAssuranceLevel: 1,
+      });
+      db.totpToken = jest.fn(() =>
+        Promise.resolve({ verified: true, enabled: true })
+      );
+
+      await expect(runTest(route, request)).rejects.toMatchObject({
+        errno: error.ERRNO.INSUFFICIENT_AAL,
+      });
+      expect(db.deleteSessionToken).not.toHaveBeenCalled();
     });
   });
 
-  it('throws on invalid session token', () => {
-    db.sessionToken = jest.fn(() => {
-      return Promise.resolve({
-        uid: 'diff-user',
-      });
-    });
+  it('throws when the handle matches none of the caller sessions', () => {
+    db.sessions = jest.fn(() => Promise.resolve([{ id: 'b'.repeat(64) }]));
     request = mocks.mockRequest({
       credentials: {
         email: 'foo@example.org',
@@ -820,7 +960,7 @@ describe('/session/destroy', () => {
       },
       log: log,
       payload: {
-        customSessionToken: 'foo',
+        customSessionTokenHandle: 'c'.repeat(64),
       },
     });
 
@@ -979,10 +1119,12 @@ describe('/session/verify_code', () => {
     push: any,
     customs: any,
     cadReminders: any,
-    expectedCode: any;
+    expectedCode: any,
+    authServerCacheRedis: any;
 
   function setup(options: any = {}) {
     db = mocks.mockDB({ ...signupCodeAccount, ...options });
+    authServerCacheRedis = { set: jest.fn().mockResolvedValue('OK') };
     log = createMock<AuthLogger>();
     mailer = mocks.mockMailer();
     fxaMailer = installMockFxaMailer();
@@ -1004,10 +1146,16 @@ describe('/session/verify_code', () => {
       cadReminders,
       gleanMock,
       statsd,
+      authServerCacheRedis,
     });
     route = getRoute(routes, '/session/verify_code');
 
-    expectedCode = getExpectedOtpCode({}, signupCodeAccount.emailCode);
+    expectedCode = getExpectedOtpCode(
+      {},
+      options.emailVerified
+        ? signupCodeAccount.tokenVerificationId
+        : signupCodeAccount.emailCode
+    );
 
     request = mocks.mockRequest({
       credentials: {
@@ -1089,6 +1237,12 @@ describe('/session/verify_code', () => {
     expect(args[1].uid).toBe(signupCodeAccount.uid);
     expect(gleanMock.login.verifyCodeConfirmed).toHaveBeenCalledTimes(1);
     expect(fxaMailer.sendNewDeviceLoginEmail).toHaveBeenCalledTimes(1);
+    expect(authServerCacheRedis.set).toHaveBeenCalledWith(
+      'newDeviceEmailSent:sessionTokenId',
+      '1',
+      'EX',
+      300
+    );
   });
 
   it('should succeed even if push notification fails', async () => {
@@ -1120,6 +1274,27 @@ describe('/session/verify_code', () => {
       errno: 183,
       output: { statusCode: 400 },
     });
+  });
+
+  it('rejects a code built from the account emailCode for a verified account', async () => {
+    setup({ emailVerified: true });
+    request.payload.code = getExpectedOtpCode({}, signupCodeAccount.emailCode);
+    await expect(runTest(route, request)).rejects.toMatchObject({
+      errno: 183,
+      output: { statusCode: 400 },
+    });
+    expect(db.verifyTokensWithMethod).not.toHaveBeenCalled();
+  });
+
+  it('rejects any code for a verified account when the session is already verified', async () => {
+    setup({ emailVerified: true });
+    request.auth.credentials.tokenVerificationId = null;
+    request.payload.code = getExpectedOtpCode({}, signupCodeAccount.emailCode);
+    await expect(runTest(route, request)).rejects.toMatchObject({
+      errno: 183,
+      output: { statusCode: 400 },
+    });
+    expect(db.verifyTokensWithMethod).not.toHaveBeenCalled();
   });
 
   it('should verify the account and send post verify email with old sync scope', async () => {
@@ -1302,9 +1477,22 @@ describe('/session/resend_code', () => {
 
     const expectedCode = getExpectedOtpCode(
       {},
-      verifiedAccount.primaryEmail.emailCode
+      signupCodeAccount.tokenVerificationId
     );
     const args = fxaMailer.sendVerifyLoginCodeEmail.mock.calls[0];
     expect(args[0].code).toBe(expectedCode);
+  });
+
+  it('sends no code for a verified account when the session is already verified', async () => {
+    db.account = jest.fn(() => ({
+      uid: 'foo',
+      email: 'foo@example.org',
+      primaryEmail: { isVerified: true, isPrimary: true, emailCode: 'abcdef' },
+    }));
+    request.auth.credentials.tokenVerificationId = null;
+    const response = await runTest(route, request);
+    expect(response).toEqual({});
+    expect(fxaMailer.sendVerifyLoginCodeEmail).not.toHaveBeenCalled();
+    expect(fxaMailer.sendVerifyShortCodeEmail).not.toHaveBeenCalled();
   });
 });

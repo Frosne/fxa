@@ -16,6 +16,7 @@ import {
 import { QueryParams } from '../..';
 import { persistAccount, setCurrentAccount } from '../../lib/storage-utils';
 import { currentAccount, getAccountByUid } from '../../lib/cache';
+import { useLocalStorageSync } from '../../lib/hooks/useLocalStorageSync';
 import { firefox } from '../../lib/channels/firefox';
 import * as MetricsFlow from '../../lib/metrics-flow';
 import GleanMetrics from '../../lib/glean';
@@ -42,7 +43,7 @@ import {
 } from '../../models/contexts/SettingsContext';
 import { AccountStateProvider } from '../../models/contexts/AccountStateContext';
 
-import sentryMetrics from 'fxa-shared/sentry/browser';
+import sentryMetrics from '@fxa/shared/sentry-browser';
 import { flushL10nErrorReports } from '../../lib/l10n-error-reporter';
 // Components
 import LoadingSpinner from 'fxa-react/components/LoadingSpinner';
@@ -52,6 +53,7 @@ import AppLayout from '../AppLayout';
 import { PromoQrMobile } from '../PromoQrMobile';
 import { hardNavigate } from 'fxa-react/lib/utils';
 import { registerNavigate } from '../../lib/utilities';
+import { getPairingChannelHashParams } from '../../lib/pairing-channel-params';
 
 // Pages
 const SignupConfirmedSync = lazy(
@@ -60,7 +62,10 @@ const SignupConfirmedSync = lazy(
 const ServiceWelcome = lazy(
   () => import('../../pages/PostVerify/ServiceWelcome')
 );
-const IndexContainer = lazy(() => import('../../pages/Index/container'));
+const UpdateFirefox = lazy(() => import('../../pages/UpdateFirefox'));
+const IndexContainer = lazy(
+  () => import(/* webpackChunkName: "Index" */ '../../pages/Index/container')
+);
 const Clear = lazy(() => import('../../pages/Clear'));
 
 const InlineTotpSetupContainer = lazy(
@@ -142,9 +147,6 @@ const SignupConfirmed = lazy(
   () => import('../../pages/Signup/SignupConfirmed')
 );
 const WebChannelExample = lazy(() => import('../../pages/WebChannelExample'));
-const PocDeepLink = lazy(() => import('../../pages/PocDeepLink'));
-const PocPairInit = lazy(() => import('../../pages/PocPairInit'));
-const PocPairStart = lazy(() => import('../../pages/PocPairStart'));
 const SignoutSync = lazy(() => import('../Settings/SignoutSync'));
 const InlineRecoveryKeySetupContainer = lazy(
   () => import('../../pages/InlineRecoveryKeySetup/container')
@@ -154,6 +156,9 @@ const InlinePasswordlessSyncSetupContainer = lazy(
 );
 const SetPasswordContainer = lazy(
   () => import('../../pages/PostVerify/SetPassword/container')
+);
+const ForcePasswordChangeContainer = lazy(
+  () => import('../../pages/PostVerify/ForcePasswordChange/container')
 );
 const SigninRecoveryChoiceContainer = lazy(
   () => import('../../pages/Signin/SigninRecoveryChoice/container')
@@ -176,6 +181,9 @@ const PairAuthTotp = lazy(() => import('../../pages/Pair/AuthTotp'));
 const PairAuthWaitForSupp = lazy(
   () => import('../../pages/Pair/AuthWaitForSupp')
 );
+const PermissionsContainer = lazy(
+  () => import('../../pages/Permissions/container')
+);
 const PairSupp = lazy(() => import('../../pages/Pair/Supp'));
 const PairSuppAllow = lazy(() => import('../../pages/Pair/SuppAllow'));
 const PairSuppWaitForAuth = lazy(
@@ -191,6 +199,9 @@ const PairAuthorityContinueOnMobile = lazy(
 const PairAuthorityDownloadFirefox = lazy(
   () => import('../../pages/Pair2/Authority/DownloadFirefox')
 );
+const PairAuthorityEnterTotp = lazy(
+  () => import('../../pages/Pair2/Authority/EnterTotp/container')
+);
 const PairAuthorityScanQR = lazy(
   () => import('../../pages/Pair2/Authority/ScanQR/container')
 );
@@ -203,6 +214,9 @@ const PairAuthorityTimeoutAndCancel = lazy(
 
 const PairSupplicantApproveSignIn = lazy(
   () => import('../../pages/Pair2/Supplicant/ApproveSignIn/container')
+);
+const PairSupplicantConnectHint = lazy(
+  () => import('../../pages/Pair2/Supplicant/PairConnectHint')
 );
 const PairSupplicantConnectThisDevice = lazy(
   () => import('../../pages/Pair2/Supplicant/ConnectThisDevice/container')
@@ -234,6 +248,9 @@ const ResetPasswordRecoveryPhoneContainer = lazy(
 );
 
 const Settings = lazy(() => import('../Settings'));
+const SubscriptionsRedirect = lazy(
+  () => import('../../pages/SubscriptionsRedirect')
+);
 
 export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
   const { data: isSignedInData } = useLocalSignedInQueryState();
@@ -267,6 +284,14 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
 
   // Whether the user is signed into Firefox via WebChannel
   const [isSignedIntoFirefox, setIsSignedIntoFirefox] = useState(false);
+  // Firefox holds an account for this profile, verified or not. Firefox
+  // attaches it on fxaccounts:login and from then on refuses to link a
+  // different one, so pages hide account switching on this signal alone.
+  const [hasBrowserAccount, setHasBrowserAccount] = useState(false);
+  // Whether that Firefox holds the Sync key; undefined until it says so.
+  const [browserHasSyncKey, setBrowserHasSyncKey] = useState<
+    boolean | undefined
+  >();
 
   // Track current page's split layout state to prevent visual flashing during navigation.
   // This state is updated by AppLayout and read by the Suspense fallback to preserve
@@ -290,6 +315,8 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
           integration.data?.service || ''
         );
 
+        setHasBrowserAccount(!!userFromBrowser?.uid);
+
         // Don't intialize session state from partially succesful firefox logins (ie sync, relay, smartwindow).
         // This reprensents an abandonded login. Basically the user hasn't actually confirmed the session yet, so
         // don't assume it's valid.
@@ -302,6 +329,7 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
           );
           if (isValidSession) {
             setIsSignedIntoFirefox(true);
+            setBrowserHasSyncKey(userFromBrowser.hasSyncKey);
             const cachedUser = getAccountByUid(userFromBrowser.uid);
             // Refresh the token without switching the "current" account.
             persistAccount(
@@ -350,13 +378,29 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
     initializeSession();
   }, [integration, isSignedInData?.isSignedIn, session]);
 
+  // Recomputes metricsEnabled when a signed-out user's stored account changes.
+  const currentAccountUid = useLocalStorageSync('currentAccountUid');
+  const storedAccounts = useLocalStorageSync('accounts');
+
   const metricsEnabled = useMemo(() => {
     if (metricsLoading || !integration || isSignedIn === undefined) {
       return;
     }
 
-    return data?.account?.metricsEnabled || !isSignedIn;
-  }, [metricsLoading, integration, isSignedIn, data?.account?.metricsEnabled]);
+    // An expired session's account in localStorage still carries its opt-out.
+    return (
+      data?.account?.metricsEnabled ||
+      (!isSignedIn && currentAccount()?.metricsEnabled !== false)
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    metricsLoading,
+    integration,
+    isSignedIn,
+    data?.account?.metricsEnabled,
+    currentAccountUid,
+    storedAccounts,
+  ]);
 
   const metricsFlow = useMemo(
     () => MetricsFlow.init(flowQueryParams),
@@ -373,6 +417,14 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
   // useLayoutEffect ensures this happens immediately after DOM mutations,
   // but before the screen is painted or child useEffect hooks are called.
   useLayoutEffect(() => {
+    // Signed in, false can mean the mount-time metrics fetch has no data yet.
+    if (metricsEnabled === false && !isSignedIn) {
+      Metrics.setEnabled(false);
+      if (GleanMetrics.getEnabled()) {
+        GleanMetrics.setEnabled(false);
+      }
+      return;
+    }
     if (!metricsEnabled || !integration || GleanMetrics.getEnabled()) {
       return;
     }
@@ -390,7 +442,14 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
         integration,
       }
     );
-  }, [metricsEnabled, integration, config.glean, config.version, metricsFlow]);
+  }, [
+    metricsEnabled,
+    isSignedIn,
+    integration,
+    config.glean,
+    config.version,
+    metricsFlow,
+  ]);
 
   useEffect(() => {
     if (!metricsEnabled) {
@@ -440,10 +499,11 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
 
   // A scanned QR drops the supplicant on `/pair#…v=2` with no client_id, so its
   // client-info fetch always fails. Failing fast there would kill the hand-off
-  // before Pair gets a chance to route it.
+  // before Pair gets a chance to route it. Startup has already lifted the
+  // fragment out of the URL, so the version comes from the capture.
   const isPairingV2Handoff = () =>
     !!window.location.pathname?.startsWith('/pair') &&
-    /\bv=2\b/.test(window.location.hash ?? '');
+    getPairingChannelHashParams()?.get('v') === '2';
 
   // Fail fast: if the OAuth client-info fetch in useClientInfoState exhausted its
   // retries, surface the user-facing error immediately rather than waiting downstream
@@ -491,14 +551,17 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
         <Route
           path="/settings/*"
           element={
-            <SettingsRoutes
-              {...{
-                isSignedIn,
-                integration,
-                isSignedIntoFirefox,
-                setCurrentSplitLayout,
-              }}
-            />
+            <Suspense fallback={<LoadingSpinner fullScreen />}>
+              <SettingsRoutes
+                {...{
+                  isSignedIn,
+                  integration,
+                  isSignedIntoFirefox,
+                  browserHasSyncKey,
+                  setCurrentSplitLayout,
+                }}
+              />
+            </Suspense>
           }
         />
         <Route
@@ -510,6 +573,7 @@ export const App = ({ flowQueryParams }: { flowQueryParams: QueryParams }) => {
                 integration,
                 flowQueryParams: updatedFlowQueryParams,
                 isSignedIntoFirefox,
+                hasBrowserAccount,
                 setCurrentSplitLayout,
               }}
             />
@@ -524,11 +588,13 @@ const SettingsRoutes = ({
   isSignedIn,
   integration,
   isSignedIntoFirefox,
+  browserHasSyncKey,
   setCurrentSplitLayout,
 }: {
   isSignedIn: boolean;
   integration: Integration;
   isSignedIntoFirefox: boolean;
+  browserHasSyncKey?: boolean;
   setCurrentSplitLayout: (value: boolean) => void;
 }) => {
   const location = useLocation();
@@ -570,7 +636,12 @@ const SettingsRoutes = ({
       <SettingsContext.Provider value={settingsContext}>
         <ScrollToTop>
           <Settings
-            {...{ integration, isSignedIntoFirefox, setCurrentSplitLayout }}
+            {...{
+              integration,
+              isSignedIntoFirefox,
+              browserHasSyncKey,
+              setCurrentSplitLayout,
+            }}
           />
         </ScrollToTop>
       </SettingsContext.Provider>
@@ -583,12 +654,14 @@ const AuthAndAccountSetupRoutes = ({
   integration,
   flowQueryParams,
   isSignedIntoFirefox,
+  hasBrowserAccount,
   setCurrentSplitLayout,
 }: {
   isSignedIn: boolean;
   integration: Integration;
   flowQueryParams: QueryParams;
   isSignedIntoFirefox: boolean;
+  hasBrowserAccount: boolean;
   setCurrentSplitLayout: (value: boolean) => void;
 }) => {
   const localAccount = currentAccount();
@@ -660,13 +733,8 @@ const AuthAndAccountSetupRoutes = ({
         {/* Other */}
         <Route path="/clear/*" element={<Clear />} />
         <Route path="/web_channel_example/*" element={<WebChannelExample />} />
-        <Route path="/poc_deep_link/*" element={<PocDeepLink />} />
-        <Route path="/poc_pair_init/*" element={<PocPairInit />} />
-        <Route
-          path="/poc_pair_start/*"
-          element={<PocPairStart {...{ integration }} />}
-        />
         <Route path="/cookies_disabled" element={<CookiesDisabled />} />
+        <Route path="/subscriptions" element={<SubscriptionsRedirect />} />
 
         {/* Post verify */}
         <Route
@@ -697,8 +765,20 @@ const AuthAndAccountSetupRoutes = ({
           }
         />
         <Route
+          path="/post_verify/password/force_password_change/*"
+          element={
+            <ForcePasswordChangeContainer
+              {...{ integration, useFxAStatusResult }}
+            />
+          }
+        />
+        <Route
           path="/post_verify/service_welcome/*"
           element={<ServiceWelcome {...{ integration }} />}
+        />
+        <Route
+          path="/update_firefox/*"
+          element={<UpdateFirefox metricsFlow={MetricsFlow.getMetricsFlow()} />}
         />
 
         {/* Reset password */}
@@ -782,6 +862,7 @@ const AuthAndAccountSetupRoutes = ({
                 flowQueryParams,
                 useFxAStatusResult,
                 isSignedIntoFirefox,
+                hasBrowserAccount,
                 setCurrentSplitLayout,
               }}
             />
@@ -797,6 +878,7 @@ const AuthAndAccountSetupRoutes = ({
                 flowQueryParams,
                 useFxAStatusResult,
                 isSignedIntoFirefox,
+                hasBrowserAccount,
                 setCurrentSplitLayout,
               }}
             />
@@ -810,7 +892,7 @@ const AuthAndAccountSetupRoutes = ({
                 integration,
                 serviceName,
                 flowQueryParams,
-                isSignedIntoFirefox,
+                hasBrowserAccount,
                 setCurrentSplitLayout,
                 useFxAStatusResult,
               }}
@@ -825,7 +907,7 @@ const AuthAndAccountSetupRoutes = ({
                 integration,
                 serviceName,
                 flowQueryParams,
-                isSignedIntoFirefox,
+                hasBrowserAccount,
                 setCurrentSplitLayout,
                 useFxAStatusResult,
               }}
@@ -842,6 +924,7 @@ const AuthAndAccountSetupRoutes = ({
                 flowQueryParams,
                 useFxAStatusResult,
                 isSignedIntoFirefox,
+                hasBrowserAccount,
                 setCurrentSplitLayout,
               }}
             />
@@ -857,6 +940,7 @@ const AuthAndAccountSetupRoutes = ({
                 flowQueryParams,
                 useFxAStatusResult,
                 isSignedIntoFirefox,
+                hasBrowserAccount,
                 setCurrentSplitLayout,
               }}
             />
@@ -1059,6 +1143,10 @@ const AuthAndAccountSetupRoutes = ({
           element={<ConnectAnotherDevice fxaStatus={useFxAStatusResult} />}
         />
         <Route
+          path="/signin_permissions/*"
+          element={<PermissionsContainer integration={integration} />}
+        />
+        <Route
           path="/pair/supp/allow/*"
           element={<PairSuppAllow integration={integration} />}
         />
@@ -1077,7 +1165,11 @@ const AuthAndAccountSetupRoutes = ({
         />
         <Route
           path="/pair/auth/allow/*"
-          element={<PairAuthAllow integration={integration} />}
+          element={
+            <PairAuthAllow
+              {...{ integration, fxaStatusResult: useFxAStatusResult }}
+            />
+          }
         />
         <Route
           path="/pair/auth/wait_for_supp/*"
@@ -1089,7 +1181,11 @@ const AuthAndAccountSetupRoutes = ({
         />
         <Route
           path="/pair/auth/totp/*"
-          element={<PairAuthTotp integration={integration} />}
+          element={
+            <PairAuthTotp
+              {...{ integration, fxaStatusResult: useFxAStatusResult }}
+            />
+          }
         />
         <Route path="/pair/failure/*" element={<PairFailure />} />
         <Route path="/pair/unsupported/*" element={<PairUnsupported />} />
@@ -1114,8 +1210,20 @@ const AuthAndAccountSetupRoutes = ({
           element={<PairAuthorityDownloadFirefox />}
         />
         <Route
+          path="/pair/authority/totp/*"
+          element={
+            <PairAuthorityEnterTotp
+              {...{ integration, fxaStatusResult: useFxAStatusResult }}
+            />
+          }
+        />
+        <Route
           path="/pair/authority/scan_qr/*"
-          element={<PairAuthorityScanQR integration={integration} />}
+          element={
+            <PairAuthorityScanQR
+              {...{ integration, fxaStatusResult: useFxAStatusResult }}
+            />
+          }
         />
         <Route
           path="/pair/authority/sync_success/*"
@@ -1128,6 +1236,10 @@ const AuthAndAccountSetupRoutes = ({
         <Route
           path="/pair/supplicant/approve_signin/*"
           element={<PairSupplicantApproveSignIn {...{ integration }} />}
+        />
+        <Route
+          path="/pair/supplicant/connect_hint/*"
+          element={<PairSupplicantConnectHint />}
         />
         <Route
           path="/pair/supplicant/connect_this_device/*"

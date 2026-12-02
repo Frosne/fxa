@@ -37,6 +37,7 @@ import {
   isRecoveryKeyPromoDismissed,
   isRecoveryPhonePromoDismissed,
 } from '../../../lib/promo-dismissal';
+import firefox from '../../../lib/channels/firefox';
 import FirefoxPromoBanner, {
   shouldShowFirefoxPromo,
 } from '../../FirefoxPromoBanner';
@@ -48,19 +49,23 @@ import {
 export const PageSettings = ({
   integration,
   isSignedIntoFirefox = false,
+  browserHasSyncKey,
 }: {
   integration?: SettingsIntegration;
   isSignedIntoFirefox?: boolean;
+  // From fxa_status; undefined when Firefox predates the field.
+  browserHasSyncKey?: boolean;
 }) => {
+  // A browser that reports having no Sync key gets no pairing CTA; see
+  // canPairFromBrowser. The button also shows for a signed-out browser, since
+  // /pair signs in itself; the banner needs the browser session.
+  // Nor does one that answered fxa_status without the pairing capability:
+  // Firefox for Android with "Desktop site" on looks like a desktop here.
+  const browserCanPair =
+    browserHasSyncKey !== false && firefox.canApprovePairing !== false;
+  const signedIntoPairableFirefox = isSignedIntoFirefox && browserCanPair;
   const account = useAccount();
-  const {
-    uid,
-    recoveryKey,
-    attachedClients,
-    subscriptions,
-    totp,
-    recoveryPhone,
-  } = account;
+  const { uid, recoveryKey, attachedClients, totp, recoveryPhone } = account;
 
   const ftlMsgResolver = useFtlMsgResolver();
   const alertBar = useAlertBar();
@@ -136,7 +141,7 @@ export const PageSettings = ({
       // Keep track of this because `attachedClients` can change on disconnect
       setProductPromoGleanEventSent(true);
     }
-  }, [attachedClients, vpnPromo, subscriptions, productPromoGleanEventSent]);
+  }, [attachedClients, vpnPromo, productPromoGleanEventSent]);
 
   useEffect(() => {
     const targetEmail = (() => {
@@ -172,7 +177,7 @@ export const PageSettings = ({
   // the recovery promos yield to it (but still show on Firefox mobile, where
   // the Firefox promo is suppressed).
   const eligibleForFirefoxPromo =
-    !dismissedFirefoxPromo && shouldShowFirefoxPromo(isSignedIntoFirefox);
+    !dismissedFirefoxPromo && shouldShowFirefoxPromo(signedIntoPairableFirefox);
 
   // Recovery phone promo is prioritized if user is eligible for both
   const eligibleForRecoveryPhonePromo =
@@ -215,7 +220,7 @@ export const PageSettings = ({
       </div>
       <div className="flex flex-col flex-7 max-w-full gap-8 mt-10">
         {eligibleForFirefoxPromo && (
-          <FirefoxPromoBanner {...{ isSignedIntoFirefox }} />
+          <FirefoxPromoBanner isSignedIntoFirefox={signedIntoPairableFirefox} />
         )}
         {eligibleForRecoveryPhonePromo && <RecoveryPhonePromoBanner />}
         {eligibleForRecoveryKeyPromo && <AccountRecoveryKeyPromoBanner />}
@@ -223,10 +228,13 @@ export const PageSettings = ({
         <Security ref={securityRef} />
         <ConnectedServices
           ref={connectedServicesRef}
-          showConnectDeviceButton={isPairingSupported({
-            isFirefox: isProbablyFirefox(),
-            isMobile: isMobileOrTabletDevice(),
-          })}
+          showConnectDeviceButton={
+            browserCanPair &&
+            isPairingSupported({
+              isFirefox: isProbablyFirefox(),
+              isMobile: isMobileOrTabletDevice(),
+            })
+          }
         />
         <LinkedAccounts ref={linkedAccountsRef} />
         <DataCollection ref={dataCollectionRef} />
@@ -234,7 +242,7 @@ export const PageSettings = ({
           <Localized id="delete-account-link">
             <Link
               data-testid="settings-delete-account"
-              className="cta-caution text-sm transition-standard mt-2 py-2 px-5 mobileLandscape:py-1"
+              className="cta-caution text-sm transition-standard mt-2 py-2 px-5 mobileLandscape:py-1 nova:py-2 nova:mobileLandscape:py-2"
               to={SETTINGS_PATH + '/delete_account'}
               onClick={() => GleanMetrics.deleteAccount.settingsSubmit()}
             >

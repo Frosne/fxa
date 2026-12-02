@@ -51,9 +51,14 @@ async function assertCmsCustomization(
     exact: true,
   });
   await expect(button).toBeVisible();
-  await expect(button).toHaveClass(/cta-primary-cms/);
   await expect(button).toHaveClass(/cta-xl/);
   await expect(button).toHaveClass(/cta-primary/);
+  // Under Nova, settings ignores the CMS button color.
+  if ((await page.locator('html').getAttribute('data-theme')) === 'nova') {
+    await expect(button).not.toHaveClass(/cta-primary-cms/);
+    return;
+  }
+  await expect(button).toHaveClass(/cta-primary-cms/);
   await expect(button).toHaveCSS('--cta-bg', buttonColor);
   await expect(button).toHaveCSS('--cta-border', buttonColor);
   await expect(button).toHaveCSS('--cta-active', buttonColor);
@@ -62,6 +67,7 @@ async function assertCmsCustomization(
 
 test.describe('severity-1 #smoke', () => {
   test.describe.configure({ mode: 'parallel' });
+
   test.describe('CMS customization with 2FA flows', () => {
     let config: any;
 
@@ -366,7 +372,11 @@ test.describe('severity-1 #smoke', () => {
       // /pair can't re-sign-in: the signed-in browser shows pairing).
       const secret = await enableTotpOnAccount(
         target.authClient,
-        credentials.sessionToken
+        await testAccountTracker.getMfaJwtForScope(
+          '2fa',
+          credentials.sessionToken,
+          credentials.email
+        )
       );
       // Record the secret so account cleanup can elevate AAL to delete it.
       credentials.secret = secret;

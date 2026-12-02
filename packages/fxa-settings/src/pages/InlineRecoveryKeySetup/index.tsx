@@ -6,13 +6,14 @@ import InlineRecoveryKeySetupCreate from '../../components/InlineRecoveryKeySetu
 import RecoveryKeySetupDownload from '../../components/RecoveryKeySetupDownload';
 import AppLayout from '../../components/AppLayout';
 import { RecoveryKeyImage } from '../../components/images';
-import { FtlMsg, hardNavigate } from 'fxa-react/lib/utils';
+import { FtlMsg } from 'fxa-react/lib/utils';
 import { Constants } from '../../lib/constants';
 import { InlineRecoveryKeySetupProps } from './interfaces';
 import RecoveryKeySetupHint from '../../components/RecoveryKeySetupHint';
 import Banner from '../../components/Banner';
 import { useFtlMsgResolver } from '../../models';
 import { HeadingPrimary } from '../../components/HeadingPrimary';
+import { useNavigateWithQuery } from '../../lib/hooks';
 
 const viewName = 'inline-recovery-key-setup';
 
@@ -26,16 +27,30 @@ export const InlineRecoveryKeySetup = ({
   cmsInfo,
 }: InlineRecoveryKeySetupProps) => {
   const ftlMsgResolver = useFtlMsgResolver();
+  const navigateWithQuery = useNavigateWithQuery();
   const doLaterHandler = () => {
     localStorage.setItem(
       Constants.DISABLE_PROMO_ACCOUNT_RECOVERY_KEY_DO_IT_LATER,
       'true'
     );
-    // We do a hard navigate because this page is still in the content server, this
-    // also keeps all query params so that correct metrics are emitted
-    // but does not show the signed into FF success message
-    hardNavigate('/pair', {}, true);
+    // Keeps all query params so that correct metrics are emitted
+    navigateWithQuery('/pair');
     return <></>;
+  };
+
+  const pageTitles: Record<number, string> = {
+    1: ftlMsgResolver.getMsg(
+      'inline-recovery-key-setup-create-page-title',
+      'Create an account recovery key'
+    ),
+    2: ftlMsgResolver.getMsg(
+      'inline-recovery-key-setup-download-page-title',
+      'Download your account recovery key'
+    ),
+    3: ftlMsgResolver.getMsg(
+      'inline-recovery-key-setup-hint-page-title',
+      'Add a recovery key hint'
+    ),
   };
 
   const renderStepComponent = () => {
@@ -48,8 +63,9 @@ export const InlineRecoveryKeySetup = ({
             </FtlMsg>
             <RecoveryKeySetupHint
               {...{ viewName, cmsInfo }}
+              flow="inline"
               navigateForward={() => {
-                hardNavigate('/pair', {}, true);
+                navigateWithQuery('/pair');
               }}
               updateRecoveryKeyHint={updateRecoveryHintHandler}
             />
@@ -72,7 +88,7 @@ export const InlineRecoveryKeySetup = ({
             </FtlMsg>
             <RecoveryKeyImage />
 
-            <h2 className="font-bold text-xl mb-5">
+            <h2 className="font-heading text-xl mb-5">
               <FtlMsg id="inline-recovery-key-setup-download-subheader">
                 Download and store it now
               </FtlMsg>
@@ -87,6 +103,7 @@ export const InlineRecoveryKeySetup = ({
               <RecoveryKeySetupDownload
                 recoveryKeyValue={formattedRecoveryKey}
                 {...{ email, navigateForward, viewName, cmsInfo }}
+                flow="inline"
               />
             </div>
           </>
@@ -100,7 +117,14 @@ export const InlineRecoveryKeySetup = ({
     }
   };
 
-  return <AppLayout cmsInfo={cmsInfo}>{renderStepComponent()}</AppLayout>;
+  return (
+    <AppLayout
+      title={pageTitles[currentStep] ?? pageTitles[1]}
+      cmsInfo={cmsInfo}
+    >
+      {renderStepComponent()}
+    </AppLayout>
+  );
 };
 
 export default InlineRecoveryKeySetup;

@@ -52,7 +52,7 @@ type PasskeyAccount = {
 type PasskeySignIn = {
   uid: string;
   sessionToken: string;
-  mfaToken?: string;
+  mfaToken: string;
   /** The eval salt the server issued, absent when it requested no PRF. */
   prfSalt?: string;
   /** The authenticator's PRF output, absent when it cannot evaluate one. */
@@ -133,7 +133,6 @@ async function signInWithPasskey(
 ): Promise<PasskeySignIn> {
   const options = await target.authClient.beginPasskeyAuthentication({
     keysRequired: true,
-    scope: PASSKEY_SCOPE,
   });
 
   const response = VirtualAuthenticator.createAssertionResponse(credential, {
@@ -170,6 +169,22 @@ async function signInWithPasskey(
 }
 
 /**
+ * Verifies the password on a passkey session. A wrap write refuses a session
+ * that has not, since the passkey assertion proves nothing about `kB`.
+ */
+async function reauthWithPassword(
+  target: BaseTarget,
+  sessionToken: string,
+  account: PasskeyAccount
+): Promise<void> {
+  await target.authClient.sessionReauth(
+    sessionToken,
+    account.credentials.email,
+    account.credentials.password
+  );
+}
+
+/**
  * Creates a tracked, verified account with a registered passkey, and reads
  * `kB` out of a password sign-in.
  */
@@ -200,15 +215,26 @@ async function setUpAccountWithPasskey(
 }
 
 test.describe('passkey wrap round-trip', () => {
+  // The client flag stands in for the server's, which config does not
+  // expose; the wrap routes refuse with errno 202 when it is off.
+  test.beforeEach(async ({ pages: { configPage } }) => {
+    const config = await configPage.getConfig();
+    test.skip(
+      !config.featureFlags?.passkeyPasswordlessSyncEnabled,
+      'Passwordless Sync is not enabled'
+    );
+  });
+
   test('reopens a stored wrap to the password-derived kB', async ({
     target,
     apiAccountTracker,
   }) => {
     const account = await setUpAccountWithPasskey(target, apiAccountTracker);
-    const { uid, mfaToken, prfOut } = await signInWithPasskey(
+    const { uid, sessionToken, mfaToken, prfOut } = await signInWithPasskey(
       target,
       account.credential
     );
+    await reauthWithPassword(target, sessionToken, account);
     const envelope = await createWrapEnvelope({
       kB: Uint8Array.from(Buffer.from(account.passwordKb, 'hex')),
       prfOut: required(prfOut, 'prfOut'),
@@ -217,14 +243,14 @@ test.describe('passkey wrap round-trip', () => {
     });
 
     const { created } = await target.authClient.createPasskeyWrap(
-      required(mfaToken, 'mfaToken'),
+      mfaToken,
       account.credentialId,
       envelope
     );
     expect(created).toBe(true);
 
     const stored = await target.authClient.getPasskeyWrap(
-      required(mfaToken, 'mfaToken'),
+      mfaToken,
       account.credentialId
     );
     const recovered = await openWrapEnvelope({
@@ -243,8 +269,9 @@ test.describe('passkey wrap round-trip', () => {
   }) => {
     const account = await setUpAccountWithPasskey(target, apiAccountTracker);
     const enrollment = await signInWithPasskey(target, account.credential);
+    await reauthWithPassword(target, enrollment.sessionToken, account);
     await target.authClient.createPasskeyWrap(
-      required(enrollment.mfaToken, 'mfaToken'),
+      enrollment.mfaToken,
       account.credentialId,
       await createWrapEnvelope({
         kB: Uint8Array.from(Buffer.from(account.passwordKb, 'hex')),
@@ -256,7 +283,7 @@ test.describe('passkey wrap round-trip', () => {
 
     const signin = await signInWithPasskey(target, account.credential);
     const stored = await target.authClient.getPasskeyWrap(
-      required(signin.mfaToken, 'mfaToken'),
+      signin.mfaToken,
       account.credentialId
     );
     const recovered = await openWrapEnvelope({

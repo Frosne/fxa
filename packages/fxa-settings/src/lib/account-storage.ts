@@ -25,6 +25,8 @@ export interface UnifiedAccountData {
   verified: boolean;
   metricsEnabled: boolean;
   sessionVerified: boolean;
+  /** When this browser last verified a TOTP code for the account, in ms. */
+  totpVerifiedAt?: number;
 
   // Profile data
   displayName: string | null;
@@ -58,7 +60,6 @@ export interface UnifiedAccountData {
   // Connected services
   attachedClients: AttachedClient[];
   linkedAccounts: LinkedAccount[];
-  subscriptions: { created: number; productName: string }[];
   securityEvents: SecurityEvent[];
 
   // UI state (transient)
@@ -91,7 +92,6 @@ export type ExtendedAccountState = Pick<
   | 'recoveryPhone'
   | 'attachedClients'
   | 'linkedAccounts'
-  | 'subscriptions'
   | 'securityEvents'
   | 'passkeys'
   | 'isLoading'
@@ -112,7 +112,6 @@ const defaultExtendedState: ExtendedAccountState = {
   recoveryPhone: null,
   attachedClients: [],
   linkedAccounts: [],
-  subscriptions: [],
   securityEvents: [],
   passkeys: [],
   isLoading: false,
@@ -217,6 +216,7 @@ export function getBasicAccountData(uid?: string): {
   verified: boolean;
   sessionToken?: string;
   sessionVerified: boolean;
+  totpVerifiedAt?: number;
 } | null {
   const account = getAccountData(uid);
   if (!account) return null;
@@ -228,6 +228,7 @@ export function getBasicAccountData(uid?: string): {
     verified: account.verified,
     sessionToken: account.sessionToken,
     sessionVerified: account.sessionVerified,
+    totpVerifiedAt: account.totpVerifiedAt,
   };
 }
 
@@ -243,6 +244,10 @@ export function getSessionVerified(uid?: string): boolean {
 
 export function setSessionVerified(verified: boolean, uid?: string): void {
   updateAccountData({ sessionVerified: verified }, uid);
+}
+
+export function recordTotpVerified(uid?: string): void {
+  updateAccountData({ totpVerifiedAt: Date.now() }, uid);
 }
 
 export function getExtendedAccountState(uid?: string): ExtendedAccountState {
@@ -264,7 +269,6 @@ export function getExtendedAccountState(uid?: string): ExtendedAccountState {
     recoveryPhone: account.recoveryPhone,
     attachedClients: account.attachedClients,
     linkedAccounts: account.linkedAccounts,
-    subscriptions: account.subscriptions,
     securityEvents: account.securityEvents,
     passkeys: account.passkeys,
     isLoading: account.isLoading,
@@ -349,7 +353,6 @@ export function getFullAccountData(uid?: string): {
   } | null;
   attachedClients: AttachedClient[];
   linkedAccounts: LinkedAccount[];
-  subscriptions: { created: number; productName: string }[];
   securityEvents: SecurityEvent[];
   passkeys: Passkey[];
 } | null {
@@ -376,7 +379,6 @@ export function getFullAccountData(uid?: string): {
     recoveryPhone: account.recoveryPhone,
     attachedClients: account.attachedClients,
     linkedAccounts: account.linkedAccounts,
-    subscriptions: account.subscriptions,
     securityEvents: account.securityEvents,
     passkeys: account.passkeys,
   };

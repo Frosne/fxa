@@ -7,7 +7,7 @@ import AppLayout from '../../../components/AppLayout';
 import Banner from '../../../components/Banner';
 import { useFtlMsgResolver } from '../../../models';
 import { FtlMsg } from 'fxa-react/lib/utils';
-import { hardNavigate } from 'fxa-react/lib/utils';
+import { useNavigateWithQuery } from '../../../lib/hooks';
 import { firefox } from '../../../lib/channels/firefox';
 import { LocationState, SignupConfirmedSyncProps } from './interfaces';
 import {
@@ -27,6 +27,7 @@ const SignupConfirmedSync = ({
   setCurrentSplitLayout,
 }: SignupConfirmedSyncProps) => {
   const ftlMsgResolver = useFtlMsgResolver();
+  const navigateWithQuery = useNavigateWithQuery();
   const paymentMethodsSynced = checkPaymentMethodsWillSync(offeredSyncEngines);
 
   const location = useLocation() as ReturnType<typeof useLocation> & {
@@ -47,12 +48,19 @@ const SignupConfirmedSync = ({
   const cmsButtonColor = cmsInfo?.shared.buttonColor;
   const cmsButtonText = cmsInfo?.SignupConfirmedSyncPage?.primaryButtonText;
   const cmsHideCTA = !!cmsInfo?.shared.featureFlags?.syncConfirmedPageHideCTA;
-  const title = cmsInfo?.SignupConfirmedSyncPage?.pageTitle;
+  const cmsPageTitle = cmsInfo?.SignupConfirmedSyncPage?.pageTitle;
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'signup-confirmed-sync-page-title',
+    'Sync is turned on'
+  );
   const cmsSyncEnabledImage = cmsInfo?.SignupConfirmedSyncPage?.primaryImage;
   const splitLayout = cmsInfo?.SignupConfirmedSyncPage?.splitLayout;
 
   return (
-    <AppLayout {...{ cmsInfo, title, splitLayout, setCurrentSplitLayout }}>
+    <AppLayout
+      {...{ cmsInfo, cmsPageTitle, splitLayout, setCurrentSplitLayout }}
+      title={localizedPageTitle}
+    >
       <FallingConfettiImage ariaHidden />
 
       {originPostVerifySetPassword ? (
@@ -86,7 +94,7 @@ const SignupConfirmedSync = ({
           className="mx-auto mt-4 max-h-44"
         />
       ) : (
-        <SyncCloudsImage className="mx-auto mt-4 max-h-44" />
+        <SyncCloudsImage className="mx-auto mt-4 max-h-44 nova:max-h-20 nova:my-8" />
       )}
       {cmsInfo ? (
         <>
@@ -126,13 +134,12 @@ const SignupConfirmedSync = ({
       {!cmsHideCTA && showPairLink && (
         <div className="flex mb-5">
           <FtlMsg id="signup-confirmed-sync-add-device-link">
-            {/* TODO: once Pair is converted to React, use `<Link>` instead */}
             <CmsButtonWithFallback
               className="cta-primary cta-xl"
               data-glean-id="signup_confirmed_sync_pair_link"
               onClick={(e) => {
                 e.preventDefault();
-                hardNavigate('/pair', {}, true);
+                navigateWithQuery('/pair');
               }}
               buttonColor={cmsButtonColor}
               buttonText={cmsButtonText}

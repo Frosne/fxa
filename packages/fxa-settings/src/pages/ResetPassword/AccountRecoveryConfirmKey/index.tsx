@@ -143,15 +143,20 @@ const AccountRecoveryConfirmKey = ({
     );
   };
 
+  const localizedPageTitle = ftlMsgResolver.getMsg(
+    'account-recovery-confirm-key-page-title',
+    'Reset password with recovery key'
+  );
+
   return (
-    <AppLayout>
+    <AppLayout title={localizedPageTitle}>
       <FtlMsg id="password-reset-flow-heading">
         <HeadingPrimary>Reset your password</HeadingPrimary>
       </FtlMsg>
       {errorMessage && (
         <Banner type="error" content={{ localizedHeading: errorMessage }} />
       )}
-      <RecoveryKeyImage />
+      <RecoveryKeyImage variant="confirm" />
       <FtlMsg id="account-recovery-confirm-key-heading">
         <h2 className="card-header mb-2">Enter your account recovery key</h2>
       </FtlMsg>

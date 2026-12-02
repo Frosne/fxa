@@ -4,9 +4,15 @@
 
 import React, { useState, useCallback, ChangeEvent } from 'react';
 import InputText, { InputTextProps } from '../InputText';
-import { ReactComponent as OpenEye } from './eye-open.svg';
-import { ReactComponent as ClosedEye } from './eye-closed.svg';
+import { ReactComponent as OpenEyeLegacy } from './eye-open.svg';
+import { ReactComponent as ClosedEyeLegacy } from './eye-closed.svg';
 import { useFtlMsgResolver } from '../../models';
+import { ReactComponent as ShowPassword } from '../Icons/nova/show-password.min.svg';
+import { ReactComponent as ShowPasswordSlash } from '../Icons/nova/show-password-slash.min.svg';
+import { withNova } from '../../lib/nova';
+
+const OpenEye = withNova(OpenEyeLegacy, ShowPassword);
+const ClosedEye = withNova(ClosedEyeLegacy, ShowPasswordSlash);
 
 export type InputPasswordProps = Omit<InputTextProps, 'type'>;
 
@@ -24,6 +30,7 @@ export const InputPassword = ({
   registration,
   hasErrors,
   errorText,
+  id,
   name,
   prefixDataTestId = '',
   tooltipPosition,
@@ -86,6 +93,7 @@ export const InputPassword = ({
           registration,
           hasErrors,
           errorText,
+          id,
           name,
           prefixDataTestId,
           tooltipPosition,
@@ -97,7 +105,7 @@ export const InputPassword = ({
       <button
         type="button"
         data-testid={formatDataTestId('visibility-toggle')}
-        className="absolute end-0 inset-y-0 my-auto mx-2 px-2 text-grey-500 dark:text-grey-200 box-content focus-visible-default rounded"
+        className="absolute end-0 inset-y-0 my-auto mx-2 px-2 text-grey-500 dark:text-grey-200 nova:text-deemphasized box-content focus-visible-default rounded"
         onClick={changeVisibilityStatus}
         title={
           visible
@@ -121,14 +129,14 @@ export const InputPassword = ({
           <ClosedEye
             width="24"
             height="24"
-            className="stroke-current"
+            className="stroke-current nova:stroke-none"
             aria-hidden="true"
           />
         ) : (
           <OpenEye
             width="24"
             height="18"
-            className="stroke-current"
+            className="stroke-current nova:stroke-none nova:h-6"
             aria-hidden="true"
           />
         )}

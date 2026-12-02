@@ -9,12 +9,15 @@ import {
   planPairingHandoff,
   shouldAutoAttempt,
   StoreLinks,
+  withPlayStoreReferrer,
 } from './handoff';
 
 const MOCK_TARGET =
   'https://accounts.firefox.com/pair#channel_id=chan-1&channel_key=key-1&v=2';
 const MOCK_OTHER_TARGET =
   'https://accounts.firefox.com/pair#channel_id=chan-2&channel_key=key-2&v=2';
+const MOCK_HINT_URL =
+  'https://accounts.firefox.com/pair/supplicant/connect_hint';
 const MOCK_KEY = `${HANDOFF_ATTEMPT_KEY_PREFIX}${MOCK_TARGET}`;
 const MOCK_STORE_LINKS: StoreLinks = {
   ios: 'https://apps.apple.com/app/firefox/id989804926',
@@ -33,11 +36,12 @@ function createStorage(seed: Record<string, string> = {}) {
   };
 }
 
-/** Hand-off enabled on both platforms; the iOS gate has its own tests. */
+/** iOS rolled out, so the pair URL is the target; the hint has its own tests. */
 const plan = (device: Devices, storage = createStorage()) =>
   planPairingHandoff({
     device,
     targetUrl: MOCK_TARGET,
+    hintUrl: MOCK_HINT_URL,
     storeLinks: MOCK_STORE_LINKS,
     storage,
     build: 'firefox',
@@ -62,6 +66,7 @@ describe('planPairingHandoff', () => {
       planPairingHandoff({
         device: Devices.OTHER_IOS,
         targetUrl: '',
+        hintUrl: MOCK_HINT_URL,
         storeLinks: MOCK_STORE_LINKS,
         build: 'firefox',
         iosScheme: 'firefox',
@@ -70,11 +75,24 @@ describe('planPairingHandoff', () => {
   });
 
   describe('on a non-Firefox iOS browser', () => {
+    const iosPlan = (overrides: { iosHandoff?: boolean; isSafari?: boolean }) =>
+      planPairingHandoff({
+        device: Devices.OTHER_IOS,
+        targetUrl: MOCK_TARGET,
+        hintUrl: MOCK_HINT_URL,
+        storeLinks: MOCK_STORE_LINKS,
+        storage: createStorage(),
+        build: 'firefox',
+        iosScheme: 'firefox',
+        ...overrides,
+      });
+
     it('opens the target through the Firefox custom scheme', () => {
       expect(plan(Devices.OTHER_IOS)).toEqual({
         kind: 'ios',
         deepLink: `firefox://open-url?url=${encodeURIComponent(MOCK_TARGET)}`,
         storeUrl: MOCK_STORE_LINKS.ios,
+        browser: 'other',
       });
     });
 
@@ -86,37 +104,40 @@ describe('planPairingHandoff', () => {
       expect(url.searchParams.get('url')).toBe(MOCK_TARGET);
     });
 
-    // Firefox iOS cannot finish a pairing it did not start, so handing the URL
-    // over only adds a tap in front of /pair/unsupported.
-    it('plans no hand-off when the Firefox app cannot act on one', () => {
-      expect(
-        planPairingHandoff({
-          device: Devices.OTHER_IOS,
-          targetUrl: MOCK_TARGET,
-          storeLinks: MOCK_STORE_LINKS,
-          storage: createStorage(),
-          build: 'firefox',
-          iosHandoff: false,
-          iosScheme: 'firefox',
-        })
-      ).toEqual({ kind: 'none' });
+    // Firefox iOS cannot finish a pairing it did not start until the rollout
+    // reaches it, so the link opens the page that says to rescan in the app.
+    it('opens the connect hint while the Firefox app cannot act on the target', () => {
+      expect(iosPlan({ iosHandoff: false })).toEqual({
+        kind: 'ios',
+        deepLink: `firefox://open-url?url=${encodeURIComponent(MOCK_HINT_URL)}`,
+        storeUrl: MOCK_STORE_LINKS.ios,
+        browser: 'other',
+      });
     });
 
-    it('plans no hand-off by default', () => {
-      expect(
-        planPairingHandoff({
-          device: Devices.OTHER_IOS,
-          targetUrl: MOCK_TARGET,
-          storeLinks: MOCK_STORE_LINKS,
-          storage: createStorage(),
-          build: 'firefox',
-          iosScheme: 'firefox',
-        })
-      ).toEqual({ kind: 'none' });
+    it('opens the connect hint by default', () => {
+      const { deepLink } = iosPlan({}) as { deepLink: string };
+      expect(deepLink).toContain(encodeURIComponent(MOCK_HINT_URL));
+      expect(deepLink).not.toContain('channel_key');
+    });
+
+    it('marks the plan as Safari when the caller says so', () => {
+      expect(iosPlan({ isSafari: true })).toEqual(
+        expect.objectContaining({ kind: 'ios', browser: 'safari' })
+      );
+    });
+
+    it('marks the plan as another browser by default', () => {
+      expect(iosPlan({})).toEqual(
+        expect.objectContaining({ kind: 'ios', browser: 'other' })
+      );
     });
   });
 
   describe('on a non-Firefox Android browser', () => {
+    const MOCK_ANDROID_STORE_URL =
+      'https://play.google.com/store/apps/details?id=org.mozilla.firefox&referrer=utm_content%3DDTM_SYNC_PAIR_V2';
+
     it('pins the intent to the Firefox package and carries a store fallback', () => {
       expect(plan(Devices.OTHER_ANDROID)).toEqual({
         kind: 'android',
@@ -124,9 +145,9 @@ describe('planPairingHandoff', () => {
           'intent://accounts.firefox.com/pair#channel_id=chan-1&channel_key=key-1&v=2' +
           '#Intent;scheme=https;package=org.mozilla.firefox' +
           `;S.browser_fallback_url=${encodeURIComponent(
-            MOCK_STORE_LINKS.android
+            MOCK_ANDROID_STORE_URL
           )};end`,
-        storeUrl: MOCK_STORE_LINKS.android,
+        storeUrl: MOCK_ANDROID_STORE_URL,
         target: MOCK_TARGET,
         autoAttempt: true,
       });
@@ -136,6 +157,7 @@ describe('planPairingHandoff', () => {
       const { deepLink } = planPairingHandoff({
         device: Devices.OTHER_IOS,
         targetUrl: MOCK_TARGET,
+        hintUrl: MOCK_HINT_URL,
         storeLinks: MOCK_STORE_LINKS,
         storage: createStorage(),
         build: 'firefox',
@@ -158,6 +180,7 @@ describe('planPairingHandoff', () => {
       const { deepLink } = planPairingHandoff({
         device: Devices.OTHER_ANDROID,
         targetUrl: MOCK_TARGET,
+        hintUrl: MOCK_HINT_URL,
         storeLinks,
         storage: createStorage(),
         build: 'firefox',
@@ -165,24 +188,31 @@ describe('planPairingHandoff', () => {
       }) as { deepLink: string };
 
       expect(deepLink).toContain(
-        `;S.browser_fallback_url=${encodeURIComponent(storeLinks.android)};end`
+        `;S.browser_fallback_url=${encodeURIComponent(
+          withPlayStoreReferrer(storeLinks.android)
+        )};end`
       );
       // The encoded fallback plus the trailing terminator, and nothing more.
       expect(deepLink.split(';end').length - 1).toBe(1);
     });
 
-    it('hands off even while the iOS hand-off is disabled', () => {
+    // Firefox Android takes the pair URL itself, so the iOS rollout state and
+    // the hint page play no part here.
+    it('carries the pair URL even while the iOS hand-off is disabled', () => {
       expect(
         planPairingHandoff({
           device: Devices.OTHER_ANDROID,
           targetUrl: MOCK_TARGET,
+          hintUrl: MOCK_HINT_URL,
           storeLinks: MOCK_STORE_LINKS,
           storage: createStorage(),
           build: 'firefox',
           iosHandoff: false,
           iosScheme: 'firefox',
         })
-      ).toEqual(expect.objectContaining({ kind: 'android' }));
+      ).toEqual(
+        expect.objectContaining({ kind: 'android', target: MOCK_TARGET })
+      );
     });
 
     it('does not auto-attempt once the token for this target is spent', () => {
@@ -256,5 +286,15 @@ describe('claimAutoAttempt', () => {
 
   it('returns false when storage is unavailable', () => {
     expect(claimAutoAttempt(MOCK_TARGET, undefined)).toBe(false);
+  });
+});
+
+describe('withPlayStoreReferrer', () => {
+  it('carries the pairing attribution in the Install Referrer param', () => {
+    const url = new URL(withPlayStoreReferrer(MOCK_STORE_LINKS.android));
+    expect(url.searchParams.get('id')).toBe('org.mozilla.firefox');
+    expect(url.searchParams.get('referrer')).toBe(
+      'utm_content=DTM_SYNC_PAIR_V2'
+    );
   });
 });

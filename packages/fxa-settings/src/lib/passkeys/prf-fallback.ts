@@ -12,6 +12,7 @@ import {
   type PublicKeyCredentialJSON,
 } from './webauthn';
 import { WebAuthnErrorType } from './webauthn-errors';
+import { isMacOS } from '../utilities';
 
 /**
  * True when a registration ceremony failed with the one error the PRF extension
@@ -94,8 +95,9 @@ export function extractPrfOutput(
 }
 
 /**
- * Returns the credential with any PRF extension results removed from
- * `clientExtensionResults`, so the PRF output never reaches the server.
+ * Returns the credential with `clientExtensionResults.prf.results` removed, so
+ * the PRF output never reaches the server. Other `prf` keys stay: the server
+ * reads `prf.enabled` at registration.
  *
  * Binary PRF outputs are `ArrayBuffer`s that already drop out when the
  * credential is JSON-stringified for the wire, but this makes the guarantee
@@ -105,12 +107,18 @@ export function extractPrfOutput(
 export function stripPrfResults(
   credential: PublicKeyCredentialJSON
 ): PublicKeyCredentialJSON {
-  const results = credential.clientExtensionResults as { prf?: unknown };
-  if (!results.prf) {
+  const results = credential.clientExtensionResults as {
+    prf?: { results?: unknown };
+  };
+  if (!results.prf?.results) {
     return credential;
   }
+  const { results: _results, ...prf } = results.prf;
   const { prf: _prf, ...rest } = results;
-  return { ...credential, clientExtensionResults: rest };
+  return {
+    ...credential,
+    clientExtensionResults: Object.keys(prf).length ? { ...rest, prf } : rest,
+  };
 }
 
 /**
@@ -161,7 +169,9 @@ export async function createCredentialWithPrfFallback(
   try {
     return await createCredential(options, timeoutMs, externalSignal);
   } catch (error) {
-    if (isRetriableWithoutPrf(error) && options.extensions?.prf) {
+    // macOS reports a cross-device passkey that is already registered as
+    // UnknownError, so a retry there re-prompts only to fail the same way.
+    if (isRetriableWithoutPrf(error) && options.extensions?.prf && !isMacOS()) {
       const budget = timeoutMs ?? DEFAULT_TIMEOUT_MS;
       const remaining = Math.max(0, budget - (Date.now() - startedAt));
       // With no budget left, a retry (timeoutMs=0) would abort immediately and
