@@ -49,6 +49,16 @@ module.exports = function (config, statsd, glean) {
     );
   }
 
+  if (config.get('waict.enabled')) {
+    routes.push(require('./routes/get-waict-manifest')(config));
+    routes.push(
+      require('./routes/post-waict-report')({
+        op: 'server.waict.violation',
+        path: config.get('waict.reportUri'),
+      })
+    );
+  }
+
   if (config.get('env') === 'development') {
     // Add a route in dev mode to test 500 errors
     routes.push(require('./routes/get-boom')());
